@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "id": "fal_flux_dev",
+      "provider": "fal",
+      "model": "flux_dev",
+      "adapter": "connector_queue",
+      "upstream_model": "fal-ai/flux/dev",
+      "local_binding": "fal",
+      "pricing": {
+        "kind": "image",
+        "usd_nanos_per_image": 50000000,
+        "aspect_ratios": ["1:1"]
+      },
+      "capabilities": [{
+        "kind": "text_to_image",
+        "max_output_count": 1,
+        "output": { "formats": ["png"], "dimensions": [{ "width": 1024, "height": 1024 }] }
+      }]
+    },
+    {
+      "id": "kinovi_seedance_20",
+      "provider": "kinovi",
+      "model": "seedance_20",
+      "adapter": "connector_queue",
+      "upstream_model": "seedance-20",
+      "local_binding": "kinovi",
+      "pricing": {
+        "kind": "video",
+        "usd_nanos_per_second": 188400000,
+        "durations_seconds": [5],
+        "aspect_ratios": ["16:9"],
+        "resolution": "720p"
+      }
+    },
+    {
+      "id": "openrouter_gpt_41_mini",
+      "provider": "openrouter",
+      "model": "gpt_41_mini",
+      "adapter": "openai_compatible_chat",
+      "upstream_model": "openai/gpt-4.1-mini",
+      "local_binding": "openrouter",
+      "pricing": {
+        "kind": "text",
+        "usd_nanos_per_1000_input_tokens": 400000,
+        "usd_nanos_per_1000_output_tokens": 1600000
+      }
+    }
+  ]
+}

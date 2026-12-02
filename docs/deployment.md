@@ -122,6 +122,23 @@ The [Cloudflare production workflow](https://github.com/storytold/tokencraft/blo
 
 Run **Container smoke** on the release commit and publish its checked Linux gateway image to the account's Cloudflare registry. For the first deployment, supply `DATABASE_URL`, `SESSION_SECRET`, and `TOKENCRAFT_DEMO_PAYLOAD_KEY` as Worker secrets via Wrangler's `--secrets-file` setting or the Worker dashboard. Keep those values in Cloudflare and use a separate migration login. For PlanetScale's public CA, use the direct URL with `sslmode=verify-full` and omit libpq's `sslrootcert=system` option in the SQLx connection string. Once configured, dispatch **Cloudflare production** from the same commit on `main` with the image's digest reference and a token authorized for that Worker and its Container deployment. [Cloudflare Container deployments](https://developers.cloudflare.com/containers/guides/deploy/)
 
+### Enable the Storyteller-funded provider pilot
+
+The **Cloudflare production** workflow accepts an optional `provider_pilot` input. It loads the checked-in pilot catalog with one managed offer per provider. The initial list rates are recorded in USD nanodollars. Verify them against the Storyteller accounts before opening admissions.
+
+| Plugin | Upstream model | Pilot workload | Reviewed list rate |
+| --- | --- | --- | --- |
+| fal | `fal-ai/flux/dev` | One square 1024 × 1024 PNG | $0.05 per image with fal's megapixel rounding |
+| Kinovi | `seedance-20` | Five seconds of 720p 16:9 video | $0.1884 per second, about $0.94 per clip |
+| OpenRouter | `openai/gpt-4.1-mini` | Text chat and streaming | $0.40 input and $1.60 output per million tokens |
+
+[fal rates](https://fal.ai/models/fal-ai/flux/dev) · [Kinovi rates](https://dev.kinovi.ai/docs/models/seedance-20#pricing) · [OpenRouter rates](https://openrouter.ai/openai/gpt-4.1-mini)
+
+1. Store `FAL_KEY`, `KINOVI_KEY`, and `OPENROUTER_API_KEY` in the **Settings → Variables and Secrets** for the `tokencraft-console` Worker. Use dedicated Storyteller inference keys. The Worker passes each upstream credential to its own connector process. Loopback bindings use independent service tokens generated on startup.
+2. Verify that admissions are paused. Build and publish the checked gateway image for the same revision and dispatch **Cloudflare production** with `provider_pilot` enabled. The workflow requires the three Worker secrets and checks the exact provider set after deployment.
+3. The profile uses one basic Container and a minute-by-minute Cron Trigger to keep background polling active without console traffic. The fal and Kinovi journals live in private Durable Objects across releases and Container restarts. Pilot media artifacts use the gateway's existing encrypted PlanetScale storage. [Container lifecycle](https://developers.cloudflare.com/containers/concepts/architecture/) · [Container outbound handlers](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
+4. Before opening paid traffic, configure the intended project access and budgets. Preflight the exact bindings and perform a limited live smoke from the intended project. Check one fal image and one Kinovi video through acceptance, polling and artifact fetch, plus a bounded OpenRouter chat and stream. Verify upstream billing and the absence of duplicate submissions across a restart. Follow the [connector rollout procedure](#check-a-connector-rollout) before disabling the pilot so accepted jobs can drain while their bindings remain available.
+
 ### Start one cell and scale by tier
 
 Start in one region with one API replica, one continuously running worker, one dedicated PlanetScale PostgreSQL 17 writer, and a private Standard R2 artifact bucket. Use the same immutable gateway image for the API and worker. PlanetScale Postgres keeps the existing SQLx queries, migration ledger, job leases, and idempotency state. Start with the direct writer over hostname-verified TLS. Leave runtime pooling changes until they pass transaction, reconnect, and lease tests. Keep the migration owner on the direct endpoint to preserve session-scoped migration locks. [PlanetScale connection pooling](https://planetscale.com/blog/scaling-postgres-connections-with-pgbouncer) · [Hyperdrive connection pooling](https://developers.cloudflare.com/hyperdrive/concepts/connection-pooling/)

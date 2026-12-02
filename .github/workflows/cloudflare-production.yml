@@ -7,6 +7,10 @@ on:
         description: Digest-pinned TokenCraft gateway image in the Storyteller registry
         required: true
         type: string
+      provider_pilot:
+        description: Enable the three Storyteller-funded providers and keep the queue worker warm
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,6 +45,7 @@ jobs:
           VITE_API_BASE_URL: ""
           VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
           GATEWAY_IMAGE: ${{ inputs.gateway_image }}
+          TOKENCRAFT_PROVIDER_PILOT: ${{ inputs.provider_pilot }}
         run: |
           npm --prefix frontend ci --ignore-scripts
           npm --prefix frontend run build
@@ -50,6 +55,7 @@ jobs:
       - name: Publish and verify the production release
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TOKENCRAFT_PROVIDER_PILOT: ${{ inputs.provider_pilot }}
         shell: bash
         run: |
           set -euo pipefail
@@ -57,7 +63,15 @@ jobs:
           remote_main=$(git ls-remote --exit-code origin refs/heads/main)
           read -r revision _ <<< "$remote_main"
           test "$revision" = "$GITHUB_SHA"
-          npx --offline --yes "wrangler@$WRANGLER_VERSION" deploy \
+          wrangler=(npx --offline --yes "wrangler@$WRANGLER_VERSION")
+          if [[ "$TOKENCRAFT_PROVIDER_PILOT" == true ]]; then
+            if ! "${wrangler[@]}" secret list --format json --config "$RUNNER_TEMP/wrangler.json" |
+              jq -e '(["FAL_KEY", "KINOVI_KEY", "OPENROUTER_API_KEY"] - map(.name)) == []' >/dev/null; then
+              echo '::error::Verify the Worker has FAL_KEY, KINOVI_KEY, and OPENROUTER_API_KEY before deployment.'
+              exit 1
+            fi
+          fi
+          "${wrangler[@]}" deploy \
             --config "$RUNNER_TEMP/wrangler.json" --message "TokenCraft $GITHUB_SHA"
           for attempt in {1..12}; do
             if curl -fsS --max-time 35 -H 'Accept: application/json' "$PRODUCTION_ORIGIN/ready" |
@@ -65,7 +79,9 @@ jobs:
               bash scripts/smoke_hosted_console.sh "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
                 "$GITHUB_SHA" frontend/dist/release.json
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/catalog/offers" |
-                jq -e '.offers == []' >/dev/null
+                jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" '
+                  (.offers | map(.provider) | sort) ==
+                    (if $pilot == "true" then ["fal","kinovi","openrouter"] else [] end)' >/dev/null
               exit 0
             fi
             sleep 5

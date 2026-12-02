@@ -1,3 +1,4 @@
+import { hostedQueueState } from '../queue-state.mjs';
 import { queueServer, required, validatedOrigin } from './queue.mjs';
 import { configuredKeyMode } from './tenant-keys.mjs';
 import { fal } from './provider.mjs';
@@ -18,6 +19,9 @@ const server = await queueServer({
   previousToken: process.env.TOKENCRAFT_PREVIOUS_SERVICE_TOKEN,
   previousTokenExpiresAt: process.env.TOKENCRAFT_PREVIOUS_SERVICE_TOKEN_EXPIRES_AT,
   state: process.env.TOKENCRAFT_PLUGIN_STATE ?? '.state',
+  journal: process.env.TOKENCRAFT_QUEUE_STATE_ORIGIN
+    ? hostedQueueState(process.env.TOKENCRAFT_QUEUE_STATE_ORIGIN, 'fal')
+    : undefined,
   provider,
   webhooks: configuredFalWebhooks({ tenantKeys }),
 });
