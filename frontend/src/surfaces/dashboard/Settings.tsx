@@ -1,3 +1,4 @@
+import { getSignInMethodsUrl, SignInMethodsPanel } from "@storytold/craft-account-settings";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Check, Image as ImageIcon, Laptop, Loader2, Palette, RefreshCw, ShieldCheck, X } from "lucide-react";
@@ -13,8 +14,11 @@ import { googleSsoEnabled, requestGoogleAccessToken } from "@/lib/google";
 import { ConnectedProviders } from "@/surfaces/providers/ConnectedProviders";
 
 export default function Settings() {
-  const { user, ssoProviders } = useAuth();
+  const { user, ssoProviders, impersonation } = useAuth();
   if (!user) return null;
+  const signInMethodsUrl = !impersonation && ssoProviders.includes("artcraft")
+    ? getSignInMethodsUrl(import.meta.env.VITE_CRAFT_SIGN_IN_METHODS_URL)
+    : null;
 
   const factoids: { label: string; on: boolean }[] = [
     { label: "Password", on: user.has_password },
@@ -82,6 +86,13 @@ export default function Settings() {
       <ChangeEmailCard />
       <ChangePasswordCard />
       <LoginMethodsCard />
+      {signInMethodsUrl && (
+        <Card className="p-6">
+          <SignInMethodsPanel manageUrl={signInMethodsUrl} headingClassName="font-display font-semibold"
+            descriptionClassName="mt-1 text-sm text-muted"
+            linkClassName="mt-4 inline-flex rounded-lg border border-border px-3 py-2 text-sm font-semibold hover:border-brand focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand" />
+        </Card>
+      )}
       <SessionsCard />
     </div>
   );

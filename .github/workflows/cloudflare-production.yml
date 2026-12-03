@@ -39,6 +39,7 @@ jobs:
           TOKENCRAFT_SOURCE_REVISION: ${{ github.sha }}
           TOKENCRAFT_REQUIRE_SOURCE_REVISION: "1"
           VITE_API_BASE_URL: ""
+          VITE_CRAFT_SIGN_IN_METHODS_URL: "https://auth.craft.ing/realms/artcraft/account/account-security/linked-accounts?referrer=craft-tokencraft"
           VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
           GATEWAY_IMAGE: ${{ inputs.gateway_image }}
         run: |

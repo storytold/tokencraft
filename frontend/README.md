@@ -15,6 +15,8 @@ Open `http://localhost:3000`. The default gateway is `http://localhost:4000`. Se
 
 Set `VITE_TOKENCRAFT_PACKAGED=true` for a native launcher build, `VITE_TOKENCRAFT_FIXTURES=true` to use fixture data, or `VITE_TOKENCRAFT_LEGAL_DRAFTS=true` to review the draft policies.
 
+Set `VITE_CRAFT_SIGN_IN_METHODS_URL` to your Keycloak realm's HTTPS linked accounts page to show the shared ArtCraft ID panel in User settings for accounts with ArtCraft ID connected. The Cloudflare production build supplies this URL.
+
 ## Shared example prompts
 
 Use the exact prompt and settings from the [image suite](content/benchmark-suites/image-1.json) or the [video, mesh, and world suites](src/lib/model-examples.ts). Confirm the request, model, provider, and output before publishing approved media. Create a new suite revision when a prompt or comparison setting changes.

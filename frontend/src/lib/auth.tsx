@@ -5,7 +5,7 @@ import { staticPreview } from "./gateway";
 
 type SignOutStatus = "pending" | "failed" | "unavailable" | null;
 type SignOutAttempt = { sessionId: string; destination?: "/"; request?: AbortController };
-type BrowserSession = { id: string | null; user: ApiUser | null; ssoProviders: string[] };
+type BrowserSession = { id: string | null; user: ApiUser | null; ssoProviders: string[]; impersonation: boolean };
 const signOutTimeoutMs = 10_000;
 
 /**
@@ -19,6 +19,7 @@ type AuthContextValue = {
   user: ApiUser | null;
   /** Connected SSO providers ("google", …) from /me — login-method factoids in settings. */
   ssoProviders: string[];
+  impersonation: boolean;
   loading: boolean;
   signOutStatus: SignOutStatus;
   login: (email: string, password: string) => Promise<ApiUser>;
@@ -33,6 +34,7 @@ type AuthContextValue = {
 const AuthCtx = createContext<AuthContextValue>({
   user: null,
   ssoProviders: [],
+  impersonation: false,
   loading: true,
   signOutStatus: null,
   login: async () => {
@@ -46,7 +48,7 @@ const AuthCtx = createContext<AuthContextValue>({
   refresh: async () => {},
 });
 
-const signedOut: BrowserSession = { id: null, user: null, ssoProviders: [] };
+const signedOut: BrowserSession = { id: null, user: null, ssoProviders: [], impersonation: false };
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
@@ -72,7 +74,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const result = await api.me(controller.signal);
       if (sessionRead.current === controller) {
         sessionId.current = result.session_id;
-        setSession({ id: result.session_id, user: result.user, ssoProviders: result.sso_providers });
+        setSession({ id: result.session_id, user: result.user, ssoProviders: result.sso_providers, impersonation: result.impersonation });
       }
     } catch (error) {
       if (sessionRead.current === controller && error instanceof ApiError && error.status === 401) {
@@ -123,7 +125,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signedIn = useCallback(({ user, session_id }: { user: ApiUser; session_id: string }) => {
     if (signOutAttempt.current) return;
     sessionId.current = session_id;
-    setSession({ id: session_id, user, ssoProviders: [] });
+    setSession({ id: session_id, user, ssoProviders: [], impersonation: false });
     setLoading(false);
     // Login and signup return identity immediately. Fetch avatar and SSO details separately.
     void refresh();
@@ -183,7 +185,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refresh();
   }, [refresh, signOutStatus]);
 
-  return <AuthCtx.Provider value={{ user: session.user, ssoProviders: session.ssoProviders,
+  return <AuthCtx.Provider value={{ user: session.user, ssoProviders: session.ssoProviders, impersonation: session.impersonation,
     loading, signOutStatus, login, signup, logout, continueSession, refresh }}>{children}</AuthCtx.Provider>;
 }
 
