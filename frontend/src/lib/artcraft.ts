@@ -20,7 +20,7 @@ export const tokenCraftLoginPath = "/login?method=tokencraft";
 export async function startArtcraftSignIn(
   returnTo: string,
   link = false,
-  options: { signal?: AbortSignal; replace?: boolean } = {},
+  options: { signal?: AbortSignal; replace?: boolean; reauthenticate?: boolean } = {},
 ) {
   const { authorization_url } = await api.startArtcraft(returnTo, link, options.signal);
   if (options.signal?.aborted) return;
@@ -30,6 +30,7 @@ export async function startArtcraftSignIn(
   if (destination.protocol !== "https:" && !loopback) {
     throw new Error("The ArtCraft ID sign-in link was invalid. Try again.");
   }
+  if (options.reauthenticate) destination.searchParams.set("prompt", "login");
   if (options.replace) window.location.replace(destination.href);
   else window.location.assign(destination.href);
 }
@@ -40,6 +41,9 @@ export function artcraftNotice(status: string | null) {
     case "connected": return "ArtCraft ID connected.";
     case "cancelled": return "ArtCraft ID sign-in was cancelled.";
     case "expired": return "That ArtCraft ID sign-in expired. Try again.";
+    case "interaction_required": return "ArtCraft ID needs you to sign in again. Continue to open ArtCraft ID.";
+    case "provider_unavailable": return "ArtCraft ID is temporarily unavailable. Try again in a moment.";
+    case "exchange_failed": return "TokenCraft couldn’t verify this ArtCraft ID sign-in. Try again or use your existing TokenCraft sign-in.";
     case "verify_email": return "Verify your email in ArtCraft ID, then try again.";
     case "link_required": return "Sign in with your existing TokenCraft method, then connect ArtCraft ID in User settings.";
     case "already_linked": return "This ArtCraft ID is already connected to a TokenCraft account, or your account has another ArtCraft ID connected.";

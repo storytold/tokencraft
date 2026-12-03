@@ -151,10 +151,13 @@ async fn finish(
     .code
     .filter(|code| !code.is_empty() && code.len() <= 4096 && query.error.is_none())
   else {
-    return failed(if query.error.as_deref() == Some("access_denied") {
-      "cancelled"
-    } else {
-      "failed"
+    return failed(match query.error.as_deref() {
+      Some("access_denied") => "cancelled",
+      Some("login_required" | "interaction_required" | "account_selection_required" | "consent_required") => {
+        "interaction_required"
+      }
+      Some("server_error" | "temporarily_unavailable") => "provider_unavailable",
+      _ => "failed",
     });
   };
   let auth = if let Some(expected_session) = &flow.initiating_session_id {
@@ -169,8 +172,8 @@ async fn finish(
   let identity = match provider.exchange(&code, &flow.verifier, &flow.nonce, linking).await {
     Ok(identity) => identity,
     Err(error) => {
-      tracing::warn!(reason = %error, "ArtCraft identity exchange failed");
-      return failed("failed");
+      tracing::warn!(reason = %error, linking, "ArtCraft identity exchange failed");
+      return failed("exchange_failed");
     }
   };
   let meta = req_meta(headers);
@@ -194,7 +197,10 @@ async fn finish(
       Ok(()) => failed("connected"),
       Err(ApiError::Conflict(_)) => failed("already_linked"),
       Err(ApiError::Unauthorized(_)) => failed("expired"),
-      Err(_) => failed("failed"),
+      Err(error) => {
+        tracing::warn!(code = error.code(), "TokenCraft could not connect ArtCraft ID");
+        failed("failed")
+      }
     };
   }
   match service::artcraft_login(&state.pool, &state.jwt, &identity, &meta).await {
@@ -216,7 +222,10 @@ async fn finish(
     }
     Err(ApiError::Conflict(_)) => failed("link_required"),
     Err(ApiError::Forbidden(_)) => failed("verify_email"),
-    Err(_) => failed("failed"),
+    Err(error) => {
+      tracing::warn!(code = error.code(), "TokenCraft could not complete ArtCraft sign-in");
+      failed("failed")
+    }
   }
 }
 

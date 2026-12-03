@@ -150,6 +150,7 @@ impl ArtcraftAuth {
 
   pub async fn exchange(&self, code: &str, verifier: &str, nonce: &str, linking: bool) -> Result<Identity> {
     let token: TokenResponse = read_json(
+      "token",
       self
         .http
         .post(self.endpoint("token")?)
@@ -174,7 +175,7 @@ impl ArtcraftAuth {
       header.alg == Algorithm::RS256,
       "unexpected ArtCraft ID token signing algorithm"
     );
-    let jwks: Jwks = read_json(self.http.get(self.endpoint("certs")?).send().await).await?;
+    let jwks: Jwks = read_json("certs", self.http.get(self.endpoint("certs")?).send().await).await?;
     let key = jwks
       .keys
       .into_iter()
@@ -271,22 +272,23 @@ fn parse_url(value: &str, hosted: bool) -> Result<Url> {
   Ok(url)
 }
 
-async fn read_json<T: DeserializeOwned>(response: reqwest::Result<reqwest::Response>) -> Result<T> {
-  let unavailable = || anyhow!("ArtCraft identity endpoint was unavailable");
+async fn read_json<T: DeserializeOwned>(endpoint: &str, response: reqwest::Result<reqwest::Response>) -> Result<T> {
+  let unavailable = || anyhow!("ArtCraft {endpoint} endpoint was unavailable");
   let mut response = response.map_err(|_| unavailable())?;
   ensure!(
     response.status().is_success(),
-    "ArtCraft identity endpoint rejected the request"
+    "ArtCraft {endpoint} endpoint returned HTTP {}",
+    response.status().as_u16()
   );
   let mut bytes = Vec::new();
   while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
     ensure!(
       bytes.len() + chunk.len() <= 128 * 1024,
-      "ArtCraft identity response was too large"
+      "ArtCraft {endpoint} response was too large"
     );
     bytes.extend_from_slice(&chunk);
   }
-  serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid ArtCraft identity response"))
+  serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid ArtCraft {endpoint} response"))
 }
 
 pub fn random_parameter() -> String {

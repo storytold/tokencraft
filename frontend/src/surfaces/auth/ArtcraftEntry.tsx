@@ -14,15 +14,21 @@ export function ArtcraftEntry({ destination, children }: { destination: string; 
   }
 
   return (
-    <ArtcraftRedirect key={JSON.stringify([destination, status])} destination={destination} notice={artcraftNotice(status)}>
+    <ArtcraftRedirect
+      key={JSON.stringify([destination, status])}
+      destination={destination}
+      notice={artcraftNotice(status)}
+      reauthenticate={status === "interaction_required"}
+    >
       {children}
     </ArtcraftRedirect>
   );
 }
 
-function ArtcraftRedirect({ destination, notice, children }: {
+function ArtcraftRedirect({ destination, notice, reauthenticate, children }: {
   destination: string;
   notice: string | null;
+  reauthenticate: boolean;
   children: ReactNode;
 }) {
   const [phase, setPhase] = useState<"opening" | "retry" | "error" | "local">(notice ? "retry" : "opening");
@@ -40,7 +46,7 @@ function ArtcraftRedirect({ destination, notice, children }: {
         setPhase("local");
         return;
       }
-      await startArtcraftSignIn(destination, false, { signal, replace: true });
+      await startArtcraftSignIn(destination, false, { signal, replace: true, reauthenticate });
     }
     void openArtcraft().catch((error: unknown) => {
       if (!signal.aborted) {
@@ -48,7 +54,7 @@ function ArtcraftRedirect({ destination, notice, children }: {
       }
     });
     return () => controller.abort();
-  }, [attempt, destination, notice]);
+  }, [attempt, destination, notice, reauthenticate]);
 
   if (phase === "local") return children;
 

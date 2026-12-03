@@ -203,6 +203,33 @@ async fn verified_sign_in_and_explicit_account_linking() {
     StatusCode::UNAUTHORIZED
   );
 
+  for (provider_error, expected) in [
+    ("login_required", "interaction_required"),
+    ("interaction_required", "interaction_required"),
+    ("temporarily_unavailable", "provider_unavailable"),
+    ("access_denied", "cancelled"),
+    ("unexpected-provider-detail", "failed"),
+  ] {
+    let attempt = start(&app, &fixture, false, None).await;
+    let callback = attempt.callback.replace("code=fixture-code", &format!("error={provider_error}"));
+    let response = send(&app, get(&callback, Some(&attempt.binding))).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = reqwest::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let params: HashMap<_, _> = location.query_pairs().into_owned().collect();
+    assert_eq!(location.path(), "/login");
+    assert_eq!(params["artcraft"], expected);
+    assert_eq!(params["redirect_to"], RETURN);
+    assert!(session_cookie(&response).is_none());
+
+    let replay = send(&app, get(&callback, Some(&attempt.binding))).await;
+    assert!(replay.headers()[header::LOCATION].to_str().unwrap().contains("artcraft=expired"));
+  }
+
+  let rejected = start(&app, &fixture, false, None).await;
+  let response = send(&app, get(&rejected.callback, Some(&rejected.binding))).await;
+  assert!(response.headers()[header::LOCATION].to_str().unwrap().contains("artcraft=exchange_failed"));
+  assert!(session_cookie(&response).is_none());
+
   let email = unique_email();
   let first = start(&app, &fixture, false, None).await;
   let no_cookie = send(&app, get(&first.callback, None)).await;
