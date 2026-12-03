@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
 use axum::Extension;
-use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use crate::gateway_demo::{artifacts, chat, connector_completion, content_history, request_content, NativeApiDoc};
@@ -22,7 +22,7 @@ use crate::middleware::cache_control::PublicSchema;
   info(
     title = "TokenCraft API",
     description = "Discover model offers, quote and submit work, and inspect request and usage evidence. \
-                   Interactive account operations use the `foundation_session` HttpOnly cookie. \
+                   Interactive account operations use a Secure application session cookie when hosted. \
                    Project bearer keys authorize native and compatible request operations.",
     version = env!("CARGO_PKG_VERSION"),
   ),
@@ -37,10 +37,14 @@ use crate::middleware::cache_control::PublicSchema;
     auth::login_handler,
     auth::logout_handler,
     auth::me_handler,
+    auth::craft_available,
+    auth::craft_start,
+    auth::craft_callback,
+    auth::craft_github_callback,
+    auth::craft_google_callback,
+    auth::craft_confirm,
+    auth::craft_provision,
     auth::oauth_callback_handler,
-    auth::artcraft_availability,
-    auth::artcraft_start,
-    auth::artcraft_callback,
     account::change_password_handler,
     account::change_email_handler,
     account::update_profile_handler,
@@ -166,6 +170,23 @@ impl Modify for SessionCookieSecurity {
       ))),
     );
     components.add_security_scheme(
+      "craft_session_cookie",
+      SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
+        crate::auth::craft_identity::SESSION_COOKIE,
+        "Opaque host-only session issued after Craft Identity sign-in",
+      ))),
+    );
+    let legacy = SecurityRequirement::new("session_cookie", std::iter::empty::<&str>());
+    let shared = SecurityRequirement::new("craft_session_cookie", std::iter::empty::<&str>());
+    for path in openapi.paths.paths.values_mut() {
+      for operation in [&mut path.get, &mut path.put, &mut path.post, &mut path.delete,
+        &mut path.options, &mut path.head, &mut path.patch, &mut path.trace].into_iter().flatten() {
+        if let Some(requirements) = &mut operation.security {
+          if requirements.contains(&legacy) { requirements.push(shared.clone()); }
+        }
+      }
+    }
+    components.add_security_scheme(
       "api_key",
       SecurityScheme::Http(
         utoipa::openapi::security::HttpBuilder::new()
@@ -260,7 +281,10 @@ mod tests {
     ] {
       let operation = &doc["paths"][path][method];
       assert!(operation["responses"][status].is_object(), "missing {status} for {method} {path}");
-      assert_eq!(operation["security"], serde_json::json!([{"session_cookie": []}]));
+      assert_eq!(operation["security"], serde_json::json!([
+        {"session_cookie": []},
+        {"craft_session_cookie": []},
+      ]));
       assert!(operation["parameters"].as_array().unwrap().iter().any(|parameter| {
         parameter["name"] == "account_id" && parameter["in"] == "query" && parameter["required"] == true
       }));

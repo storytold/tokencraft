@@ -48,6 +48,7 @@
 !deploy/postgres/grant-runtime.sql
 !deploy/postgres/grant-checkout.sql
 !deploy/postgres/grant-example-connector.sql
+!deploy/postgres/purge-craft-identity.sql
 !docs/README.md
 !docs/cost-reconciliation.md
 !docs/api-contracts.md

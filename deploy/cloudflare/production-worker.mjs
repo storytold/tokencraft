@@ -1,12 +1,11 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { gatewayRoutes } from "./production-routes.mjs";
 import { journalHost } from "./provider-job-state.mjs";
 
 export { ProviderJobState, ProviderStateOutbound } from "./provider-job-state.mjs";
 
 function gatewayInstance(env) {
-  const release = env.TOKENCRAFT_PROVIDER_CATALOG ? env.WORKER_VERSION.id : env.SOURCE_REVISION;
-  return env.GATEWAY.getByName(`gateway-${release}`, { locationHint: "enam" });
+  return env.GATEWAY.getByName(`gateway-${env.WORKER_VERSION.id}`, { locationHint: "enam" });
 }
 
 const gatewayPort = 4000;
@@ -19,9 +18,59 @@ function gatewayUnavailable() {
   );
 }
 
+const legacyProofSettings = [
+  "GITHUB_CLIENT_ID",
+  "GITHUB_CLIENT_SECRET",
+  "TOKENCRAFT_LEGACY_GOOGLE_CLIENT_ID",
+  "TOKENCRAFT_LEGACY_GOOGLE_CLIENT_SECRET",
+  "TOKENCRAFT_ARTCRAFT_PORTAL_URL",
+];
+
+export class BingoOutbound extends WorkerEntrypoint {
+  fetch(request) {
+    const target = new URL(this.env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN);
+    const requested = new URL(request.url);
+    if (request.method !== "POST" || requested.origin !== `https://${target.hostname}` ||
+        requested.search || !requested.pathname.startsWith("/v1/products/tokencraft/")) {
+      return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+    }
+    target.pathname = requested.pathname;
+    return this.env.TOKENCRAFT_CRAFT_IDENTITY_SERVICE.fetch(target, {
+      method: "POST",
+      headers: {
+        Authorization: request.headers.get("Authorization") ?? "",
+        "Content-Type": "application/json",
+      },
+      body: request.body,
+      signal: request.signal,
+      redirect: "error",
+      cache: "no-store",
+    });
+  }
+}
+
 export class Gateway extends DurableObject {
   startup;
   ready = false;
+
+  async configureIdentity(container) {
+    const {
+      TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: origin, TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer,
+      TOKENCRAFT_CRAFT_IDENTITY_SECRET: secret, TOKENCRAFT_CRAFT_IDENTITY_SERVICE: service,
+    } = this.env;
+    if (!origin || !issuer || !/^[A-Za-z0-9_-]{43}$/.test(secret ?? "") || !service) {
+      throw new Error("TokenCraft Bingo VPC binding and identity settings are incomplete");
+    }
+    const bingo = new URL(origin);
+    await container.interceptOutboundHttps(bingo.hostname, this.ctx.exports.BingoOutbound);
+    return {
+      TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: `https://${bingo.hostname}`,
+      TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer,
+      TOKENCRAFT_CRAFT_IDENTITY_SECRET: secret,
+      TOKENCRAFT_CRAFT_IDENTITY_CA_FILE: "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
+      ...Object.fromEntries(legacyProofSettings.flatMap((name) => this.env[name] ? [[name, this.env[name]]] : [])),
+    };
+  }
 
   async start(container) {
     const catalog = this.env.TOKENCRAFT_PROVIDER_CATALOG;
@@ -40,6 +89,7 @@ export class Gateway extends DurableObject {
       if (!DATABASE_URL || !SESSION_SECRET || !TOKENCRAFT_DEMO_PAYLOAD_KEY) {
         throw new Error("TokenCraft gateway secrets are missing");
       }
+      const identity = await this.configureIdentity(container);
       container.start({
         image: container.images.gateway,
         instance: "basic",
@@ -55,12 +105,8 @@ export class Gateway extends DurableObject {
           DATABASE_URL,
           SESSION_SECRET,
           TOKENCRAFT_DEMO_PAYLOAD_KEY,
+          ...identity,
           ...pilotEnv,
-          ...(this.env.TOKENCRAFT_ARTCRAFT_CLIENT_SECRET ? {
-            TOKENCRAFT_ARTCRAFT_ISSUER: this.env.TOKENCRAFT_ARTCRAFT_ISSUER,
-            TOKENCRAFT_ARTCRAFT_CLIENT_ID: this.env.TOKENCRAFT_ARTCRAFT_CLIENT_ID,
-            TOKENCRAFT_ARTCRAFT_CLIENT_SECRET: this.env.TOKENCRAFT_ARTCRAFT_CLIENT_SECRET,
-          } : {}),
         },
         entrypoint: catalog ? ["/usr/local/bin/node", "/opt/tokencraft/provider-pilot.mjs"] : [
           "/bin/sh", "-ec",

@@ -43,10 +43,18 @@ jobs:
         env:
           TOKENCRAFT_SOURCE_REVISION: ${{ github.sha }}
           TOKENCRAFT_REQUIRE_SOURCE_REVISION: "1"
+          BINGO_ENABLED: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ENABLED == 'true' }}
           VITE_API_BASE_URL: ""
           VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
           GATEWAY_IMAGE: ${{ inputs.gateway_image }}
+          TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID }}
+          TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN }}
+          TOKENCRAFT_CRAFT_IDENTITY_ISSUER: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ISSUER }}
         run: |
+          test "$BINGO_ENABLED" = true
+          test -n "$TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID"
+          test -n "$TOKENCRAFT_CRAFT_IDENTITY_ORIGIN"
+          test -n "$TOKENCRAFT_CRAFT_IDENTITY_ISSUER"
           npm --prefix frontend ci --ignore-scripts
           npm --prefix frontend run build
           node scripts/console_security_headers.mjs --cloudflare > frontend/dist/_headers
@@ -62,11 +70,15 @@ jobs:
           remote_main=$(git ls-remote --exit-code origin refs/heads/main)
           read -r revision _ <<< "$remote_main"
           test "$revision" = "$GITHUB_SHA"
-          npx --offline --yes "wrangler@$WRANGLER_VERSION" secret list --format json --config "$RUNNER_TEMP/wrangler.json" |
+          wrangler=(npx --offline --yes "wrangler@$WRANGLER_VERSION")
+          if ! "${wrangler[@]}" secret list --format json --config "$RUNNER_TEMP/wrangler.json" |
             jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" '
-              any(.[]; .name == "TOKENCRAFT_ARTCRAFT_CLIENT_SECRET") and
-              ($pilot != "true" or any(.[]; .name == "FAL_KEY" and .type == "secret_text"))' >/dev/null
-          npx --offline --yes "wrangler@$WRANGLER_VERSION" deploy \
+              any(.[]; .name == "TOKENCRAFT_CRAFT_IDENTITY_SECRET" and .type == "secret_text") and
+              ($pilot != "true" or any(.[]; .name == "FAL_KEY" and .type == "secret_text"))' >/dev/null; then
+            echo '::error::The Bingo Worker secret or enabled fal pilot secret is missing.'
+            exit 1
+          fi
+          "${wrangler[@]}" deploy \
             --config "$RUNNER_TEMP/wrangler.json" --message "TokenCraft $GITHUB_SHA"
           for attempt in {1..12}; do
             if curl -fsS --max-time 35 -H 'Accept: application/json' "$PRODUCTION_ORIGIN/ready" |
@@ -77,7 +89,7 @@ jobs:
                 jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" '
                   [.offers[].id] == (if $pilot == "true" then ["fal_flux_schnell"] else [] end)' >/dev/null
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/auth/craft" |
-                jq -e '.enabled == true' >/dev/null
+                jq -e '.enabled == true and .legacy_sign_in == false' >/dev/null
               exit 0
             fi
             sleep 5

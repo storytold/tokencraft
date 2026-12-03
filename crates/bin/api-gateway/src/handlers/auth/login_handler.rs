@@ -26,6 +26,7 @@ pub struct LoginBody {
   responses(
     (status = 200, description = "Logged in; session cookie set", body = AuthSuccessResponse),
     (status = 401, description = "Invalid email or password"),
+    (status = 403, description = "ArtCraft ID is required for hosted sign-in"),
     (status = 503, description = "Password processing capacity is busy", body = crate::error::GatewayError,
       headers(("Retry-After" = u8, description = "Seconds to wait before retrying.")))
   )
@@ -35,6 +36,7 @@ pub async fn login_handler(
   headers: HeaderMap,
   Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
+  super::require_legacy_sign_in(&state)?;
   let outcome = service::login(&state.pool, &state.jwt, &body.email, &body.password, &req_meta(&headers)).await?;
   Ok(auth_success(&state, outcome, StatusCode::OK))
 }

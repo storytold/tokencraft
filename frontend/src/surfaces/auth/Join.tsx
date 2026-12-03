@@ -1,10 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Input, Label } from "@/components/ui";
-import { api, ApiError, type ApiInvitation } from "@/lib/api";
+import { api, ApiError, type ApiInvitation, type CraftSignInOptions } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { rememberLastAccount } from "@/lib/org";
-import { AuthCard, SsoRow } from "./AuthCard";
+import { ArtCraftSignIn, AuthCard, CraftSignInStatus, Divider, SsoRow, useCraftSignInOptions } from "./AuthCard";
 
 /**
  * The join page (accounts.md §4). Entry: the emailed magic link (`/join?token=…`), the
@@ -104,11 +104,34 @@ export default function Join() {
   const orgName = invite.account_name ?? "the organization";
   const join = { invite, orgName, credential };
   if (user) return <ConfirmJoin {...join} sessionEmail={user.email} />;
-  if (invite.invitee_user_exists) return <LoginAndJoin {...join} />;
-  return <SignupAndJoin {...join} />;
+  return <SignedOutJoin {...join} />;
 }
 
 type JoinProps = { invite: ApiInvitation; orgName: string; credential: string };
+type LegacyJoinProps = JoinProps & { signInOptions: CraftSignInOptions };
+
+function invitationPath(credential: string) {
+  return `/join?${new URLSearchParams({ code: credential })}`;
+}
+
+function SignedOutJoin({ invite, orgName, credential }: JoinProps) {
+  const { options, unavailable } = useCraftSignInOptions();
+  if (!options || !options.legacy_sign_in) {
+    const joinPage = invitationPath(credential);
+    const connect = `/login?${new URLSearchParams({ craft: "needs-link", redirect_to: joinPage })}`;
+    return (
+      <AuthCard title={`Join ${orgName}`} subtitle={`Use your ArtCraft ID to join as ${invite.role}.`} footer={null}>
+        {options?.enabled ? <ArtCraftSignIn options={options} invitation={credential} returnTo={joinPage} />
+          : <CraftSignInStatus unavailable={unavailable || options !== undefined} />}
+        {options?.enabled && invite.invitee_user_exists && <Link to={connect} className="block text-center text-sm text-brand hover:underline">
+          Connect an existing TokenCraft account
+        </Link>}
+      </AuthCard>
+    );
+  }
+  const props = { invite, orgName, credential, signInOptions: options };
+  return invite.invitee_user_exists ? <LoginAndJoin {...props} /> : <SignupAndJoin {...props} />;
+}
 
 /** State 3: signed in — confirm and accept. */
 function ConfirmJoin({ invite, orgName, credential, sessionEmail }: JoinProps & { sessionEmail: string }) {
@@ -155,7 +178,7 @@ function ConfirmJoin({ invite, orgName, credential, sessionEmail }: JoinProps & 
 }
 
 /** State 2: sign in and accept the invitation after verifying the account's password. */
-function LoginAndJoin({ invite, orgName, credential }: JoinProps) {
+function LoginAndJoin({ invite, orgName, credential, signInOptions }: LegacyJoinProps) {
   const navigate = useNavigate();
   const { signup, refresh } = useAuth();
   const [password, setPassword] = useState("");
@@ -189,10 +212,12 @@ function LoginAndJoin({ invite, orgName, credential }: JoinProps) {
         </>
       }
     >
+      <ArtCraftSignIn options={signInOptions} invitation={credential} returnTo={invitationPath(credential)} />
       <SsoRow
         destination={`/join?token=${encodeURIComponent(credential)}`}
         onSignedIn={() => void refresh()}
       />
+      <Divider />
       <form className="space-y-4" onSubmit={submit}>
         <div>
           <Label>Email</Label>
@@ -212,7 +237,7 @@ function LoginAndJoin({ invite, orgName, credential }: JoinProps) {
 }
 
 /** State 1: signed out, no user for the invited email — locked-email signup that also joins. */
-function SignupAndJoin({ invite, orgName, credential }: JoinProps) {
+function SignupAndJoin({ invite, orgName, credential, signInOptions }: LegacyJoinProps) {
   const navigate = useNavigate();
   const { signup } = useAuth();
   const [name, setName] = useState("");
@@ -248,6 +273,7 @@ function SignupAndJoin({ invite, orgName, credential }: JoinProps) {
         </>
       }
     >
+      <ArtCraftSignIn options={signInOptions} invitation={credential} returnTo={invitationPath(credential)} />
       <form className="space-y-4" onSubmit={submit}>
         <div>
           <Label>Email</Label>

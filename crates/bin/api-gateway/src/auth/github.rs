@@ -13,9 +13,13 @@
 //! The token is used once for identity and dropped — expiry/refresh are irrelevant here.
 //! Endpoints are injectable so tests run against a local mock server: no secrets, no network.
 
+use std::time::Duration;
+
+use reqwest::Url;
 use serde::Deserialize;
 
 const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const GITHUB_AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const GITHUB_API_BASE: &str = "https://api.github.com";
 /// GitHub requires a User-Agent on API calls.
 const USER_AGENT: &str = "foundation-api-gateway";
@@ -70,52 +74,23 @@ impl GithubAuth {
 
   /// Test constructor pointing at a mock server.
   pub fn with_endpoints(client_id: String, client_secret: String, token_url: String, api_base: String) -> Self {
-    Self { client_id, client_secret, http: reqwest::Client::new(), token_url, api_base }
+    let http = reqwest::Client::builder()
+      .redirect(reqwest::redirect::Policy::none())
+      .timeout(Duration::from_secs(5))
+      .build()
+      .expect("configured GitHub HTTP client");
+    Self { client_id, client_secret, http, token_url, api_base }
   }
 
   /// Resolve an authorization code into a verified identity. Errors are generic strings —
   /// callers map them to a 401 without leaking exchange internals.
   pub async fn resolve_code(&self, code: &str, code_verifier: Option<&str>) -> Result<GithubIdentity, String> {
-    // 1. Code → user access token (the client secret lives ONLY in this server-side call).
-    let mut form: Vec<(&str, &str)> = vec![
-      ("client_id", &self.client_id),
-      ("client_secret", &self.client_secret),
-      ("code", code),
-    ];
-    if let Some(verifier) = code_verifier {
-      form.push(("code_verifier", verifier));
-    }
-    let token: TokenResponse = self
-      .http
-      .post(&self.token_url)
-      .header(reqwest::header::ACCEPT, "application/json")
-      .header(reqwest::header::USER_AGENT, USER_AGENT)
-      .form(&form)
-      .send()
-      .await
-      .map_err(|e| format!("token exchange failed: {e}"))?
-      .json()
-      .await
-      .map_err(|e| format!("token response unreadable: {e}"))?;
-    let access_token = match token.access_token {
-      Some(t) => t,
-      // GitHub reports bad codes as 200 + an error body.
-      None => {
-        return Err(format!(
-          "token exchange rejected: {} ({})",
-          token.error.unwrap_or_else(|| "unknown".into()),
-          token.error_description.unwrap_or_default()
-        ));
-      }
-    };
-
-    // 2. Who is this? The numeric id is the anchor.
+    let access_token = self.exchange(code, code_verifier, None).await?;
     let user: GithubUser = self
       .api_get(&access_token, "/user")
       .await
       .map_err(|e| format!("GET /user failed: {e}"))?;
 
-    // 3. The primary verified email — mandatory (accounts.md §3C: no verified email → block).
     let emails: Vec<GithubEmail> = self
       .api_get(&access_token, "/user/emails")
       .await
@@ -132,6 +107,68 @@ impl GithubAuth {
       email,
       display_name: user.name.filter(|n| !n.trim().is_empty()).or(Some(user.login)),
     })
+  }
+
+  pub(crate) fn proof_url(&self, callback: &str, state: &str, challenge: &str) -> Url {
+    let mut url = Url::parse(GITHUB_AUTHORIZE_URL).expect("static GitHub authorization URL");
+    url.query_pairs_mut()
+      .append_pair("client_id", &self.client_id)
+      .append_pair("redirect_uri", callback)
+      .append_pair("state", state)
+      .append_pair("code_challenge", challenge)
+      .append_pair("code_challenge_method", "S256")
+      .append_pair("prompt", "select_account")
+      .append_pair("allow_signup", "false");
+    url
+  }
+
+  pub(crate) async fn prove_subject(&self, code: &str, verifier: &str, callback: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Subject { id: u64 }
+
+    let token = self.exchange(code, Some(verifier), Some(callback)).await?;
+    let user: Subject = self.api_get(&token, "/user").await?;
+    Ok(user.id.to_string())
+  }
+
+  async fn exchange(&self, code: &str, code_verifier: Option<&str>, redirect_uri: Option<&str>) -> Result<String, String> {
+    // 1. Code → user access token (the client secret lives ONLY in this server-side call).
+    let mut form: Vec<(&str, &str)> = vec![
+      ("client_id", &self.client_id),
+      ("client_secret", &self.client_secret),
+      ("code", code),
+    ];
+    if let Some(verifier) = code_verifier {
+      form.push(("code_verifier", verifier));
+    }
+    if let Some(redirect_uri) = redirect_uri {
+      form.push(("redirect_uri", redirect_uri));
+    }
+    let response = self
+      .http
+      .post(&self.token_url)
+      .header(reqwest::header::ACCEPT, "application/json")
+      .header(reqwest::header::USER_AGENT, USER_AGENT)
+      .form(&form)
+      .send()
+      .await
+      .map_err(|e| format!("token exchange failed: {e}"))?;
+    if !response.status().is_success() {
+      return Err(format!("token exchange returned status {}", response.status()));
+    }
+    let token: TokenResponse = response
+      .json()
+      .await
+      .map_err(|e| format!("token response unreadable: {e}"))?;
+    match token.access_token {
+      Some(t) => Ok(t),
+      // GitHub reports bad codes as 200 + an error body.
+      None => Err(format!(
+          "token exchange rejected: {} ({})",
+          token.error.unwrap_or_else(|| "unknown".into()),
+          token.error_description.unwrap_or_default()
+        )),
+    }
   }
 
   async fn api_get<T: serde::de::DeserializeOwned>(&self, token: &str, path: &str) -> Result<T, String> {

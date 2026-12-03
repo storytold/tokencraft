@@ -5,6 +5,11 @@ import { gatewayRoutes } from "./production-routes.mjs";
 
 const [image, revision, gatewayRevision = revision] = process.argv.slice(2);
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+const {
+  TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: bingoService,
+  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: bingoOrigin,
+  TOKENCRAFT_CRAFT_IDENTITY_ISSUER: bingoIssuer,
+} = process.env;
 if (!/^[a-f0-9]{32}$/.test(accountId ?? "") ||
     !/^[a-f0-9]{40}$/.test(revision ?? "") ||
     !/^[a-f0-9]{40}$/.test(gatewayRevision ?? "") ||
@@ -35,6 +40,17 @@ if (release.source_revision !== revision || release.static_preview === true || r
   throw new Error("Build the same-origin hosted console from the gateway revision");
 }
 
+if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(bingoService ?? "")) {
+  throw new Error("Set TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID to the Bingo HTTPS VPC Service ID");
+}
+const privateUrl = new URL(bingoOrigin ?? "");
+const issuer = new URL(bingoIssuer ?? "");
+if (![privateUrl, issuer].every((url) =>
+  url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash
+) || privateUrl.pathname !== "/" || !/^\/realms\/[^/]+$/.test(issuer.pathname)) {
+  throw new Error("Set the Bingo private HTTPS origin and full public Keycloak realm issuer");
+}
+
 const providerPilot = process.env.TOKENCRAFT_PROVIDER_PILOT === "true";
 const catalog = providerPilot
   ? JSON.stringify(JSON.parse(readFileSync(new URL("provider-pilot.json", import.meta.url), "utf8")))
@@ -52,9 +68,10 @@ console.log(JSON.stringify({
     CONSOLE_ORIGIN: "https://tokencraft-console.brandon-396.workers.dev",
     SOURCE_REVISION: gatewayRevision,
     TOKENCRAFT_PROVIDER_CATALOG: catalog,
-    TOKENCRAFT_ARTCRAFT_ISSUER: "https://auth.craft.ing/realms/artcraft",
-    TOKENCRAFT_ARTCRAFT_CLIENT_ID: "craft-tokencraft",
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: privateUrl.origin,
+    TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer.href,
   },
+  vpc_services: [{ binding: "TOKENCRAFT_CRAFT_IDENTITY_SERVICE", service_id: bingoService }],
   version_metadata: { binding: "WORKER_VERSION" },
   triggers: { crons: providerPilot ? ["* * * * *"] : [] },
   ...(providerPilot && { observability: { enabled: true, logs: { invocation_logs: false } } }),

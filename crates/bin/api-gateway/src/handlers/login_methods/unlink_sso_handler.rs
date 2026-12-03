@@ -21,6 +21,7 @@ use crate::state::AppState;
   security(("session_cookie" = [])),
   params(("sso_id" = String, Path, description = "SSO connection id (`sso_…`)")),
   responses(
+    (status = 403, description = "Manage linked sign-in methods in ArtCraft ID"),
     (status = 200, description = "Disconnected", body = OkResponse),
     (status = 400, description = "Invalid id"),
     (status = 403, description = "No password and no verified email — removal could lock the user out"),
@@ -33,6 +34,9 @@ pub async fn unlink_sso_handler(
   headers: HeaderMap,
   Path(sso_id): Path<String>,
 ) -> ApiResult<Json<OkResponse>> {
+  if auth.shared {
+    return Err(ApiError::Forbidden("manage your sign-in methods in ArtCraft ID".into()));
+  }
   let sso_id: SsoConnectionId = sso_id.parse().map_err(|_| ApiError::BadRequest("invalid connection id".into()))?;
   let meta = req_meta(&headers);
   service::unlink_sso(&state.pool, &auth, &sso_id, meta.ip.as_deref()).await?;

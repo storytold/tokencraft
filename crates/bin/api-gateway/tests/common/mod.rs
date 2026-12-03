@@ -19,6 +19,7 @@ pub fn test_state(pool: db::PgPool) -> AppState {
   AppState {
     pool,
     jwt: Arc::new(JwtKeys::new(JWT_SECRET)),
+    craft_identity: None,
     cookie_domain: "localhost".into(),
     cookie_secure: false,
     app_base_url: "http://localhost:3000".into(),
@@ -30,7 +31,6 @@ pub fn test_state(pool: db::PgPool) -> AppState {
     status_message: None,
     google: None,
     github: None,
-    artcraft: None,
   }
 }
 
