@@ -1,10 +1,13 @@
 """Verify production with commerce off and with Stripe infrastructure staged."""
 
 import argparse
-from contextlib import ExitStack
+from base64 import urlsafe_b64encode
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
 from functools import partial
 import hmac
 from http.client import HTTPSConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -13,12 +16,110 @@ import signal
 import ssl
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Thread
 from time import monotonic, sleep, time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from billing_ingress import check_browser, ingress
 from postgres_tools import create_tls_files, postgres_bin
 from smoke_workflow_contract import ComputeFixture, FIXTURES, HOST, ROOT, command, compute_profile, loopback_port, ready, service
+
+
+@contextmanager
+def bingo_fixture(origin, certificate, key):
+    """A private loopback Bingo fixture; all identity, state and cookies are synthetic."""
+    def handle(value):
+        return urlsafe_b64encode(bytes([value]) * 32).decode().rstrip("=")
+
+    issuer = "https://identity.example.test/realms/fixture"
+    principal = "5150ae61-c4f9-4d12-a092-000000000001"
+    operation = "4699eabc-908e-4cb7-bb20-000000000001"
+    linked_user = None
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            nonlocal linked_user
+            if self.headers.get("Authorization") != f"Bearer {handle(1)}":
+                self.send_error(401)
+                return
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            path = self.path.removeprefix("/v1/products/tokencraft/")
+            if path == "browser/options":
+                result = {"enterpriseSso": False}
+            elif path == "browser/start":
+                query = urlencode({"state": handle(2), "redirect_uri": origin + "/v1/auth/craft/callback"})
+                result = {"authorizationUrl": f"{issuer}/protocol/openid-connect/auth?{query}",
+                          "browserBinding": handle(3)}
+            elif path == "browser/finish":
+                assert data == {"state": handle(2), "code": "synthetic-code", "browserBinding": handle(3)}
+                result = {"signIn": handle(4), "linked": False, "provisioning": {
+                    "principalId": principal, "verifiedEmail": "commerce-off@example.test",
+                    "keycloakSubject": principal,
+                }}
+            elif path == "provisioning/begin":
+                assert data == {"signIn": handle(4)}
+                result = {"operationId": operation}
+            elif path == "provisioning/complete":
+                assert data["signIn"] == handle(4) and data["operationId"] == operation
+                linked_user = data["localAccountId"]
+                result = {"localAccountId": linked_user}
+            elif path == "sessions/issue":
+                assert data == {"signIn": handle(4)} and linked_user
+                result = {"session": handle(5), "localAccountId": linked_user,
+                          "expiresAt": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}
+            elif path == "sessions/check":
+                assert data == {"session": handle(5)} and linked_user
+                result = {"localAccountId": linked_user}
+            else:
+                self.send_error(404)
+                return
+            payload = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer((HOST, 0), Handler) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(certificate, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield {
+                "TOKENCRAFT_CRAFT_IDENTITY_ORIGIN": f"https://localhost:{server.server_port}",
+                "TOKENCRAFT_CRAFT_IDENTITY_ISSUER": issuer,
+                "TOKENCRAFT_CRAFT_IDENTITY_SECRET": handle(1),
+            }
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def fixture_cookie(headers, name):
+    return next(value for value in headers.get_all("Set-Cookie", []) if value.startswith(name + "="))
+
+
+def bingo_session(call):
+    credentials = {"email": "legacy-denied@example.test", "password": token_hex(24)}
+    call("/v1/auth/signup", 403, method="POST", body=credentials)
+    assert not call("/v1/auth/craft", 200)[0]["legacy_sign_in"]
+    started, headers = call("/v1/auth/craft/start", 200, method="POST", body={"action": "sign_in"})
+    browser = fixture_cookie(headers, "__Host-tokencraft-shared-browser").split(";", 1)[0]
+    state = parse_qs(urlsplit(started["authorization_url"]).query)["state"][0]
+    _, callback = call("/v1/auth/craft/callback?" + urlencode({"code": "synthetic-code", "state": state}),
+                       303, headers={"Cookie": browser})
+    provision = fixture_cookie(callback, "__Host-tokencraft-shared-provision").split(";", 1)[0]
+    attempt = parse_qs(urlsplit(callback["Location"]).query)["attempt"][0]
+    _, signed = call("/v1/auth/craft/provision", 200, method="POST", body={"attempt": attempt, "confirmed": True},
+                     headers={"Cookie": provision})
+    cookie = fixture_cookie(signed, "__Host-tokencraft-shared")
+    assert "; Secure" in cookie and "; HttpOnly" in cookie
+    return {"Cookie": cookie.split(";", 1)[0]}
 
 
 def verify_stripe_staging(call, session, scope, signing_key):
@@ -105,7 +206,9 @@ def verify(gateway, admin, folder, console):
         servers["partner"].RequestHandlerClass = KeyedProvider
         servers["partner"].fixture_key = token_hex(24)
         origin = stack.enter_context(ingress(gateway_port, console or folder, tls=(certificate, server_key)))
+        identity = stack.enter_context(bingo_fixture(origin, certificate, server_key))
         env = dict(path, FOUNDATION_ENV="production", COOKIE_SECURE="true", APP_BASE_URL=origin,
+                   TOKENCRAFT_CRAFT_IDENTITY_CA_FILE=str(ca), **identity,
                    DATABASE_URL=url("tokencraft_runtime", runtime_password), API_GATEWAY_PORT=str(gateway_port),
                    TOKENCRAFT_CORE_CATALOG=str(catalog_path), TOKENCRAFT_LOCAL_CHAT_BINDINGS=str(bindings_path),
                    TOKENCRAFT_LOCAL_CHAT_KEY_PARTNER=servers["partner"].fixture_key, SESSION_SECRET=token_hex(32),
@@ -133,11 +236,7 @@ def verify(gateway, admin, folder, console):
                 connection.close()
 
         assert call("/v1/commerce", 200)[0] == {"managed_credits": False, "checkout": False}
-        _, signed = call("/v1/auth/signup", 201, method="POST", body={
-            "email": "commerce-off@example.test", "display_name": "Self-hosted fixture", "password": token_hex(24),
-        })
-        assert "; Secure" in signed["Set-Cookie"]
-        session = {"Cookie": signed["Set-Cookie"].split(";", 1)[0]}
+        session = bingo_session(call)
         account = call("/v1/accounts", 200, headers=session)[0]["accounts"][0]["account_id"]
         scope = f"?account_id={account}"
         project = next(row["id"] for row in call("/v1/projects" + scope, 200, headers=session)[0] if row["is_default"])
@@ -190,7 +289,7 @@ def verify(gateway, admin, folder, console):
                        cwd=folder, env=postgres_env) == "0|0|0"
         print("PASS production HTTPS and PostgreSQL TLS, operator key and compute, budgets, scoped exports and zero checkout or wallet activity")
         if console:
-            check_browser(origin, "off")
+            check_browser(origin, "off", cookie=session["Cookie"])
 
         checkout_password = token_hex(24)
         command(*psql, "-c", f"CREATE ROLE tokencraft_checkout LOGIN PASSWORD '{checkout_password}'",
@@ -208,7 +307,7 @@ def verify(gateway, admin, folder, console):
         stack.enter_context(service("production-stripe-paused", [gateway], folder, stripe_env, lambda: ready(stripe_port)))
         verify_stripe_staging(partial(call, target=stripe_origin), session, scope, signing_key)
         if console:
-            check_browser(stripe_origin, "stripe-paused")
+            check_browser(stripe_origin, "stripe-paused", cookie=session["Cookie"])
         unpaused = subprocess.run([gateway], cwd=folder, env=dict(stripe_env,
             API_GATEWAY_PORT=str(loopback_port()), TOKENCRAFT_PAUSE_NEW_CHECKOUTS="false"),
             capture_output=True, text=True, timeout=15)

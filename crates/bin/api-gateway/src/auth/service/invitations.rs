@@ -132,6 +132,16 @@ pub async fn resolve_invitation(pool: &db::PgPool, code_or_token: &str) -> ApiRe
   Ok(inv)
 }
 
+pub(crate) async fn resolve_invitation_code(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  code: &str,
+) -> ApiResult<Invitation> {
+  let inv = invitations::find_invitation_by_code(&mut **tx, code).await?
+    .ok_or_else(|| ApiError::NotFound("invitation not found".into()))?;
+  ensure_invitation_open(&inv)?;
+  Ok(inv)
+}
+
 /// An open invitation enriched with what the join page needs to branch (accounts.md §4):
 /// the account's name for "join {account} as {role}?", and whether a user already exists for
 /// the invited email (existing user → login screen; no user → locked-email signup).

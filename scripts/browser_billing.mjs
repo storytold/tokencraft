@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 
@@ -8,12 +9,19 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 try {
   const context = await browser.newContext({ ignoreHTTPSErrors: origin.startsWith("https://") });
-  const email = "billing-" + randomUUID() + "@example.test";
-  const signup = await context.request.post(origin + "/v1/auth/signup", {
-    headers: { Origin: origin },
-    data: { email, password: randomUUID(), display_name: "Billing browser fixture" },
-  });
-  assert.equal(signup.status(), 201);
+  const cookie = readFileSync(0, "utf8").trim();
+  if (cookie) {
+    assert.ok(cookie.startsWith("__Host-tokencraft-shared="));
+    const [name, value] = cookie.split("=", 2);
+    await context.addCookies([{ name, value, url: origin, secure: true, httpOnly: true, sameSite: "Lax" }]);
+  } else {
+    const email = "billing-" + randomUUID() + "@example.test";
+    const signup = await context.request.post(origin + "/v1/auth/signup", {
+      headers: { Origin: origin },
+      data: { email, password: randomUUID(), display_name: "Billing browser fixture" },
+    });
+    assert.equal(signup.status(), 201);
+  }
   const accounts = await (await context.request.get(origin + "/v1/accounts")).json();
   const account = accounts.accounts[0].account_id;
   const page = await context.newPage();

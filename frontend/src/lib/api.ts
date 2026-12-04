@@ -463,7 +463,30 @@ function pageQuery(before?: string, limit = 25): string {
 
 /* ── Auth ── */
 
+export type CraftSignInOptions = {
+  enabled: boolean;
+  legacy_sign_in: boolean;
+  enterprise_sso: boolean;
+  legacy_github_proof: boolean;
+  legacy_google_proof: boolean;
+  legacy_artcraft_portal?: string;
+  sign_in_methods_url?: string;
+};
+
 export const api = {
+  craftAvailability: (signal?: AbortSignal) => request<CraftSignInOptions>("GET", "/v1/auth/craft", undefined, signal),
+  craftSignIn: (details?: ({ email: string; password: string } | { invitation?: string; reauthenticate?: boolean })
+    & { organization?: string; return_to?: string }) => request<{ authorization_url: string }>(
+    "POST", "/v1/auth/craft/start", details && "password" in details
+      ? { action: "connect", ...details } : { action: "sign_in", ...details },
+  ),
+  craftSignInWithProvider: (provider: "google" | "github", organization?: string, returnTo?: string) => request<{ authorization_url: string }>(
+    "POST", "/v1/auth/craft/start", { action: `connect_${provider}`, organization, return_to: returnTo },
+  ),
+  confirmCraftLink: () => request<void>("POST", "/v1/auth/craft/confirm", { confirmed: true }),
+  provisionCraftProfile: (attempt: string) => request<{ redirect_to: string }>(
+    "POST", "/v1/auth/craft/provision", { confirmed: true, attempt },
+  ),
   /** `invitation` (a code or magic-link token) redeems an invite during signup: the email
    * must match the invite's, and the user joins the inviting org instead of getting their
    * own. */
@@ -491,14 +514,6 @@ export const api = {
   /* ── Login methods (settings): password entry + SSO connections ── */
 
   listLoginMethods: () => request<ApiLoginMethods>("GET", "/v1/auth/login_methods"),
-
-  artcraftAvailability: (signal: AbortSignal) =>
-    request<{ enabled: boolean }>("GET", "/v1/auth/craft", undefined, signal),
-
-  startArtcraft: (returnTo: string, link: boolean, signal?: AbortSignal, verifyEmail?: boolean) =>
-    request<{ authorization_url: string }>("POST", "/v1/auth/craft/start", {
-      return_to: returnTo, link, verify_email: verifyEmail || undefined,
-    }, signal),
 
   /** Link Google to the CURRENT user (verified server-side; 409 if linked elsewhere). */
   linkGoogle: (credential: string) =>

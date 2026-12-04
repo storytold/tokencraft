@@ -12,6 +12,7 @@ use crate::auth::token::JwtKeys;
 pub struct AppState {
   pub pool: PgPool,
   pub jwt: Arc<JwtKeys>,
+  pub craft_identity: Option<Arc<crate::auth::craft_identity::CraftIdentity>>,
   /// Cookie `Domain` attribute.
   pub cookie_domain: String,
   /// Whether to set the `Secure` cookie attribute.
@@ -40,5 +41,10 @@ pub struct AppState {
   pub google: Option<Arc<crate::auth::google::GoogleAuth>>,
   /// GitHub code exchanger. `None` when GITHUB_CLIENT_ID/SECRET are unset — same graceful-off.
   pub github: Option<Arc<crate::auth::github::GithubAuth>>,
-  pub artcraft: Option<Arc<crate::auth::artcraft::ArtcraftAuth>>,
+}
+
+impl AppState {
+  pub(crate) fn requires_craft_sign_in(&self) -> bool {
+    self.environment.is_hosted()
+  }
 }

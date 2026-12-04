@@ -44,6 +44,9 @@ pub(crate) async fn start_session(
   meta: &ReqMeta,
   created_via: SessionCreationType,
 ) -> ApiResult<AuthOutcome> {
+  if db_queries::craft_identity::has_account(&mut **tx, &user.id).await? {
+    return Err(ApiError::Unauthorized("sign in with Craft Identity".into()));
+  }
   let session = sessions::create_session(
     &mut **tx,
     sessions::NewSession {

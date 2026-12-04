@@ -47,6 +47,7 @@ BEGIN
           AND c.relname NOT IN ('gateway_credit_accounts', 'gateway_credit_holds', 'gateway_credit_postings',
                                 'gateway_credit_admission_control')
           AND c.relname NOT LIKE 'gateway_checkout_%'
+          AND c.relname NOT LIKE 'craft_identity_%'
     LOOP
         CASE relation.relkind
             WHEN 'S' THEN
@@ -58,6 +59,24 @@ BEGIN
                                relation.relname, runtime_name);
         END CASE;
     END LOOP;
+
+    IF to_regclass('public.craft_identity_accounts') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT ON public.craft_identity_accounts TO %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE (session_version) ON public.craft_identity_sessions TO %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_browser_flows,
+                       public.craft_identity_confirms TO %I', runtime_name);
+    END IF;
+    IF to_regclass('public.craft_identity_github_proofs') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_github_proofs TO %I', runtime_name);
+    END IF;
+    IF to_regclass('public.craft_identity_provider_proofs') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_provider_proofs TO %I', runtime_name);
+    END IF;
+    IF to_regclass('public.craft_identity_provision_attempts') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT ON public.craft_identity_provision_attempts,
+                       public.craft_identity_provisioned TO %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_provision_cancellations TO %I', runtime_name);
+    END IF;
 
     IF to_regclass('public.gateway_credit_accounts') IS NOT NULL THEN
         EXECUTE format('REVOKE ALL ON FUNCTION public.gateway_credit_grant(text, text, bigint)

@@ -71,7 +71,7 @@ def ingress(gateway_port, console, *, tls=None):
             thread.join()
 
 
-def check_browser(origin, mode):
+def check_browser(origin, mode, *, cookie=None):
     script = Path(__file__).with_name("browser_billing.mjs")
     env = {key: os.environ[key] for key in ("PATH", "PLAYWRIGHT_MODULE", "CHROMIUM_PATH") if key in os.environ}
-    subprocess.run(["node", script, origin, mode], env=env, timeout=90, check=True)
+    subprocess.run(["node", script, origin, mode], env=env, input=cookie or "", text=True, timeout=90, check=True)

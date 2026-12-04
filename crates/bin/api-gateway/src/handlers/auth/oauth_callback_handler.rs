@@ -39,6 +39,7 @@ pub struct OAuthCallbackBody {
     (status = 200, description = "Logged in (created on first visit); session cookie set", body = AuthSuccessResponse),
     (status = 400, description = "Unsupported provider, missing field, or that provider is not configured on this server"),
     (status = 401, description = "The credential/code failed verification"),
+    (status = 403, description = "ArtCraft ID is required for hosted sign-in"),
     (status = 409, description = "Email exists without this SSO link — log in to link")
   )
 )]
@@ -48,6 +49,7 @@ pub async fn oauth_callback_handler(
   headers: HeaderMap,
   Json(body): Json<OAuthCallbackBody>,
 ) -> ApiResult<Response> {
+  super::require_legacy_sign_in(&state)?;
   let verified = verify_sso_identity(
     &state,
     &provider,

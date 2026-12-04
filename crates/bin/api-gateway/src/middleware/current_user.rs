@@ -8,10 +8,11 @@ use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use chrono::Utc;
 
-use db_queries::{sessions, users, User};
+use db_queries::{craft_identity as craft_queries, sessions, users, User};
 use ids::{SessionId, UserId};
 
 use crate::auth::cookie::{session_cookie, SessionCookie};
+use crate::auth::craft_identity as craft;
 use crate::auth::token::SessionClaims;
 use crate::error::ApiError;
 use crate::gateway_demo::{credential_read, CredentialRead};
@@ -23,6 +24,7 @@ pub struct AuthContext {
   pub user: User,
   pub session_id: SessionId,
   impersonating: bool,
+  pub(crate) shared: bool,
 }
 
 impl AuthContext {
@@ -48,35 +50,74 @@ impl AuthContext {
   }
 
   pub(crate) async fn authenticate(headers: &HeaderMap, state: &AppState) -> Result<Self, ApiError> {
-    let claims = session_claims(headers, state)?;
-    credential_read(&state.pool, CredentialRead::Session, async |connection| {
-      Self::load_session(connection, claims).await
-    }).await
+    let presented = credential(headers, state).await?;
+    let result = credential_read(&state.pool, CredentialRead::Session, async |connection| {
+      Self::load_session(connection, presented, state.craft_identity.is_some()).await
+    }).await?;
+    result.check_legacy_link(state).await
   }
 
-  pub(crate) async fn authenticate_on<'e>(
-    exec: impl sqlx::PgExecutor<'e>,
+  pub(crate) async fn authenticate_on(
+    exec: &mut sqlx::PgConnection,
     headers: &HeaderMap,
     state: &AppState,
   ) -> Result<Self, ApiError> {
-    Self::load_session(exec, session_claims(headers, state)?).await
+    let presented = credential(headers, state).await?;
+    Self::load_session(exec, presented, state.craft_identity.is_some()).await?.check_legacy_link(state).await
   }
 
-  async fn load_session<'e>(
-    exec: impl sqlx::PgExecutor<'e>,
-    claims: SessionClaims,
+  async fn load_session(
+    exec: &mut sqlx::PgConnection,
+    presented: Credential,
+    require_writer: bool,
   ) -> Result<Self, ApiError> {
-    // Read ownership, revocation, and the current user version from the same snapshot.
-    let session_id = SessionId::from_trusted(claims.sid);
-    let user_id = UserId::from_trusted(claims.uid);
-    let session = sessions::find_authenticated_session(exec, &session_id, &user_id, claims.sv)
+    if require_writer && !craft_queries::on_writer(&mut *exec).await? { return Err(craft::unavailable()); }
+    let (session_id, user_id, version, shared) = match presented {
+      Credential::Shared { digest, user } => {
+        let (id, version) = craft_queries::session_binding(&mut *exec, &digest).await?.ok_or_else(craft::invalid_session)?;
+        (SessionId::from_trusted(id), user, version, true)
+      }
+      Credential::Legacy(claims) => {
+        let user = UserId::from_trusted(claims.uid);
+        if craft_queries::has_account(&mut *exec, &user).await? { return Err(craft::invalid_session()); }
+        (SessionId::from_trusted(claims.sid), user, claims.sv, false)
+      }
+    };
+    let session = sessions::find_authenticated_session(&mut *exec, &session_id, &user_id, version)
       .await?
       .ok_or_else(|| ApiError::Unauthorized("invalid session".into()))?;
     if session.expires_at <= Utc::now() {
       return Err(ApiError::Unauthorized("session expired".into()));
     }
 
-    Ok(AuthContext { user: session.user, session_id, impersonating: session.impersonating })
+    Ok(AuthContext { user: session.user, session_id, impersonating: session.impersonating, shared })
+  }
+
+  async fn check_legacy_link(self, state: &AppState) -> Result<Self, ApiError> {
+    if !self.shared {
+      if let Some(client) = &state.craft_identity {
+        if client.linked(&self.user.id).await? { return Err(craft::invalid_session()); }
+      }
+    }
+    Ok(self)
+  }
+}
+
+enum Credential {
+  Legacy(SessionClaims),
+  Shared { digest: [u8; 32], user: UserId },
+}
+
+async fn credential(headers: &HeaderMap, state: &AppState) -> Result<Credential, ApiError> {
+  match craft::opaque_cookie(headers, craft::SESSION_COOKIE) {
+    SessionCookie::Token(token) => {
+      let client = state.craft_identity.as_ref().ok_or_else(craft::unavailable)?;
+      let user = client.check(token).await?;
+      Ok(Credential::Shared { digest: client.handle_digest(token), user })
+    }
+    SessionCookie::Missing if state.requires_craft_sign_in() => Err(craft::invalid_session()),
+    SessionCookie::Missing => Ok(Credential::Legacy(session_claims(headers, state)?)),
+    SessionCookie::Invalid => Err(craft::invalid_session()),
   }
 }
 

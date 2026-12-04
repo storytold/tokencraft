@@ -84,14 +84,22 @@ jobs:
         env:
           TOKENCRAFT_SOURCE_REVISION: ${{ github.sha }}
           TOKENCRAFT_REQUIRE_SOURCE_REVISION: "1"
+          BINGO_ENABLED: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ENABLED == 'true' }}
           VITE_API_BASE_URL: ""
           VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
           GATEWAY_IMAGE: ${{ inputs.gateway_image }}
+          TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID }}
+          TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN }}
+          TOKENCRAFT_CRAFT_IDENTITY_ISSUER: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ISSUER }}
         run: |
           [[ "$TOKENCRAFT_GATEWAY_SOURCE_REVISION" =~ ^[a-f0-9]{40}$ ]]
           if [[ "$TOKENCRAFT_GATEWAY_SOURCE_REVISION" != "$GITHUB_SHA" ]]; then
             git fetch --no-tags --depth=1 origin "$TOKENCRAFT_GATEWAY_SOURCE_REVISION"
           fi
+          test "$BINGO_ENABLED" = true
+          test -n "$TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID"
+          test -n "$TOKENCRAFT_CRAFT_IDENTITY_ORIGIN"
+          test -n "$TOKENCRAFT_CRAFT_IDENTITY_ISSUER"
           npm --prefix frontend ci --ignore-scripts
           npm --prefix frontend run build
           node scripts/console_security_headers.mjs --cloudflare > frontend/dist/_headers
@@ -115,7 +123,7 @@ jobs:
           if ! npx --offline --yes "wrangler@$WRANGLER_VERSION" secret list --format json --config "$RUNNER_TEMP/wrangler.json" |
             jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
               --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --argjson stripeSecrets "$stripe_secrets" '
-              (["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_ARTCRAFT_CLIENT_SECRET"] +
+              (["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_CRAFT_IDENTITY_SECRET"] +
                 (if $pilot == "true" then ["FAL_KEY"] else [] end) +
                 (if $artcraft == "true" then ["TOKENCRAFT_PROVIDER_CREDENTIAL_KEY"] else [] end) +
                 (if $stripe == "paused" then $stripeSecrets else [] end)) as $required |
@@ -154,7 +162,7 @@ jobs:
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/catalog/artcraft-models.json" |
                 cmp - frontend/public/catalog/artcraft-models.json
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/auth/craft" |
-                jq -e '.enabled == true' >/dev/null
+                jq -e '.enabled == true and .legacy_sign_in == false' >/dev/null
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/features" |
                 jq -e --arg disabled "$TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS" '
                   ($disabled == "false") as $enabled | .byok == $enabled and .workflows == $enabled

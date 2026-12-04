@@ -13,9 +13,11 @@ const runtime = {
   TOKENCRAFT_ARTCRAFT_INFERENCE: "true",
   TOKENCRAFT_PROVIDER_CREDENTIAL_KEY: "fixture-vault-key",
   FAL_KEY: "fixture-fal-key",
-  TOKENCRAFT_ARTCRAFT_ISSUER: "https://identity.example.test/realms/example",
-  TOKENCRAFT_ARTCRAFT_CLIENT_ID: "fixture-client",
-  TOKENCRAFT_ARTCRAFT_CLIENT_SECRET: "fixture-identity-secret",
+  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.example.test",
+  TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://identity.example.test/realms/example",
+  TOKENCRAFT_CRAFT_IDENTITY_SECRET: "s".repeat(43),
+  TOKENCRAFT_CRAFT_IDENTITY_SERVICE: {},
+  TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: "00000000-0000-0000-0000-000000000001",
 };
 
 test("a console-only release uses the same gateway name with inference enabled", async () => {
@@ -28,8 +30,10 @@ test("a console-only release uses the same gateway name with inference enabled",
 
 test("changes to shipped runtime inputs select a fresh gateway", async () => {
   const existing = await gatewayName(runtime);
-  for (const key of Object.keys(runtime)) {
-    assert.notEqual(await gatewayName({ ...runtime, [key]: `${runtime[key]}-changed` }), existing, key);
+  for (const [key, value] of Object.entries(runtime)) {
+    if (key === "TOKENCRAFT_CRAFT_IDENTITY_SERVICE") continue;
+    const changed = key === "TOKENCRAFT_CRAFT_IDENTITY_SECRET" ? "t".repeat(43) : `${value}-changed`;
+    assert.notEqual(await gatewayName({ ...runtime, [key]: changed }), existing, key);
   }
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_PROVIDER_CATALOG: undefined }), existing);
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_ARTCRAFT_INFERENCE: undefined }), existing);
@@ -92,4 +96,13 @@ test("staged Stripe reaches the gateway with checkout purchases paused", async (
     assert.notEqual(await gatewayName({ ...staged, [key]: `${value}-rotated` }), await gatewayName(staged));
   }
   assert.throws(() => gatewayRuntime({ ...staged, TOKENCRAFT_STRIPE_CHECKOUT: "open" }), /Unknown Cloudflare Stripe/);
+});
+
+
+test("Bingo fails closed without the private binding and keeps identity inputs out of unrelated variables", () => {
+  const { processEnv } = gatewayRuntime(runtime);
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, runtime.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN);
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_SECRET, runtime.TOKENCRAFT_CRAFT_IDENTITY_SECRET);
+  assert.equal(Object.hasOwn(processEnv, "TOKENCRAFT_CRAFT_IDENTITY_SERVICE"), false);
+  assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_SERVICE: undefined }), /Bingo VPC binding/);
 });

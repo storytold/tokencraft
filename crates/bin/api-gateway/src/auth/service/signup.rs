@@ -78,30 +78,40 @@ pub async fn signup(pool: &db::PgPool, jwt: &JwtKeys, args: SignupArgs<'_>, meta
     }
     Err(error) => return Err(error.into()),
   };
-  match &invitation {
-    // Normal signup: the user's own organization, with them as owner.
-    None => {
-      let account = accounts::create_account(
-        &mut *tx,
-        accounts::NewAccount { name: None, placeholder_business_name: &crate::business_names::random_business_name() },
-      )
-      .await?;
-      members::create_membership(&mut *tx, &account.id, &user.id, enums::MemberRole::Owner).await?;
-      provision_new_user(&mut tx, &user, &account, meta).await?;
-    }
-    // Invited signup (flow 1): membership in the INVITING account only — no personal org.
-    // The accept writes the member_added/invitation_accepted audit rows; account_created
-    // would be a lie here, so provisioning is just the avatar.
-    Some(inv) => {
-      create_default_avatar(&mut tx, &user).await?;
-      accept_open_invitation(&mut tx, inv, &user.id, false, meta.ip.as_deref()).await?;
-    }
-  }
+  provision_signup_membership(&mut tx, &user, invitation.as_ref(), meta).await?;
   let created_via =
     if invitation.is_some() { SessionCreationType::InvitedSignup } else { SessionCreationType::Signup };
   let outcome = start_session(&mut tx, jwt, user, meta, created_via).await?;
   tx.commit().await?;
   Ok(outcome)
+}
+
+pub(crate) async fn provision_signup_membership(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  user: &User,
+  invitation: Option<&Invitation>,
+  meta: &ReqMeta,
+) -> ApiResult<()> {
+  match invitation {
+    // Normal signup: the user's own organization, with them as owner.
+    None => {
+      let account = accounts::create_account(
+        &mut **tx,
+        accounts::NewAccount { name: None, placeholder_business_name: &crate::business_names::random_business_name() },
+      )
+      .await?;
+      members::create_membership(&mut **tx, &account.id, &user.id, enums::MemberRole::Owner).await?;
+      provision_new_user(tx, user, &account, meta).await?;
+    }
+    // Invited signup (flow 1): membership in the INVITING account only — no personal org.
+    // The accept writes the member_added/invitation_accepted audit rows; account_created
+    // would be a lie here, so provisioning is just the avatar.
+    Some(inv) => {
+      create_default_avatar(tx, user).await?;
+      accept_open_invitation(tx, inv, &user.id, false, meta.ip.as_deref()).await?;
+    }
+  }
+  Ok(())
 }
 
 fn duplicate_signup() -> ApiError {
