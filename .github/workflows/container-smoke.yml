@@ -170,12 +170,12 @@ jobs:
             exit 0
           fi
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            readiness_headers=$(mktemp)
-            trap 'rm -f "$readiness_headers"' EXIT
-            curl -fsS --max-time 30 -D "$readiness_headers" https://tokencraft-console.brandon-396.workers.dev/ready |
-              jq -e '.ready == true' >/dev/null
-            live_revision=$(awk 'tolower($1) == "tokencraft-source-revision:" {sub(/\r$/, "", $2); print $2}' "$readiness_headers")
-            [[ "$live_revision" =~ ^[a-f0-9]{40}$ ]]
+            test -n "$CLOUDFLARE_API_TOKEN"
+            version=$(npx --yes wrangler@4.170.0 deployments list --name tokencraft-console --json |
+              node deploy/cloudflare/production-profile.mjs active-version)
+            active_gateway=$(npx --offline --yes wrangler@4.170.0 versions view "$version" --name tokencraft-console --json |
+              node deploy/cloudflare/production-profile.mjs active-gateway)
+            live_revision=$(jq -er '.revision' <<< "$active_gateway")
             git fetch --no-tags --depth=1 origin "$live_revision"
             plan=$(node deploy/cloudflare/production-release.mjs "$live_revision" "$GITHUB_SHA")
             if [[ "$plan" != gateway ]]; then

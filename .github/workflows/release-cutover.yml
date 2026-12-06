@@ -6,6 +6,7 @@ name: Release cutover
     branches: [main]
   pull_request:
     paths:
+      - '.github/workflows/cloudflare-production.yml'
       - '.github/workflows/release-cutover.yml'
       - '.github/scripts/install-postgresql17-ubuntu.sh'
       - 'Cargo.lock'

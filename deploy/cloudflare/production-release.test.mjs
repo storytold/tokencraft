@@ -6,6 +6,8 @@ test("reuses the active gateway for console, documentation, and release tooling"
   assert.equal(releasePlan([]), "reuse");
   assert.equal(releasePlan([
     "frontend/src/App.tsx", "docs/deployment.md", ".github/workflows/cloudflare-production.yml",
+    ".github/workflows/release-cutover.yml",
+    "deploy/cloudflare/production-profile.mjs", "deploy/cloudflare/production-profile.test.mjs",
   ]), "reuse");
 });
 

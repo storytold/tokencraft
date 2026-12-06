@@ -42,18 +42,72 @@ permissions:
   actions: read
   contents: read
 
-concurrency:
-  group: tokencraft-cloudflare-production
-  cancel-in-progress: false
-
 jobs:
-  deploy:
+  verify:
     if: >-
       github.repository == 'storytold/tokencraft' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      current: ${{ steps.checks.outputs.current }}
+    steps:
+      - name: Verify release prerequisites
+        id: checks
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_REVISION" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          while true; do
+            remote_main=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main)
+            read -r revision _ <<< "$remote_main"
+            if [[ "$revision" != "$RELEASE_REVISION" ]]; then
+              echo 'A newer commit is already on main. Skipping this release.'
+              exit 0
+            fi
+            ready=true
+            for workflow in ci.yml release-cutover.yml; do
+              result=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+                -f branch=main -f event=push -f head_sha="$RELEASE_REVISION" -f per_page=1 |
+                jq -er --arg revision "$RELEASE_REVISION" --arg repository "$GITHUB_REPOSITORY" '
+                  .workflow_runs[0] as $run |
+                  if $run == null then "waiting"
+                  elif $run.head_sha != $revision or $run.head_branch != "main" or $run.event != "push" or
+                    $run.head_repository.full_name != $repository then error("Unexpected release check run")
+                  elif $run.status != "completed" then "waiting"
+                  else $run.conclusion end')
+              case "$result" in
+                success) ;;
+                waiting) ready=false ;;
+                *)
+                  echo "::error::$workflow concluded $result for $RELEASE_REVISION. Production release stopped."
+                  exit 1
+                  ;;
+              esac
+            done
+            if [[ "$ready" == true ]]; then
+              echo 'current=true' >> "$GITHUB_OUTPUT"
+              break
+            fi
+            sleep 60
+          done
+
+  deploy:
+    needs: verify
+    if: needs.verify.outputs.current == 'true'
+    concurrency:
+      group: tokencraft-cloudflare-production
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -118,16 +172,12 @@ jobs:
             node deploy/cloudflare/production-profile.mjs "$INFERENCE_PROFILE" "$STRIPE_CHECKOUT" >> "$GITHUB_ENV"
           fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$gateway_revision" != "$RELEASE_REVISION" ]]; then
-            live_revision=$(jq -er '.resources.bindings[] | select(.name == "SOURCE_REVISION" and .type == "plain_text") | .text' "$version_file")
-            live_image=$(jq -er '.resources.bindings[] | select(.name == "TOKENCRAFT_GATEWAY_IMAGE" and .type == "plain_text") | .text' "$version_file")
-            [[ "$live_revision" =~ ^[a-f0-9]{40}$ ]]
-            [[ "$live_image" =~ ^registry\.cloudflare\.com/"$CLOUDFLARE_ACCOUNT_ID"/tokencraft-gateway@sha256:[a-f0-9]{64}$ ]]
+            active_gateway=$(node deploy/cloudflare/production-profile.mjs active-gateway < "$version_file")
+            live_revision=$(jq -er '.revision' <<< "$active_gateway")
+            live_image=$(jq -er '.image' <<< "$active_gateway")
           fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
-            disabled=$(curl -fsS --max-time 20 "$PRODUCTION_ORIGIN/v1/features" | jq -er '
-              if .byok == false and .workflows == false then "true"
-              elif .byok == true and .workflows == true then "false"
-              else error("Unexpected live feature settings") end')
+            disabled=$(jq -er '.disabled | tostring' <<< "$active_gateway")
             git fetch --no-tags --depth=1 origin "$live_revision"
             plan=$(node deploy/cloudflare/production-release.mjs "$live_revision" "$RELEASE_REVISION")
             case "$plan" in

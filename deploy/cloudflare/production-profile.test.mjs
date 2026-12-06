@@ -1,11 +1,35 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activeVersion, productionProfile, stripeProfile } from "./production-profile.mjs";
+import { activeGateway, activeVersion, productionProfile, stripeProfile } from "./production-profile.mjs";
 
 const fal = { type: "plain_text", name: "TOKENCRAFT_PROVIDER_CATALOG",
   text: JSON.stringify({ version: 1, offers: [{ id: "fal_flux_schnell" }] }) };
 const artcraft = { type: "plain_text", name: "TOKENCRAFT_ARTCRAFT_INFERENCE", text: "true" };
 const worker = (bindings) => ({ resources: { bindings } });
+const plain = (name, text) => ({ type: "plain_text", name, text });
+const account = "a".repeat(32);
+const revision = "b".repeat(40);
+const image = `registry.cloudflare.com/${account}/tokencraft-gateway@sha256:${"c".repeat(64)}`;
+const gateway = [plain("SOURCE_REVISION", revision), plain("TOKENCRAFT_GATEWAY_IMAGE", image)];
+
+test("release planning recovers the active image and feature setting from Worker metadata", () => {
+  assert.deepEqual(activeGateway(worker(gateway), account), { revision, image, disabled: false });
+  assert.deepEqual(activeGateway(worker([
+    ...gateway, plain("TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS", "true"),
+  ]), account), { revision, image, disabled: true });
+});
+
+test("release planning rejects invalid and ambiguous active gateway metadata", () => {
+  assert.throws(() => activeGateway(worker([gateway[0]]), account), /verified gateway image and revision/);
+  assert.throws(() => activeGateway(worker([...gateway, gateway[0]]), account), /unsupported SOURCE_REVISION/);
+  assert.throws(() => activeGateway(worker(gateway), "d".repeat(32)), /verified gateway image and revision/);
+  assert.throws(() => activeGateway(worker([
+    gateway[0], plain("TOKENCRAFT_GATEWAY_IMAGE", `${image}@sha256:extra`),
+  ]), account), /verified gateway image and revision/);
+  assert.throws(() => activeGateway(worker([
+    ...gateway, { type: "secret_text", name: "TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS" },
+  ]), account), /unsupported TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS/);
+});
 
 test("preserve retains the modes in the active configuration", () => {
   assert.deepEqual(productionProfile("preserve", worker([fal, artcraft, { name: "FAL_KEY", type: "secret_text" }])),

@@ -12,6 +12,32 @@ export function activeVersion(deployments) {
   return version.version_id;
 }
 
+function plainBinding(version, name) {
+  const bindings = version?.resources?.bindings;
+  if (!Array.isArray(bindings)) throw new Error("The active Worker configuration is unavailable");
+  const matches = bindings.filter((binding) => binding.name === name);
+  if (matches.length > 1 ||
+      (matches.length === 1 && (matches[0].type !== "plain_text" || typeof matches[0].text !== "string"))) {
+    throw new Error(`The active Worker has an unsupported ${name} binding`);
+  }
+  return matches[0]?.text;
+}
+
+export function activeGateway(version, accountId) {
+  const revision = plainBinding(version, "SOURCE_REVISION");
+  const image = plainBinding(version, "TOKENCRAFT_GATEWAY_IMAGE");
+  const disabled = plainBinding(version, "TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS");
+  const prefix = `registry.cloudflare.com/${accountId}/tokencraft-gateway@sha256:`;
+  if (!/^[a-f0-9]{32}$/.test(accountId ?? "") || !/^[a-f0-9]{40}$/.test(revision ?? "") ||
+      !image?.startsWith(prefix) || !/^[a-f0-9]{64}$/.test(image.slice(prefix.length))) {
+    throw new Error("The active Worker does not identify a verified gateway image and revision");
+  }
+  if (disabled !== undefined && disabled !== "true" && disabled !== "false") {
+    throw new Error("The active Worker has an unsupported BYOK and Workflows setting");
+  }
+  return { revision, image, disabled: disabled === "true" };
+}
+
 export function productionProfile(mode, version) {
   if (mode === "none") return { fal: false, artcraft: false };
   if (mode === "fal") return { fal: true, artcraft: false };
@@ -67,6 +93,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   try {
     if (mode === "active-version") {
       console.log(activeVersion(JSON.parse(readFileSync(0, "utf8"))));
+    } else if (mode === "active-gateway") {
+      console.log(JSON.stringify(activeGateway(JSON.parse(readFileSync(0, "utf8")), process.env.CLOUDFLARE_ACCOUNT_ID)));
     } else {
       const version = mode === "preserve" || stripeMode === "preserve"
         ? JSON.parse(readFileSync(0, "utf8"))
