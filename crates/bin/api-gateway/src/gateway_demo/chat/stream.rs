@@ -126,9 +126,13 @@ impl Reader {
             chat_streams::record_detach(&self.state.pool, &self.accepted.id),
         )
         .await;
-        if let Ok(Err(error)) = result {
-            tracing::debug!(sqlstate = ?error.as_database_error().and_then(|error| error.code()),
-                "could not record chat stream detachment");
+        match result {
+            Ok(Err(error)) => tracing::debug!(
+                sqlstate = ?error.as_database_error().and_then(|error| error.code()),
+                "could not record chat stream detachment"
+            ),
+            Err(_) => tracing::debug!("recording chat stream detachment timed out"),
+            Ok(Ok(_)) => {}
         }
     }
 
