@@ -158,6 +158,7 @@ Pick the variant by what the button does:
 - **Loading:** content that waits for data shows a `skeleton` block shaped like what replaces it, so nothing moves when the data arrives. Check the loading, empty, error and permission states of every view you change.
 - **Breakpoints:** use Tailwind's: `sm` 640, `md` 768, `lg` 1024, `xl` 1280. Write mobile-first (`md:grid-cols-2`). Use an arbitrary breakpoint only when content needs it.
 - **Landing hero:** the prism is a live 3D scene, loaded as its own chunk. It is still on phones and under reduced motion, and falls back to an image without WebGL 2.
+- **Landing sections:** the prism appears again as a line drawing beside the open-source copy, in a small scene that shares the hero's chunk. It mounts when it first scrolls into view, runs only while it is on screen, and follows the scroll; under reduced motion it holds still, and without WebGL 2 the copy stands alone. From 1024px wide the routing explorer stands in one row, with a ray from the gateway to each route, and a light runs the request's path to the selected route; under reduced motion the light is off. Blocks marked `landing-reveal` enter once as they scroll into view.
 
 ## Accessibility
 

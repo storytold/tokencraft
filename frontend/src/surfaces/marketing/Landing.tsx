@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowUpRight, AudioLines, Box, Check, ChevronDown, Database, GitBranch, Github, Globe, Image, KeyRound, ListTree, MessageSquare, Pause, Play, Terminal, Video, type LucideIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Container, LogoMark, buttonClass } from "@/components/ui";
@@ -10,6 +10,7 @@ import "./landing.css";
 
 // three.js loads only when the hero can draw it.
 const PrismScene = lazy(() => import("./PrismScene"));
+const PrismBlueprint = lazy(() => import("./PrismScene").then((scenes) => ({ default: scenes.PrismBlueprint })));
 const canDraw3d = () => {
   try { return Boolean(document.createElement("canvas").getContext("webgl2")); } catch { return false; }
 };
@@ -89,6 +90,35 @@ const routingExamples: RoutingExample[] = [
 ];
 
 const minimumRating = 8;
+
+/** A two-digit place in a list: 01, 02, 03. */
+const ordinal = (index: number) => String(index + 1).padStart(2, "0");
+
+/** A card's place in its row, for the staggered entrance, and its colour from the hero's rays. */
+const rayStyle = (index: number) => ({ "--i": index, "--ray": `var(--ray-${index + 1})` }) as CSSProperties;
+
+/** The frame of a small 3D scene. The scene mounts when the frame first scrolls into view, and runs only while it is on screen. */
+function Stage({ className, children }: { className: string; children: (running: boolean) => ReactNode }) {
+  const [view, setView] = useState<"unseen" | "on" | "off">("unseen");
+  const watch = useCallback((frame: HTMLDivElement | null) => {
+    if (!frame) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      setView((now) => (entry.isIntersecting ? "on" : now === "unseen" ? now : "off"));
+    });
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div className={className} ref={watch} aria-hidden>
+      {view !== "unseen" && (
+        <Suspense fallback={null}>
+          {children(view === "on" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches)}
+        </Suspense>
+      )}
+    </div>
+  );
+}
 
 export default function Landing() {
   const { user } = useAuth();
@@ -194,11 +224,12 @@ export default function Landing() {
             <Link to="/models" className={outlineCta}>Browse all models</Link>
           </div>
           <ul className="landing-catalog-grid landing-reveal">
-            {catalogLinks.map(({ icon: Icon, title, body, to }) => (
-              <li key={title}>
+            {catalogLinks.map(({ icon: Icon, title, body, to }, index) => (
+              <li key={title} style={rayStyle(index)}>
                 <Link to={to}>
                   <div className="landing-catalog-card-header">
                     <span className="landing-icon"><Icon size={21} strokeWidth={1.65} aria-hidden /></span>
+                    <span className="hud" aria-hidden>{ordinal(index)}</span>
                     <ArrowUpRight size={17} aria-hidden />
                   </div>
                   <div><h3>{title}</h3><p>{body}</p></div>
@@ -212,12 +243,20 @@ export default function Landing() {
       <section className="landing-open-source" aria-labelledby="landing-open-source-title">
         <Container>
           <div className="landing-open-source-panel landing-reveal">
-            <span className="landing-icon"><Github size={25} strokeWidth={1.65} aria-hidden /></span>
-            <div>
+            <div className="landing-open-source-copy">
+              <p className="landing-kicker">Open source</p>
               <h2 id="landing-open-source-title">The best part? It’s open source.</h2>
               <p>Read the gateway code, see how it routes requests, and run TokenCraft on your own infrastructure.</p>
+              <a className={outlineCta} href="https://github.com/storytold/tokencraft"><Github size={18} aria-hidden /> View on GitHub</a>
             </div>
-            <a className={outlineCta} href="https://github.com/storytold/tokencraft">View on GitHub</a>
+            {webgl && (
+              <div className="landing-blueprint grid-bg" aria-hidden>
+                <Stage className="landing-blueprint-art">
+                  {(running) => <PrismBlueprint light={mode !== "dark"} running={running} />}
+                </Stage>
+                <p className="hud">Fig. 01 · The gateway, opened up</p>
+              </div>
+            )}
           </div>
         </Container>
       </section>
@@ -228,10 +267,10 @@ export default function Landing() {
             <p className="landing-kicker">For developers</p>
             <h2 id="landing-platform-title" className="landing-heading">Built for real workflows.</h2>
           </div>
-          <ul className="landing-feature-grid landing-reveal">
-            {features.map(({ icon: Icon, title, body }) => (
-              <li key={title}>
-                <Icon size={23} strokeWidth={1.65} aria-hidden />
+          <ul className="landing-rail landing-reveal">
+            {features.map(({ icon: Icon, title, body }, index) => (
+              <li key={title} style={rayStyle(index * 2)}>
+                <span className="landing-icon"><Icon size={21} strokeWidth={1.65} aria-hidden /></span>
                 <h3>{title}</h3>
                 <p>{body}</p>
               </li>
@@ -284,7 +323,8 @@ function RoutingExplorer() {
       </div>
 
       <div id="landing-routing-example">
-        <div className="landing-route-flow" key={example.label}>
+        {/* Keyed so the entrance and the running light start over together when the request or the selection changes. */}
+        <div className="landing-route-flow" key={`${example.label}-${checkRating}`}>
           <div className="landing-routing-journey">
             <div className="landing-request">
               <span className="landing-icon"><RequestIcon size={21} strokeWidth={1.7} aria-hidden /></span>
@@ -298,8 +338,14 @@ function RoutingExplorer() {
           <div className="landing-route-candidates">
             <p className="landing-offers-label">Model and provider options</p>
             <ul className="landing-offers">
-              {routes.map((route) => (
-                <li key={route.provider} className={route === selected ? "landing-offer-selected" : undefined} data-excluded={Boolean(route.excluded)}>
+              {routes.map((route, index) => (
+                <li
+                  key={route.provider}
+                  className={route === selected ? "landing-offer-selected" : undefined}
+                  data-excluded={Boolean(route.excluded)}
+                  // The route's place above or below the middle of the list, which is where its ray leaves the gateway.
+                  style={{ "--row": index - (routes.length - 1) / 2 } as CSSProperties}
+                >
                   <div>
                     <strong>{route.model}</strong>
                     <span>{route.provider}{checkRating && route.rating !== undefined && ` · ${route.rating}/10`}</span>

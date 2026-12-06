@@ -5,6 +5,22 @@
   --landing-night-muted: #b4c1c0;
   --landing-night-border: #33403f;
   --landing-section-space: clamp(3rem, 6vw, 5.5rem);
+  /* The hero's five rays, then the amber accent: the spectrum that marks the cards, the beam and the closing panel. */
+  --ray-1: #0284c7;
+  --ray-2: #0891b2;
+  --ray-3: hsl(var(--brand));
+  --ray-4: #059669;
+  --ray-5: #65a30d;
+  --ray-6: hsl(var(--accent));
+  --spectrum: var(--ray-1), var(--ray-2), var(--ray-3), var(--ray-4), var(--ray-5);
+}
+
+/* On dark the rays are the colours the prism casts in PrismScene. */
+.dark .landing-page {
+  --ray-1: #38bdf8;
+  --ray-2: #22d3ee;
+  --ray-4: #6ee7b7;
+  --ray-5: #bef264;
 }
 
 .landing-page :is(a, button, summary, input):focus-visible {
@@ -170,12 +186,12 @@
   color: hsl(var(--brand));
 }
 
-.landing-feature-grid h3 {
+.landing-rail h3 {
   font-size: 1.125rem;
   font-weight: 750;
 }
 
-.landing-feature-grid p,
+.landing-rail p,
 .landing-cta p {
   margin-top: 0.3rem;
   color: hsl(var(--muted));
@@ -306,7 +322,8 @@
   background: #132b29;
 }
 
-.landing-gateway-node svg { flex: none; width: 2.625rem; height: 2.625rem; }
+/* The panel is dark in both themes, so the mark takes the panel's teal, not the theme's. */
+.landing-gateway-node svg { flex: none; width: 2.625rem; height: 2.625rem; color: var(--landing-warm); }
 .landing-gateway-node::after {
   inset: 50% auto auto 100%;
   width: calc(var(--route-gap) - var(--route-branch));
@@ -368,6 +385,91 @@
 
 .landing-offer-selected :is(strong, span) { color: #a7f3e4; }
 .landing-offer-result { min-width: 0; text-align: right; }
+
+/*
+ * From 1024px the request, the gateway and the routes stand in one row. The request's wire runs into the gateway's mark,
+ * and a ray fans out from the mark to each route, as the hero's prism splits its beam.
+ */
+@media (width >= 64rem) {
+  .landing-route-flow {
+    --gateway: 11rem;
+    --mark: 4.5rem;
+    /* From the request to the gateway's mark, and from the mark across to the routes. */
+    --wire: calc(var(--route-gap) + (var(--gateway) - var(--mark)) / 2);
+    /* shortcut: a row and the gap under it, for routes whose text stays on its two lines; measure the rows if they come to wrap. */
+    --pitch: 4.15rem;
+    grid-template-columns: minmax(0, 1fr) var(--gateway) minmax(0, 1.3fr);
+    /* Room for the routes' label, which stands above the row so the request, the gateway and the middle route share one line. */
+    padding-top: 1.75rem;
+  }
+
+  .landing-routing-journey { display: contents; }
+  .landing-request:first-child::after,
+  .landing-gateway-node::after,
+  .landing-offers::before { content: none; }
+
+  /* The gateway is a square mark with its name under it. */
+  .landing-gateway-node {
+    justify-content: center;
+    justify-self: center;
+    width: var(--mark);
+    height: var(--mark);
+    padding: 0;
+  }
+
+  .landing-gateway-node svg { width: 2.25rem; height: 2.25rem; }
+  .landing-gateway-node > div {
+    position: absolute;
+    inset: calc(100% + 0.6rem) auto auto 50%;
+    width: max-content;
+    translate: -50%;
+    text-align: center;
+  }
+
+  .landing-gateway-node::before {
+    position: absolute;
+    inset: 50% 100% auto auto;
+    width: var(--wire);
+    height: 1px;
+    background: var(--landing-warm);
+    content: "";
+    pointer-events: none;
+  }
+
+  .landing-route-candidates { position: relative; }
+  .landing-offers-label {
+    position: absolute;
+    inset: auto 0 100%;
+  }
+
+  /* A route's ray starts at the gateway's mark and turns to reach the route's row. */
+  .landing-offers li {
+    --drop: calc(var(--row) * var(--pitch));
+    --reach: hypot(var(--wire), var(--drop));
+    --slope: atan2(var(--drop), var(--wire));
+  }
+
+  .landing-offers li::before,
+  .landing-offer-selected::after {
+    inset: calc(50% - var(--drop)) auto auto calc(-1 * var(--wire));
+    transform-origin: 0 50%;
+    rotate: var(--slope);
+  }
+
+  .landing-offers li::before {
+    width: var(--reach);
+    opacity: 0.55;
+  }
+
+  .landing-offers li[data-excluded="true"]::before {
+    background: repeating-linear-gradient(90deg, var(--landing-night-muted) 0 0.25rem, transparent 0.25rem 0.6rem);
+  }
+
+  .landing-offers .landing-offer-selected::before {
+    background: var(--landing-warm);
+    opacity: 1;
+  }
+}
 
 .landing-route-total {
   display: grid;
@@ -444,26 +546,40 @@
 }
 
 .landing-catalog-grid a {
+  position: relative;
   display: grid;
-  align-content: start;
-  gap: 1rem;
+  align-content: space-between;
+  gap: clamp(1.5rem, 3.2vw, 2.75rem);
   height: 100%;
   padding: clamp(1rem, 2.4vw, 1.75rem);
   background: hsl(var(--surface));
 }
 
-.landing-catalog-grid a:hover { background: hsl(var(--bg)); }
+/* Each card carries one ray: a tab on its top edge at rest, the whole edge under the pointer or focus. */
+.landing-catalog-grid a::before {
+  position: absolute;
+  inset: -1px 0 auto;
+  height: 2px;
+  background: var(--ray);
+  content: "";
+  transform: scaleX(0.14);
+  transform-origin: left;
+}
+
+.landing-catalog-grid a:is(:hover, :focus-visible)::before { transform: none; }
+.landing-catalog-grid a:hover { background: linear-gradient(color-mix(in srgb, var(--ray) 10%, transparent), transparent 75%) hsl(var(--bg)); }
 .landing-catalog-grid a:focus-visible { outline-offset: -4px; }
 
 .landing-catalog-card-header {
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
-  gap: 1rem;
+  gap: 0.6rem;
   color: hsl(var(--muted));
 }
 
+.landing-catalog-card-header .hud { margin-inline-start: auto; }
 .landing-catalog-grid a:hover .landing-catalog-card-header { color: hsl(var(--brand)); }
+.landing-catalog-grid a:hover .landing-catalog-card-header > svg { transform: translate(2px, -2px); }
 
 .landing-catalog-grid h3 { font-size: 1.2rem; font-weight: 750; }
 .landing-catalog-grid p {
@@ -474,58 +590,130 @@
 }
 
 .landing-open-source > div { padding-top: clamp(1.25rem, 4vw, 3rem); }
+
+/* Copy beside the blueprint. Without WebGL the copy has the panel to itself. */
 .landing-open-source-panel {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 1rem 1.25rem;
-  padding: clamp(1.1rem, 3.5vw, 2.6rem);
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
   border: 1px solid hsl(var(--border));
   background: hsl(var(--surface));
 }
 
-.landing-open-source-panel .landing-icon { width: 3.25rem; height: 3.25rem; }
-.landing-open-source-panel h2 {
-  scroll-margin-block-start: 6rem;
-  font-size: clamp(1.55rem, 2.8vw, 2.5rem);
-  font-weight: 800;
-  letter-spacing: -0.045em;
-  line-height: 1.1;
+.landing-open-source-copy {
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  gap: 1rem;
+  padding: var(--space-panel);
 }
 
-.landing-open-source-panel p {
-  margin-top: 0.5rem;
+.landing-open-source-copy h2 {
+  scroll-margin-block-start: 6rem;
+  font-size: clamp(1.75rem, 3.2vw, 2.75rem);
+  font-weight: 800;
+  letter-spacing: -0.045em;
+  line-height: 1.08;
+}
+
+.landing-open-source-copy > p:not(.landing-kicker) {
+  max-width: 44ch;
   color: hsl(var(--muted));
-  line-height: 1.55;
+  font-size: clamp(1rem, 1.35vw, 1.125rem);
+  line-height: 1.6;
+}
+
+.landing-open-source-copy .landing-button { margin-top: 0.5rem; }
+
+.landing-blueprint {
+  position: relative;
+  min-height: clamp(15rem, 27vw, 21rem);
+  border-inline-start: 1px solid hsl(var(--border));
+  background-color: hsl(var(--bg));
+}
+
+.landing-blueprint-art { position: absolute; inset: 0; }
+.landing-blueprint .hud {
+  position: absolute;
+  inset: auto auto 0.9rem 1rem;
+  padding-inline: 0.4rem;
+  background: hsl(var(--bg));
+  color: hsl(var(--faint));
 }
 
 .landing-platform .landing-heading { max-width: none; }
-.landing-feature-grid {
+
+/* The developer features are stops on one beam, which draws across as the list scrolls into view. */
+.landing-rail {
+  --rail-drop: 2.25rem;
+  position: relative;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1.5rem;
-  margin-top: 1.75rem;
+  margin-top: 2.5rem;
+  padding-top: var(--rail-drop);
 }
 
-.landing-feature-grid li { border-top: 1px solid hsl(var(--border)); padding-top: 1.2rem; }
-.landing-feature-grid svg { margin-bottom: 0.7rem; color: hsl(var(--brand)); }
-.landing-feature-grid p { max-width: 34ch; }
+.landing-rail::before,
+.landing-rail::after,
+.landing-rail li::before,
+.landing-cta::before {
+  position: absolute;
+  content: "";
+}
+
+.landing-rail::before,
+.landing-rail::after {
+  inset: 0 0 auto;
+  height: 1px;
+  background: hsl(var(--border));
+}
+
+.landing-rail::after,
+.landing-cta::before {
+  height: 2px;
+  background: linear-gradient(var(--beam-turn, 90deg), var(--spectrum));
+  transform-origin: left top;
+}
+
+.landing-rail li { position: relative; }
+
+/* A stop: the prism's diamond in its feature's ray, centred on the beam. */
+.landing-rail li::before {
+  inset: calc(1px - var(--rail-drop) - 0.3125rem) auto auto 0.25rem;
+  width: 0.625rem;
+  height: 0.625rem;
+  outline: 3px solid hsl(var(--bg));
+  background: var(--ray);
+  transform: rotate(45deg);
+}
+
+.landing-rail .landing-icon { margin-bottom: 0.9rem; }
+.landing-rail p { max-width: 34ch; }
+
 .landing-cta {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 1.15rem 2rem;
   margin-top: clamp(2.2rem, 5vw, 4.25rem);
-  padding: clamp(1.2rem, 3vw, 2rem);
+  padding: var(--space-panel);
   border: 1px solid hsl(var(--border));
   background: hsl(var(--surface));
 }
 
+/* The rays, gathered back into one beam along the panel's top edge. */
+.landing-cta::before {
+  inset: -1px -1px auto;
+  height: 3px;
+}
+
 .landing-cta h3 {
-  font-size: clamp(1.45rem, 2.6vw, 2.05rem);
+  font-size: clamp(1.6rem, 3vw, 2.5rem);
   font-weight: 800;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.04em;
   line-height: 1.08;
 }
 
@@ -544,6 +732,21 @@
   to { opacity: 1; transform: none; }
 }
 
+/* A light crosses its wire in the first two fifths of the cycle, then waits for the next one. */
+@keyframes landing-run {
+  0% { opacity: 0; transform: none; }
+  5%, 35% { opacity: 1; }
+  40%, 100% { opacity: 0; transform: translateX(calc(var(--reach) - 100%)); }
+}
+
+@keyframes landing-draw {
+  from { scale: var(--draw-from, 0 1); }
+}
+
+@keyframes landing-light {
+  from { background: hsl(var(--line-strong)); }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .landing-hero-art { animation: landing-art-enter 1050ms ease-out both; }
   .landing-hero-content > * { animation: landing-enter 680ms cubic-bezier(0.2, 0.65, 0.25, 1) both; }
@@ -556,6 +759,59 @@
   .landing-route-flow { animation: landing-scroll-in 260ms ease-out; }
   .landing-catalog-grid a,
   .landing-explorer-controls button { transition: background-color 150ms, border-color 150ms, color 150ms, opacity 150ms; }
+  .landing-catalog-grid a::before { transition: transform 240ms var(--ease); }
+  .landing-catalog-card-header > svg { transition: transform 150ms var(--ease); }
+
+  /* Cards and stops follow each other in. */
+  :is(.landing-catalog-grid, .landing-rail)[data-visible] > li {
+    animation: landing-scroll-in 540ms ease-out both;
+    animation-delay: calc(var(--i) * 60ms);
+  }
+
+  /* Lines wait undrawn until their block scrolls into view, then draw from their start. */
+  .landing-reveal:not([data-visible]) .landing-kicker::before,
+  .landing-rail:not([data-visible])::after,
+  .landing-cta:not([data-visible])::before { scale: var(--draw-from, 0 1); }
+  .landing-rail:not([data-visible]) li::before { background: hsl(var(--line-strong)); }
+
+  .landing-reveal[data-visible] .landing-kicker::before { transform-origin: left; animation: landing-draw 600ms var(--ease) both; }
+  .landing-rail[data-visible]::after,
+  .landing-cta[data-visible]::before { animation: landing-draw 900ms var(--ease) both; }
+  @media (width >= 64rem) {
+    /* The explorer's wires draw out from the request: its own wire first, then the rays. */
+    .landing-explorer:not([data-visible]) .landing-gateway-node::before,
+    .landing-explorer:not([data-visible]) .landing-offers li::before { scale: 0 1; }
+    .landing-explorer[data-visible] .landing-gateway-node::before { transform-origin: left; animation: landing-draw 320ms var(--ease) both; }
+    .landing-explorer[data-visible] .landing-offers li::before { animation: landing-draw 380ms var(--ease) 260ms both; }
+
+    /* Then a light runs the request's path: along its wire into the gateway, and out along the selected route's ray. */
+    .landing-explorer[data-visible] .landing-gateway-node::after,
+    .landing-explorer[data-visible] .landing-offer-selected::after {
+      --cycle: 2.8s;
+      position: absolute;
+      width: 2.75rem;
+      height: 0.5rem;
+      translate: 0 -50%;
+      background: radial-gradient(closest-side, #e6fffa, color-mix(in srgb, var(--landing-warm) 55%, transparent) 55%, transparent);
+      content: "";
+      opacity: 0;
+      pointer-events: none;
+      animation: landing-run var(--cycle) linear 700ms infinite;
+    }
+
+    .landing-explorer[data-visible] .landing-gateway-node::after {
+      --reach: var(--wire);
+      inset: 50% auto auto calc(-1 * var(--wire));
+    }
+
+    .landing-explorer[data-visible] .landing-offer-selected::after { animation-delay: calc(700ms + var(--cycle) * 0.38); }
+  }
+
+  /* Each stop lights as the beam reaches it. */
+  .landing-rail[data-visible] li::before {
+    animation: landing-light 300ms ease-out both;
+    animation-delay: calc(var(--i) * 150ms + 100ms);
+  }
 }
 
 /* Side rails sit one gutter outside the column, so content keeps the header's edge and never touches a rail. */
@@ -597,6 +853,7 @@
 
 @media (max-width: 42rem) {
   .landing-explorer-controls { width: 100%; }
+
   .landing-route-flow {
     --route-branch: 0.65rem;
     grid-template-columns: minmax(0, 1fr);
@@ -606,21 +863,41 @@
   .landing-gateway-node::after { display: none; }
   .landing-route-candidates { padding-inline-start: var(--route-branch); }
 
-  .landing-open-source-panel {
-    grid-template-columns: auto minmax(0, 1fr);
-    align-items: start;
-    gap: 0.85rem;
+  .landing-open-source-panel { grid-auto-flow: row; }
+  .landing-blueprint {
+    order: -1;
+    min-height: 13rem;
+    border-inline-start: 0;
+    border-bottom: 1px solid hsl(var(--border));
   }
 
-  .landing-open-source-panel .landing-icon { width: 2.75rem; height: 2.75rem; }
-  .landing-open-source-panel .landing-button { grid-column: 2; justify-self: start; }
+  /* The beam runs down the side, with a stop beside each feature. */
+  .landing-rail {
+    --rail-drop: 1.75rem;
+    --draw-from: 1 0;
+    --beam-turn: 180deg;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.75rem;
+    padding: 0 0 0 var(--rail-drop);
+  }
+
+  .landing-rail::before,
+  .landing-rail::after {
+    inset: 0 auto 0 0;
+    width: 1px;
+    height: auto;
+  }
+
+  .landing-rail::after { width: 2px; }
+  .landing-rail li::before { inset: 1rem auto auto calc(1px - var(--rail-drop) - 0.3125rem); }
 }
 
-@media (max-width: 34rem) {
-  .landing-catalog-grid,
-  .landing-feature-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+@media (max-width: 48rem) {
+  .landing-catalog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 30rem) {
+  .landing-catalog-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 22rem) {
