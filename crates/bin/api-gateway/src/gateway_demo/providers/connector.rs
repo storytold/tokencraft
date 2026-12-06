@@ -643,12 +643,13 @@ impl Connector {
             return unconfirmed();
         };
         let header_delay = retry_after::delay_ms(response.headers(), SystemTime::now());
-        let Some(reply) = decode_json::<SubmitReply>(response)
-            .await
-            .ok()
-            .filter(|reply| reply.version == VERSION && reply.request_id == request_id)
-        else {
-            return unconfirmed();
+        let reply = match decode_json::<SubmitReply>(response).await {
+            Ok(reply) if reply.version == VERSION && reply.request_id == request_id => reply,
+            Ok(_) => return unconfirmed(),
+            Err(error) => {
+                tracing::debug!(?error, "could not decode connector submission reply");
+                return unconfirmed();
+            }
         };
         match reply.outcome {
             SubmitState::Accepted { handle } if valid_handle(&handle) => {
@@ -677,7 +678,13 @@ impl Connector {
     pub(in crate::gateway_demo) async fn billing_receipt(
         &self, request_id: &str, connector_handle: &str,
     ) -> Option<String> {
-        let reply = self.lookup_receipt(request_id, None, true).await.ok()?;
+        let reply = match self.lookup_receipt(request_id, None, true).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                tracing::debug!(?error, "could not look up connector billing receipt");
+                return None;
+            }
+        };
         (reply.handle == connector_handle).then_some(reply.provider_request_id).flatten()
             .filter(|id| id != request_id && valid_handle(id))
     }
@@ -869,7 +876,14 @@ impl Connector {
         .map_err(|_| FetchError::Unavailable)?;
         let (media_type, limit) = spec.contents();
         if response.status() == StatusCode::GONE && has_media_type(&response, "application/json") {
-            let expired = read_body(response, 1024).await.ok()
+            let body = match read_body(response, 1024).await {
+                Ok(body) => Some(body),
+                Err(error) => {
+                    tracing::debug!(?error, "could not read connector artifact error body");
+                    None
+                }
+            };
+            let expired = body
                 .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
                 .is_some_and(|body| body["error"].as_str() == Some("provider_artifact_expired"));
             return Err(if expired { FetchError::Expired } else { FetchError::Unavailable });
@@ -924,6 +938,7 @@ fn has_media_type(response: &reqwest::Response, expected: &str) -> bool {
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(expected))
 }
 
+#[derive(Debug)]
 pub(super) enum ReadError {
     Unavailable,
     RetryAfter(i32),

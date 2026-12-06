@@ -21,6 +21,7 @@ pub(super) enum Observation<T> {
     RetryAfter(i32),
 }
 
+#[derive(Debug)]
 pub(super) enum ResponseError {
     Transport,
     Invalid,
