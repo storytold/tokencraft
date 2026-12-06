@@ -49,8 +49,12 @@ pub(in crate::gateway_demo) async fn annotate(
 ) {
     warn_for_unverified(catalog, quote);
     let Some(providers) = providers else { return };
-    let Ok(document) = serde_json::to_value(&*quote) else {
-        return;
+    let document = match serde_json::to_value(&*quote) {
+        Ok(document) => document,
+        Err(error) => {
+            tracing::debug!(%error, "could not serialize quote for catalog rate verification");
+            return;
+        }
     };
     let scopes = quote
         .candidates
@@ -77,7 +81,7 @@ pub(in crate::gateway_demo) async fn annotate(
         return;
     }
     // Advisory enrichment is independent of quote calculation and availability.
-    let Ok(Some(active)) = catalog_rate_read(pool, async |connection| {
+    let active = match catalog_rate_read(pool, async |connection| {
         sqlx::query_scalar::<_, String>(
             "SELECT v.scope_digest FROM gateway_catalog_rate_verifications v
              WHERE v.scope_digest = ANY($1) AND v.valid_until > clock_timestamp()
@@ -90,8 +94,13 @@ pub(in crate::gateway_demo) async fn annotate(
         .fetch_all(connection)
         .await
     }).await
-    else {
-        return;
+    {
+        Ok(Some(active)) => active,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::debug!(?error, "could not read catalog rate verifications");
+            return;
+        }
     };
     let active = active.into_iter().collect::<HashSet<_>>();
     for (candidate, scope) in quote.candidates.iter_mut().zip(scopes) {
