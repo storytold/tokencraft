@@ -79,6 +79,7 @@ mod mcp;
 mod operations;
 mod operation_assets;
 mod storage_craft;
+mod craft_wallet;
 mod pdf_text;
 mod pdf_ocr;
 pub(crate) mod media;
@@ -331,6 +332,9 @@ pub(crate) use process::ProcessRole;
         commerce::create,
         commerce::status,
         commerce::refund,
+        craft_wallet::balance,
+        craft_wallet::start,
+        craft_wallet::status,
         handlers::result,
         artifacts::download,
         handlers::cancel,
@@ -392,6 +396,7 @@ pub(crate) struct DemoConfig {
     webhooks: Option<Arc<webhooks::WebhookConfig>>,
     providers: Option<Arc<providers::ProviderRuntime>>,
     storage_craft: Option<Arc<storage_craft::Settings>>,
+    craft_wallet: Option<Arc<craft_wallet::Settings>>,
     archives: Option<Arc<archive_blobs::ArchiveStorage>>,
     mcp: Option<mcp::Settings>,
     inference_apps: Option<inference_apps::Settings>,
@@ -418,6 +423,10 @@ impl DemoConfig {
     }
 
     pub(crate) async fn verify_funding_database(&self, pool: &db::PgPool, hosted: bool) -> anyhow::Result<()> {
+        if self.craft_wallet.is_none() {
+            anyhow::ensure!(!db_queries::gateway_craft_wallet::contains_sandbox_jobs(pool).await?,
+                "use a fresh database before running outside the Craft Wallet sandbox");
+        }
         if hosted || self.commerce.managed_credits() && !self.test_checkout {
             anyhow::ensure!(
                 !db_queries::gateway_checkout::contains_test_funding(pool).await?,
@@ -488,6 +497,9 @@ pub(crate) fn startup_config(
             std::env::var_os("TOKENCRAFT_STORAGE_CRAFT_ORIGIN").is_none(),
             "Storage Craft import requires the scoped gateway profile"
         );
+        anyhow::ensure!(std::env::var_os("TOKENCRAFT_CRAFT_WALLET_ORIGIN").is_none()
+            && std::env::var_os("TOKENCRAFT_CRAFT_WALLET_KEY").is_none(),
+            "Craft Wallet requires the scoped gateway profile");
         return Ok(None);
     };
     let hosted = environment.is_hosted();
@@ -516,13 +528,20 @@ pub(crate) fn startup_config(
     } else {
         None
     };
-    let commerce = commerce.with_checkout(checkout.is_some());
-    let providers = providers::ProviderRuntime::load(&catalog, session_secret, commerce.managed_credits())?.map(Arc::new);
+    let craft_wallet = craft_wallet::Settings::load(console_origin, environment.is_dev())?;
+    anyhow::ensure!(craft_wallet.is_none() || checkout_processors.is_empty(),
+        "use either Craft Wallet or TokenCraft checkout in a sandbox instance");
+    let commerce = commerce.with_checkout(checkout.is_some()).with_craft_wallet(craft_wallet.is_some());
+    let mut providers = providers::ProviderRuntime::load(&catalog, session_secret, commerce.managed_credits())?;
+    if let Some(runtime) = providers.as_mut() {
+        runtime.shared_wallet = craft_wallet.is_some();
+    }
+    let providers = providers.map(Arc::new);
     let storage_craft = if role.serves_api() { storage_craft::Settings::load(console_origin, session_secret, hosted)? } else { None };
     anyhow::ensure!(storage_craft.is_none() || providers.is_some(), "Storage Craft import requires encrypted input asset storage");
     if let Some(runtime) = &providers {
         runtime.pin_catalog(&mut catalog)?;
-        if test_checkout {
+        if test_checkout || craft_wallet.is_some() {
             consumer_funding::validate_test_checkout_bindings(&catalog, runtime)?;
         }
     }
@@ -549,6 +568,7 @@ pub(crate) fn startup_config(
         test_checkout,
         providers,
         storage_craft,
+        craft_wallet,
         catalog: Arc::new(CatalogStore::load(Arc::new(catalog))?),
         webhooks: webhooks::WebhookConfig::load(hosted)?.map(Arc::new),
         archives: archive_blobs::ArchiveStorage::load()?.map(Arc::new),
@@ -837,6 +857,7 @@ fn router(config: DemoConfig) -> Router<AppState> {
         .layer(Extension(config.workload_trust))
         .layer(Extension(config.providers))
         .layer(Extension(config.storage_craft))
+        .layer(Extension(config.craft_wallet.clone()))
         .layer(Extension(config.webhooks.clone()));
     let router = match config.webhooks {
         Some(webhooks) => router.merge(webhooks::router(webhooks, config.catalog)),
@@ -844,6 +865,10 @@ fn router(config: DemoConfig) -> Router<AppState> {
     };
     let router = match config.checkout {
         Some(checkout) => router.merge(commerce::routes(checkout)),
+        None => router,
+    };
+    let router = match config.craft_wallet {
+        Some(wallet) => router.merge(craft_wallet::routes(wallet)),
         None => router,
     };
     let archive_storage = config.archives.clone();
@@ -896,6 +921,9 @@ pub(crate) fn spawn_background_tasks(pool: db::PgPool, config: &DemoConfig) {
 
     if !config.role.runs_workers() {
         return;
+    }
+    if let Some(wallet) = &config.craft_wallet {
+        craft_wallet::spawn(pool.clone(), Arc::clone(wallet), Arc::clone(&config.readiness));
     }
     workflows::spawn(pool.clone(), config);
     cost_reconciliation::spawn(

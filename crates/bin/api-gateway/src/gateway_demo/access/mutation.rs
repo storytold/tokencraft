@@ -10,7 +10,7 @@ use crate::{authz::lock_account_role, error::{ApiError, ApiResult}, middleware::
 pub(super) enum Authority {
     AccountKey(ApiKeyId),
     ProjectKey { key: GatewayProjectKeyId, principal: GatewayPrincipalId },
-    Session { user: UserId, session: SessionId, version: i32 },
+    Session { user: UserId, session: SessionId, version: i32, impersonating: bool },
     Delegated { user: UserId, grant: GatewayMcpGrantId, access_hash: String },
     Workflow,
 }

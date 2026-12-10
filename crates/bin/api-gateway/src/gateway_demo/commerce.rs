@@ -45,6 +45,8 @@ enum CheckoutQueue {
 pub(super) struct Commerce {
     managed_credits: bool,
     checkout: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    craft_wallet: Option<bool>,
 }
 
 impl Commerce {
@@ -53,11 +55,17 @@ impl Commerce {
             managed_credits: std::env::var("TOKENCRAFT_ENABLE_MANAGED_CREDITS").as_deref()
                 == Ok("true"),
             checkout: false,
+            craft_wallet: None,
         }
     }
 
     pub(super) fn managed_credits(self) -> bool {
         self.managed_credits
+    }
+
+    pub(super) fn with_craft_wallet(mut self, enabled: bool) -> Self {
+        self.craft_wallet = enabled.then_some(true);
+        self
     }
 
     pub(super) fn with_checkout(mut self, checkout: bool) -> Self {

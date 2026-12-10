@@ -196,7 +196,7 @@ function WorkspaceLinks({ mobile = false, collapsed = false }: { mobile?: boolea
         ] : []),
         { to: scoped("/keys"), label: "API keys", icon: KeyRound },
         { to: scoped("/organization"), label: "Organization", icon: Building2 },
-        ...(commerce?.managed_credits ? [{ to: scoped("/billing"), label: "Billing", icon: CreditCard }] : []),
+        ...((commerce?.managed_credits || commerce?.craft_wallet) ? [{ to: scoped("/billing"), label: "Billing", icon: CreditCard }] : []),
       ],
     },
     {

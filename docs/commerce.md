@@ -4,6 +4,17 @@ The same TokenCraft gateway, worker and console artifacts serve hosted and self-
 
 With commerce off, configure provider bindings and credentials or point offers at compute you operate. Users can sign in to the deployment, use project keys, inspect usage and enforce budgets, and export scoped request events. The billing URL shows Usage. Top-up and wallet routes and the checkout worker are absent. The gateway needs no checkout database login, merchant account, or processor credentials in this mode.
 
+## Craft Wallet sandbox
+
+Craft Wallet is an optional shared USD ledger. It uses Stripe test Checkout with Adaptive Pricing and verifies ownership through Bingo. Use a disposable development gateway and loopback connector fixtures. Keep the existing checkout processor unset in this profile.
+
+1. Run [Craft Wallet](https://github.com/storytold/craft-service-infrastructure/blob/codex/craft-wallet-usd/craft-wallet/README.md) and Bingo with synthetic credentials. Use a TokenCraft personal account whose locally verified ArtCraft ID issuer, subject, and user ID match a registered Bingo product link.
+2. Apply migration 0206 and the runtime grants. Set `FOUNDATION_ENV=development`, `TOKENCRAFT_CRAFT_WALLET_ORIGIN`, and `TOKENCRAFT_CRAFT_WALLET_KEY` on the sandbox API and worker. The key is the `tokencraft` app credential from Craft Wallet. Set `APP_BASE_URL` to the console origin registered in the wallet. `GET /v1/commerce` reports `craft_wallet: true` when enabled.
+3. Open **Billing** from the personal account. Start a fixed USD top-up, complete Stripe test Checkout, and confirm that the wallet updates after payment verification. The console labels sandbox top-ups.
+4. To exercise spend, enable `TOKENCRAFT_ENABLE_MANAGED_CREDITS=true`, configure a paired fixed-price managed offer on a loopback connector, and open managed admissions. The personal owner's browser session queues a wallet hold before provider dispatch. The worker captures on durable success and releases on definite failure or cancellation. A denied reservation fails the queued request. Requests with an uncertain provider outcome keep the hold for reconciliation.
+
+The wallet integration leaves existing hosted checkout and TokenCraft credit balances intact in their normal deployments. Keep the wallet credential and worker running while reconciling sandbox operations. Use a fresh database before changing a sandbox gateway to ordinary or hosted mode. Production wallet funding requires the separate merchant, policy, and operations gates in the linked design.
+
 ## Stage Stripe infrastructure on Cloudflare
 
 The production release works with Stripe off and requires no Stripe account or secrets in that mode. The **Cloudflare production** workflow defaults to preserving the current setting. A Worker that has never staged Stripe resolves to **off**.

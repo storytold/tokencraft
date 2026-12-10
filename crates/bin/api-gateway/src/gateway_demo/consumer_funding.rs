@@ -376,6 +376,7 @@ struct CreditCharge {
 pub(super) async fn credits(
     State(state): State<AppState>,
     Extension(providers): Extension<Option<Arc<ProviderRuntime>>>,
+    Extension(shared): Extension<Option<Arc<super::craft_wallet::Settings>>>,
     auth: AuthContext,
     Query(query): Query<CreditsQuery>,
 ) -> ApiResult<Json<CreditSummary>> {
@@ -389,6 +390,19 @@ pub(super) async fn credits(
         return Err(owner_required());
     }
     let balance = gateway_credits::balance(&mut *tx, scope.account).await?;
+    if let Some(wallet) = shared {
+        let user = access::parse_id(&access.actor_id, "user")?;
+        let subject = db_queries::sso::artcraft_subject(&mut *tx, &user).await?
+            .ok_or_else(|| ApiError::Forbidden("Connect ArtCraft ID in settings to use Craft Wallet.".into()))?;
+        tx.commit().await?;
+        let shared = super::craft_wallet::linked_balance(&wallet, user.as_str(), subject).await?;
+        return Ok(Json(CreditSummary {
+            currency: "USD", posted_usd_nanos: shared.posted_usd_nanos, reserved_usd_nanos: shared.reserved_usd_nanos,
+            available_usd_nanos: shared.available_usd_nanos, request: None, recent_charges: None,
+            admissions_paused: balance.paused || shared.under_review
+                || !providers.is_some_and(|runtime| runtime.managed_credits_enabled),
+        }));
+    }
     let request = match query.request_id {
         Some(id) => gateway_credits::charge(&mut *tx, scope.account, scope.project, &access::parse_id(&id, "request_id")?)
             .await?

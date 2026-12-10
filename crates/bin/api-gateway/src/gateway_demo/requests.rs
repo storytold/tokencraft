@@ -1491,11 +1491,15 @@ async fn submit_inner(
         }
         super::credential_budgets::enforce(tx, access, reservation.max(estimate) > 0).await?;
         if matches!(quote.funding, Some(super::consumer_funding::Funding::ManagedCredits { .. })) {
-            use db_queries::gateway_credits::{Reservation, reserve};
-            match reserve(tx, &id).await? {
-                Reservation::Reserved => {}
-                Reservation::Paused => return Err(ApiError::ManagedCreditsPaused),
-                Reservation::Insufficient => return Err(ApiError::InsufficientCredits),
+            if providers.is_some_and(|runtime| runtime.shared_wallet) {
+                super::craft_wallet::queue(tx, access, &id, estimate).await?;
+            } else {
+                use db_queries::gateway_credits::{Reservation, reserve};
+                match reserve(tx, &id).await? {
+                    Reservation::Reserved => {}
+                    Reservation::Paused => return Err(ApiError::ManagedCreditsPaused),
+                    Reservation::Insufficient => return Err(ApiError::InsufficientCredits),
+                }
             }
         }
     }

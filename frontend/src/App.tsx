@@ -116,7 +116,7 @@ function LegacyExportsRoute() {
 function BillingRoute() {
   const commerce = useCommerce();
   if (!commerce) return <p role="status" className="text-muted">Loading billing availability…</p>;
-  return commerce.managed_credits ? <Billing /> : <Usage />;
+  return commerce.managed_credits || commerce.craft_wallet ? <Billing /> : <Usage />;
 }
 
 function WorkflowsRoute() {

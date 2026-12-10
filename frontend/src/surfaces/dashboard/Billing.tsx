@@ -4,6 +4,7 @@ import { Button, Card, Select } from "@/components/ui";
 import { useCommerce } from "@/lib/commerce";
 import { errorMessage, gatewayRequest, withProject } from "@/lib/gateway";
 import { useOrg } from "@/lib/org";
+import { CraftWalletBilling } from "./CraftWalletBilling";
 import { useProject } from "@/surfaces/projects/ProjectScope";
 import { WorkspaceHeader } from "./WorkspacePage";
 
@@ -45,6 +46,7 @@ export default function Billing() {
     <WorkspaceHeader title="Billing" />
     <p className="text-sm text-muted">Choose an organization to view its credits and payments.</p>
   </div>;
+  if (capabilities?.craft_wallet) return <CraftWalletBilling key={current.account_id} account={current.account_id} />;
   return <BillingAccount key={current.account_id} account={current.account_id}
     checkout={capabilities?.checkout === true}
     project={project?.id} requests={withScope("/requests")} />;
