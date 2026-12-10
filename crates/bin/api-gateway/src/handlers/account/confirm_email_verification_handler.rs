@@ -14,9 +14,15 @@ use crate::handlers::api_types::OkResponse;
 use crate::handlers::support::req_meta;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct EmailVerificationConfirmBody {
   pub token: String,
+}
+
+impl std::fmt::Debug for EmailVerificationConfirmBody {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("EmailVerificationConfirmBody").field("token", &"[redacted]").finish()
+  }
 }
 
 #[utoipa::path(
