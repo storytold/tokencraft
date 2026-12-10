@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Button, Card } from "@/components/ui";
+import { Button, Card, buttonClass } from "@/components/ui";
 import { errorMessage, gatewayRequest, withProject } from "@/lib/gateway";
 import { WorkspaceHeader } from "./WorkspacePage";
 
@@ -9,6 +9,22 @@ type Topup = { checkoutUrl: string | null; paidAt: string | null; expiresAt: str
 const packs = [1000, 2500, 5000];
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", currencyDisplay: "code" });
 const path = "/v1/billing/craft-wallet";
+
+function walletWindowUrl(raw: string | undefined) {
+  if (!raw) return;
+  try {
+    const origin = new URL(raw);
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
+    if ((origin.protocol === "https:" || (local && origin.protocol === "http:"))
+      && origin.pathname === "/" && !origin.search && !origin.hash && !origin.username && !origin.password) {
+      return new URL("/account", origin).href;
+    }
+  } catch {
+    return;
+  }
+}
+
+const accountUrl = walletWindowUrl(import.meta.env.VITE_CRAFT_WALLET_ACCOUNT_ORIGIN);
 
 export function CraftWalletBilling({ account }: { account: string }) {
   const [params] = useSearchParams();
@@ -85,6 +101,15 @@ export function CraftWalletBilling({ account }: { account: string }) {
         ? <p className="font-display text-3xl font-bold tabular-nums">{usd.format(Number(balance.availableUsdNanos) / 1e9)}</p>
         : !error && <p role="status">Loading balance…</p>}
       {balance?.underReview && <p role="status">Wallet spending and top-ups are paused for review.</p>}
+      {accountUrl && <a href={accountUrl} target="_blank" rel="noopener noreferrer"
+        className={buttonClass({ variant: "outline", size: "sm" })}
+        onClick={(event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          window.open(accountUrl, "_blank", "popup,noopener,noreferrer,width=500,height=760");
+        }}>
+        Manage Craft Wallet <span className="sr-only">(opens in a new window)</span>
+      </a>}
       <p className="text-sm text-muted">Use a Stripe test card. Checkout shows the charge in your local currency when supported.</p>
       <div className="flex flex-wrap gap-2">
         {packs.map((amount) => <Button key={amount} type="button" variant="outline"

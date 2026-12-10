@@ -36,14 +36,21 @@ WITH decision AS (
                r.provider_credential_binding_slot, r.provider_credential_version)
           AND c.binding_digest = p.binding_digest AND c.revoked_at IS NULL AND c.encrypted_key IS NOT NULL
     ) AS key_available,
-    r.quote #>> '{funding,mode}' IS DISTINCT FROM 'managed_credits' OR EXISTS (
-        SELECT 1 FROM gateway_credit_holds h
-        WHERE h.request_id = r.id AND h.account_id = r.account_id AND h.project_id = r.project_id
-          AND h.offer_id = r.offer_id AND h.price_revision = (r.quote ->> 'catalog_revision')
-          AND h.currency = (r.quote ->> 'currency') AND h.amount_usd_nanos = r.estimated_usd_nanos
-          AND h.status = 'held'
-    ) AS funding_available
+    CASE
+        WHEN r.quote #>> '{funding,mode}' IS DISTINCT FROM 'managed_credits' THEN true
+        WHEN wallet.request_id IS NOT NULL THEN
+            wallet.state = 'held' AND wallet.local_user_id IS NOT DISTINCT FROM r.actor_id
+            AND wallet.amount_usd_nanos = r.estimated_usd_nanos AND (r.quote ->> 'currency') IS NOT DISTINCT FROM 'USD'
+        ELSE EXISTS (
+            SELECT 1 FROM gateway_credit_holds h
+            WHERE h.request_id = r.id AND h.account_id = r.account_id AND h.project_id = r.project_id
+              AND h.offer_id = r.offer_id AND h.price_revision = (r.quote ->> 'catalog_revision')
+              AND h.currency = (r.quote ->> 'currency') AND h.amount_usd_nanos = r.estimated_usd_nanos
+              AND h.status = 'held'
+        )
+    END AS funding_available
     FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id
+    LEFT JOIN gateway_craft_wallet_jobs wallet ON wallet.request_id = r.id
     CROSS JOIN LATERAL (SELECT greatest(r.dispatched_at, clock_timestamp()) AS submit_started_at) send_boundary
     WHERE r.id = $1 AND p.lease_until = $2 AND p.lease_until > clock_timestamp()
 ), boundary AS (

@@ -458,6 +458,7 @@ async fn settle(
 mod tests {
     use super::*;
     use axum::{extract::State, http::StatusCode, routing::post};
+    use db_queries::gateway_requests::{DispatchAuthorization, SubmitBindings, begin_provider_submission, claim_provider_run};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -496,6 +497,15 @@ mod tests {
                      '{\"currency\":\"USD\",\"funding\":{\"mode\":\"managed_credits\"}}', 'connector_queue', 100)")
             .bind(request.as_str()).bind(account.as_str()).bind(project.as_str()).bind(user.as_str())
             .execute(&pool).await.unwrap();
+        let binding = crate::auth::service::sha256_hex(request.as_str());
+        sqlx::query("INSERT INTO gateway_provider_runs (request_id, binding_digest, upstream_model, request_payload)
+                     VALUES ($1, $2, 'fixture', $3)")
+            .bind(request.as_str())
+            .bind(&binding)
+            .bind(b"fixture".as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
         let mut connection = pool.acquire().await.unwrap();
         db_queries::gateway_craft_wallet::enqueue(
             &mut connection,
@@ -573,11 +583,14 @@ mod tests {
             .bind(request.as_str()).execute(&pool).await.unwrap();
         advance(&pool, &wallet).await.unwrap();
         assert_eq!(reservations.load(Ordering::SeqCst), 2);
-        sqlx::query(dispatch)
-            .bind(request.as_str())
-            .execute(&pool)
-            .await
-            .unwrap();
+        let run = claim_provider_run(&pool, SubmitBindings {
+            local_chat: &[], connectors: &[binding], connector_recovery: &[],
+        }, || true).await.unwrap().unwrap();
+        assert_eq!(run.request_id, request.as_str());
+        let authorized = begin_provider_submission(&pool, &run, DispatchAuthorization {
+            organization: 0, project: 0, alternate_estimated_usd_nanos: None, credential_model: None,
+        }).await.unwrap();
+        assert!(authorized, "the shared-wallet hold authorizes the provider send");
         sqlx::query(
             "UPDATE gateway_requests SET succeeded_at = statement_timestamp() WHERE id = $1",
         )
