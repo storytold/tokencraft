@@ -45,7 +45,9 @@ pub(super) fn publish(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<
         sync_directory(directory)
     })();
     drop(file);
-    let _ = fs::remove_file(pending);
+    if let Err(error) = fs::remove_file(&pending) {
+        tracing::debug!(%error, path = %pending.display(), "could not remove pending object file");
+    }
     result
 }
 
