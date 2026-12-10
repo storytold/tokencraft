@@ -48,7 +48,9 @@ impl BucketStore {
         let checksum = digest(&payload);
         // The upload may have succeeded even if the connection closed. Only publish
         // an artifact after the bucket returns the exact ciphertext for its key.
-        let _ = self.bucket.put(&name, payload).await;
+        if let Err(code) = self.bucket.put(&name, payload).await {
+            tracing::debug!(code, "artifact upload reported an error; verifying stored object");
+        }
         let bytes = self.bucket.get(&name, size).await.map_err(|code| anyhow::anyhow!(code))?;
         ensure!(bytes.len() == size && digest(&bytes) == checksum, "artifact upload verification failed");
         Ok(key)
@@ -81,7 +83,9 @@ impl BucketStore {
         match self.bucket.get(&name, MARKER.len()).await {
             Ok(body) => body == MARKER,
             Err(IO_ERROR) => {
-                let _ = self.bucket.put(&name, MARKER.to_vec()).await;
+                if let Err(code) = self.bucket.put(&name, MARKER.to_vec()).await {
+                    tracing::debug!(code, "artifact storage marker write failed");
+                }
                 self.bucket.get(&name, MARKER.len()).await.is_ok_and(|body| body == MARKER)
             }
             Err(_) => false,
