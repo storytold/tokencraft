@@ -242,9 +242,37 @@ receipt, result and funding record. Keep the same bindings and credential key
 while draining outstanding requests. Use the [consumer BYOK rollout](consumer-provider-connections.md#funding-and-release)
 to pause new provider-account work.
 
-### ArtCraft ID in production
+### Rehearse ArtCraft ID in staging
 
 Qualify the cutover on a separate staging Worker, TokenCraft writer, and Keycloak realm. Register the staging console's exact `/v1/auth/craft/callback` URL in Bingo and Keycloak. Enable S256 PKCE, RS256 ID tokens, the `email` scope, and an audience mapper for live token introspection. Give Bingo the Keycloak client secret and give TokenCraft its own Bingo product credential. The Keycloak client secret stays with Bingo.
+
+The hosted config generator's `--staging` mode targets `tokencraft-console-staging`. Set `TOKENCRAFT_STAGING_CONSOLE_ORIGIN` to its verified `https://tokencraft-console-staging.<account-subdomain>.workers.dev` origin or an approved HTTPS custom domain containing a `staging` label. Set `TOKENCRAFT_CRAFT_IDENTITY_ISSUER` to the `craft-staging` realm, `TOKENCRAFT_CRAFT_IDENTITY_ORIGIN` and `TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID` to the staging Bingo service, and `TOKENCRAFT_ARTCRAFT_PORTAL_URL` to the staging ArtCraft portal ending in `/auth/craft`. Use distinct staging hostnames for each service. [Workers subdomains](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/) · [Cloudflare custom domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+
+Provision `DATABASE_URL`, `SESSION_SECRET`, `TOKENCRAFT_DEMO_PAYLOAD_KEY`, and `TOKENCRAFT_CRAFT_IDENTITY_SECRET` in the staging Worker's secret store. Use a hostname-verified connection to the staging writer with synthetic data. Apply the migrations and runtime grants below to that writer before starting the gateway. Use staging provider credentials for legacy ownership proof. The staging auth profile disables live inference, Stripe, Storage Craft, BYOK, and Workflows.
+
+Set `CLOUDFLARE_ACCOUNT_ID` to the staging account and `GATEWAY_IMAGE` to the digest-pinned `tokencraft-gateway` image built from the same checkout as the console. Build the console and qualify the rendered configuration locally before uploading it to the staging Worker.
+
+~~~sh
+export TOKENCRAFT_SOURCE_REVISION="$(git rev-parse HEAD)"
+export TOKENCRAFT_REQUIRE_SOURCE_REVISION=1
+npm --prefix frontend ci --ignore-scripts
+npm --prefix frontend run build
+node scripts/console_security_headers.mjs --cloudflare --noindex > frontend/dist/_headers
+config_dir=$(mktemp -d)
+node deploy/cloudflare/production-config.mjs --staging "$GATEWAY_IMAGE" "$TOKENCRAFT_SOURCE_REVISION" > "$config_dir/wrangler.json"
+npx --yes wrangler@4.170.0 deploy --config "$config_dir/wrangler.json" --dry-run
+~~~
+
+Use the verified staging deployment configuration to publish the staging Worker. Check the console and gateway revisions with the hosted console smoke test.
+
+~~~sh
+bash scripts/smoke_hosted_console.sh "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" \
+  "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" "$TOKENCRAFT_SOURCE_REVISION" frontend/dist/release.json
+~~~
+
+Use the same staging console origin in the Bingo handoff and revocation tests. The anonymous edge probe expects the native HTTP 401 from `/v1/auth/me`.
+
+### ArtCraft ID in production
 
 Apply migrations `0206` through `0211` and the [runtime grants](../deploy/postgres/grant-runtime.sql) before starting the Bingo-enabled gateway. Preserve all previously applied migrations. For a database used by an earlier cutover prototype, compare the migration ledger with the target checkout before promotion. Use a coordinated cutover and keep a compatible rollback build that enforces shared-session checks and preserves the existing linked-account markers. Schedule [expired identity row cleanup](../deploy/postgres/purge-craft-identity.sql) on the writer.
 

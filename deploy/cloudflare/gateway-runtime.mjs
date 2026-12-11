@@ -120,8 +120,13 @@ export function gatewayRuntime(env) {
   const catalog = env.TOKENCRAFT_PROVIDER_CATALOG;
   const artcraft = env.TOKENCRAFT_ARTCRAFT_INFERENCE;
   const usesConnectors = Boolean(catalog || artcraft);
+  const staging = env.TOKENCRAFT_CLOUDFLARE_PROFILE === "staging";
   if (!DATABASE_URL || !SESSION_SECRET || !TOKENCRAFT_DEMO_PAYLOAD_KEY || !CONSOLE_ORIGIN) {
     throw new Error("TokenCraft gateway settings are missing");
+  }
+  if (staging && (usesConnectors || stagesStripeCheckout(env.TOKENCRAFT_STRIPE_CHECKOUT) ||
+      env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN || env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS !== "true")) {
+    throw new Error("Disable live provider, billing, Storage Craft, BYOK, and Workflows integrations for auth staging");
   }
   if (catalog && !env.FAL_KEY?.trim()) throw new Error("fal Worker secret is missing");
   if (artcraft && !env.TOKENCRAFT_PROVIDER_CREDENTIAL_KEY) {
@@ -134,7 +139,7 @@ export function gatewayRuntime(env) {
       'umask 077; printf \'%s\\n\' \'{"version":1,"offers":[]}\' > "$TOKENCRAFT_CORE_CATALOG"; exec /usr/local/bin/api-gateway',
     ],
     processEnv: {
-      FOUNDATION_ENV: "production",
+      FOUNDATION_ENV: staging ? "staging" : "production",
       API_GATEWAY_PORT: String(gatewayPort),
       TOKENCRAFT_LISTEN_IP: "0.0.0.0",
       TOKENCRAFT_PROCESS_ROLE: "combined",
