@@ -17,8 +17,10 @@
 
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-use serde::Deserialize;
+use reqwest::Url;
+use serde::{de::DeserializeOwned, Deserialize};
 use tokio::sync::RwLock;
 
 const GOOGLE_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
@@ -121,6 +123,17 @@ impl GoogleAuth {
   /// Verify a GIS credential and extract the identity. Errors are deliberately generic
   /// strings — callers map them to a 401 without leaking verifier internals.
   pub async fn verify(&self, credential: &str) -> Result<GoogleIdentity, String> {
+    let claims: Claims = self.decode_credential(credential, Validation::new(Algorithm::RS256)).await?;
+    let email = claims.email.ok_or("credential carries no email")?;
+    Ok(GoogleIdentity {
+      sub: claims.sub,
+      email,
+      email_verified: claims.email_verified,
+      display_name: claims.name,
+    })
+  }
+
+  async fn decode_credential<T: DeserializeOwned>(&self, credential: &str, mut validation: Validation) -> Result<T, String> {
     let header = decode_header(credential).map_err(|e| format!("malformed credential: {e}"))?;
     if header.alg != Algorithm::RS256 {
       return Err(format!("unexpected algorithm: {:?}", header.alg));
@@ -130,20 +143,11 @@ impl GoogleAuth {
     let decoding_key =
       DecodingKey::from_rsa_components(&key.n, &key.e).map_err(|e| format!("bad JWK components: {e}"))?;
 
-    let mut validation = Validation::new(Algorithm::RS256);
     validation.set_audience(&[&self.client_id]);
     validation.set_issuer(&GOOGLE_ISSUERS);
-    // `exp` is validated by default (with small leeway for clock skew).
-
-    let data =
-      decode::<Claims>(credential, &decoding_key, &validation).map_err(|e| format!("credential rejected: {e}"))?;
-    let email = data.claims.email.ok_or("credential carries no email")?;
-    Ok(GoogleIdentity {
-      sub: data.claims.sub,
-      email,
-      email_verified: data.claims.email_verified,
-      display_name: data.claims.name,
-    })
+    decode::<T>(credential, &decoding_key, &validation)
+      .map(|data| data.claims)
+      .map_err(|e| format!("credential rejected: {e}"))
   }
 
   /// Verify a token-client ACCESS token (the custom-button "connect" flow): `tokeninfo`
@@ -215,7 +219,8 @@ impl GoogleAuth {
             // Known-fresh set without this kid usually means rotation — fall through to refetch.
           }
         }
-        let resp = http.get(url).send().await.map_err(|e| format!("JWKS fetch failed: {e}"))?;
+        let resp = http.get(url).timeout(Duration::from_secs(5)).send().await
+          .and_then(reqwest::Response::error_for_status).map_err(|e| format!("JWKS fetch failed: {e}"))?;
         let ttl = parse_max_age(resp.headers()).unwrap_or(DEFAULT_JWKS_TTL);
         let set: JwkSet = resp.json().await.map_err(|e| format!("JWKS parse failed: {e}"))?;
         let found = set.keys.iter().find(|k| k.kid == kid).cloned();
@@ -223,6 +228,99 @@ impl GoogleAuth {
         found.ok_or_else(|| format!("unknown key id: {kid}"))
       }
     }
+  }
+}
+
+const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_CODE_URL: &str = "https://oauth2.googleapis.com/token";
+const PROOF_LIFETIME: i64 = 300;
+const PROOF_CLOCK_SKEW: i64 = 5;
+
+pub struct GoogleProofAuth {
+  verifier: GoogleAuth,
+  client_secret: String,
+  token_url: String,
+  http: reqwest::Client,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GoogleProofError {
+  Invalid,
+  RecentSigninRequired,
+}
+
+impl GoogleProofAuth {
+  pub(crate) fn new(client_id: String, client_secret: String) -> anyhow::Result<Self> {
+    Self::with_token_endpoint(GoogleAuth::new(client_id), client_secret, GOOGLE_CODE_URL.into())
+  }
+
+  /// Keep the production verifier and exchange policies when a test substitutes an endpoint.
+  pub fn with_token_endpoint(verifier: GoogleAuth, client_secret: String, token_url: String) -> anyhow::Result<Self> {
+    let client = verifier.client_id.strip_suffix(".apps.googleusercontent.com").unwrap_or_default();
+    anyhow::ensure!(!client.is_empty() && client.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+      && !client_secret.trim().is_empty(), "invalid TokenCraft legacy Google OAuth credentials");
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+      .timeout(Duration::from_secs(5)).build()?;
+    Ok(Self { verifier, client_secret, token_url, http })
+  }
+
+  pub(crate) fn proof_url(&self, callback: &str, state: &str, challenge: &str, nonce: &str) -> Url {
+    let mut url = Url::parse(GOOGLE_AUTH_URL).expect("static Google authorization URL");
+    url.query_pairs_mut().extend_pairs([
+      ("client_id", self.verifier.client_id.as_str()), ("redirect_uri", callback), ("response_type", "code"),
+      ("scope", "openid"), ("prompt", "select_account"), ("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#),
+      ("state", state), ("nonce", nonce), ("code_challenge", challenge), ("code_challenge_method", "S256"),
+    ]);
+    url
+  }
+
+  pub(crate) async fn prove_subject(
+    &self,
+    code: &str,
+    verifier: &str,
+    callback: &str,
+    nonce: &str,
+  ) -> Result<(String, DateTime<Utc>), GoogleProofError> {
+    use GoogleProofError::{Invalid, RecentSigninRequired};
+    #[derive(Deserialize)]
+    struct ExchangedToken { id_token: String }
+    #[derive(Deserialize)]
+    struct ProofClaims {
+      sub: String,
+      aud: String,
+      iss: String,
+      azp: Option<String>,
+      nonce: String,
+      iat: i64,
+      auth_time: Option<i64>,
+    }
+
+    let response = self.http.post(&self.token_url).form(&[
+      ("client_id", self.verifier.client_id.as_str()), ("client_secret", self.client_secret.as_str()),
+      ("grant_type", "authorization_code"), ("redirect_uri", callback), ("code_verifier", verifier), ("code", code),
+    ]).send().await.map_err(|_| Invalid)?;
+    if !response.status().is_success() { return Err(Invalid); }
+    let token: ExchangedToken = response.json().await.map_err(|_| Invalid)?;
+    if token.id_token.is_empty() || token.id_token.len() > 16_384 { return Err(Invalid); }
+
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.leeway = PROOF_CLOCK_SKEW as u64;
+    validation.validate_nbf = true;
+    let claims: ProofClaims = self.verifier.decode_credential(&token.id_token, validation).await.map_err(|_| Invalid)?;
+    let now = Utc::now().timestamp();
+    if !GOOGLE_ISSUERS.contains(&claims.iss.as_str()) || claims.aud != self.verifier.client_id
+      || claims.azp.as_ref().is_some_and(|party| party != &self.verifier.client_id)
+      || claims.nonce != nonce || claims.sub.is_empty() || claims.sub.len() > 255
+      || !claims.sub.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
+      || claims.iat <= now - PROOF_LIFETIME || claims.iat > now + PROOF_CLOCK_SKEW {
+      return Err(Invalid);
+    }
+    let auth_time = claims.auth_time.ok_or(RecentSigninRequired)?;
+    if auth_time <= now - PROOF_LIFETIME || auth_time > now + PROOF_CLOCK_SKEW || auth_time > claims.iat + PROOF_CLOCK_SKEW {
+      return Err(RecentSigninRequired);
+    }
+    let authenticated = DateTime::from_timestamp(auth_time, 0).ok_or(Invalid)?;
+    Ok((claims.sub, authenticated))
   }
 }
 

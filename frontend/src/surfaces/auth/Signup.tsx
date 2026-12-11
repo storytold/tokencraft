@@ -7,19 +7,29 @@ import { gatewayEnabled } from "@/lib/gateway";
 import { defaultSignupDestination, isConnectDestination } from "@/lib/onboarding";
 import { safeRedirectPath } from "@/lib/redirect";
 import { ArtcraftEntry } from "./ArtcraftEntry";
-import { AuthCard, SsoRow } from "./AuthCard";
+import { ArtCraftSignIn, AuthCard, CraftSignInStatus, Divider, SsoRow, useCraftSignInOptions } from "./AuthCard";
 
 export default function Signup() {
+  const [params] = useSearchParams();
+  const requestedDestination = safeRedirectPath(params.get("redirect_to"));
+  const destination = requestedDestination ?? defaultSignupDestination(gatewayEnabled);
+  return (
+    <ArtcraftEntry destination={destination} register>
+      <SignupForm destination={destination} hasRequestedDestination={Boolean(requestedDestination)} />
+    </ArtcraftEntry>
+  );
+}
+
+function SignupForm({ destination, hasRequestedDestination }: { destination: string; hasRequestedDestination: boolean }) {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const { signup } = useAuth();
+  const { options, unavailable } = useCraftSignInOptions();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const requestedDestination = safeRedirectPath(params.get("redirect_to"));
-  const destination = requestedDestination ?? defaultSignupDestination(gatewayEnabled);
   const connecting = isConnectDestination(destination);
 
   const submit = async (e: FormEvent) => {
@@ -36,7 +46,16 @@ export default function Signup() {
     }
   };
 
-  const localForm = (
+  if (!options || !options.legacy_sign_in) {
+    return (
+      <AuthCard title="Create your TokenCraft profile" subtitle="Use your ArtCraft ID to get started." footer={null}>
+        {options?.enabled ? <ArtCraftSignIn options={options} returnTo={destination} register />
+          : <CraftSignInStatus unavailable={unavailable || options !== undefined} />}
+      </AuthCard>
+    );
+  }
+
+  return (
     <AuthCard
       title="Create your account"
       subtitle={connecting ? "Create an account to get your API key." : "Start generating in minutes. No card required to explore."}
@@ -49,13 +68,14 @@ export default function Signup() {
         </>
       }
     >
+      {!options.direct && <ArtCraftSignIn options={options} returnTo={destination} register />}
       <SsoRow
         onSignedIn={() => navigate(destination, { replace: true })}
         destination={destination}
-        allowArtcraft={false}
       />
+      <Divider />
       <form className="space-y-4" onSubmit={submit}>
-        {(!requestedDestination || !connecting) && <label className="block space-y-1.5 text-sm font-medium">
+        {(!hasRequestedDestination || !connecting) && <label className="block space-y-1.5 text-sm font-medium">
           <span>Full name</span>
           <Input placeholder="Ada Rivera" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} />
         </label>}
@@ -89,5 +109,4 @@ export default function Signup() {
       </form>
     </AuthCard>
   );
-  return <ArtcraftEntry destination={destination} register>{localForm}</ArtcraftEntry>;
 }

@@ -6,6 +6,12 @@ import { compareRelease } from "./production-release.mjs";
 
 const [image, revision, gatewayRevision = revision] = process.argv.slice(2);
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+const {
+  TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: bingoService,
+  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: bingoOrigin,
+  TOKENCRAFT_CRAFT_IDENTITY_ISSUER: bingoIssuer,
+  TOKENCRAFT_ARTCRAFT_PORTAL_URL: artcraftPortal,
+} = process.env;
 if (!/^[a-f0-9]{32}$/.test(accountId ?? "") ||
     !/^[a-f0-9]{40}$/.test(revision ?? "") ||
     !/^[a-f0-9]{40}$/.test(gatewayRevision ?? "") ||
@@ -23,6 +29,22 @@ const release = JSON.parse(readFileSync(new URL("release.json", assets), "utf8")
 if (release.source_revision !== revision || release.static_preview === true || release.launcher_api === true ||
     ![undefined, "/"].includes(release.api_origin)) {
   throw new Error("Build the same-origin hosted console from the gateway revision");
+}
+
+if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(bingoService ?? "")) {
+  throw new Error("Set TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID to the Bingo HTTPS VPC Service ID");
+}
+const privateUrl = new URL(bingoOrigin ?? "");
+const issuer = new URL(bingoIssuer ?? "");
+if (![privateUrl, issuer].every((url) =>
+  url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash
+) || privateUrl.pathname !== "/" || !/^\/realms\/[^/]+$/.test(issuer.pathname)) {
+  throw new Error("Set the Bingo private HTTPS origin and full public Keycloak realm issuer");
+}
+const portal = artcraftPortal ? new URL(artcraftPortal) : undefined;
+if (portal && (portal.protocol !== "https:" || portal.username || portal.password || portal.search ||
+    portal.hash || portal.pathname !== "/auth/craft")) {
+  throw new Error("Set the exact HTTPS ArtCraft account migration portal URL");
 }
 
 const providerPilot = process.env.TOKENCRAFT_PROVIDER_PILOT === "true";
@@ -55,12 +77,15 @@ console.log(JSON.stringify({
     TOKENCRAFT_PROVIDER_CATALOG: catalog,
     TOKENCRAFT_ARTCRAFT_INFERENCE: artcraft ? "true" : undefined,
     TOKENCRAFT_STRIPE_CHECKOUT: stripe ? "paused" : undefined,
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: privateUrl.origin,
+    TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer.href,
+    TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: bingoService,
+    TOKENCRAFT_ARTCRAFT_PORTAL_URL: portal?.href,
     TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: disableByokAndWorkflows ? "true" : undefined,
     TOKENCRAFT_MCP_CLIENTS: JSON.stringify(mcpClients),
-    TOKENCRAFT_ARTCRAFT_ISSUER: "https://auth.craft.ing/realms/artcraft",
-    TOKENCRAFT_ARTCRAFT_CLIENT_ID: "craft-tokencraft",
     TOKENCRAFT_STORAGE_CRAFT_ORIGIN: process.env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN || undefined,
   },
+  vpc_services: [{ binding: "TOKENCRAFT_CRAFT_IDENTITY_SERVICE", service_id: bingoService }],
   triggers: { crons: busyGateway ? ["* * * * *"] : [] },
   ...(busyGateway && { observability: { enabled: true, logs: { invocation_logs: false } } }),
   assets: {

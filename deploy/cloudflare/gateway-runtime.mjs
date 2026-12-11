@@ -47,6 +47,74 @@ function stripeRuntime(env) {
   };
 }
 
+const legacyProofSettings = [
+  "GITHUB_CLIENT_ID",
+  "GITHUB_CLIENT_SECRET",
+  "TOKENCRAFT_LEGACY_GOOGLE_CLIENT_ID",
+  "TOKENCRAFT_LEGACY_GOOGLE_CLIENT_SECRET",
+  "TOKENCRAFT_ARTCRAFT_PORTAL_URL",
+];
+
+function bingoPrivateOrigin(origin) {
+  const target = new URL(origin);
+  if (target.protocol !== "https:" || target.username || target.password ||
+      target.pathname !== "/" || target.search || target.hash) {
+    throw new Error("The Bingo VPC target must be an exact HTTPS origin");
+  }
+  return target;
+}
+
+function identityRuntime(env) {
+  const {
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: origin, TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer,
+    TOKENCRAFT_CRAFT_IDENTITY_SECRET: secret, TOKENCRAFT_CRAFT_IDENTITY_SERVICE: service,
+    TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: serviceId,
+  } = env;
+  if (!origin || !issuer || !/^[A-Za-z0-9_-]{43}$/.test(secret ?? "") || !service || !serviceId) {
+    throw new Error("TokenCraft Bingo VPC binding and identity settings are incomplete");
+  }
+  const target = bingoPrivateOrigin(origin);
+  return {
+    // The container uses the intercepted HTTPS hostname on the standard port.
+    // The Worker addresses the private service using its configured origin and port.
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: `https://${target.hostname}`,
+    TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer,
+    TOKENCRAFT_CRAFT_IDENTITY_SECRET: secret,
+    TOKENCRAFT_CRAFT_IDENTITY_CA_FILE: "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
+    ...Object.fromEntries(legacyProofSettings.flatMap((name) => env[name] ? [[name, env[name]]] : [])),
+  };
+}
+
+const bingoRoutes = new Set([
+  "browser/options", "browser/start", "browser/finish",
+  "account-links", "account-links/status",
+  "provisioning/begin", "provisioning/cancel", "provisioning/complete",
+  "sessions/issue", "sessions/check", "sessions/revoke",
+]);
+
+export function forwardBingo(env, request) {
+  const target = bingoPrivateOrigin(env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN);
+  const requested = new URL(request.url);
+  const prefix = "/v1/products/tokencraft/";
+  if (request.method !== "POST" || requested.origin !== `https://${target.hostname}`
+      || requested.search || !requested.pathname.startsWith(prefix)
+      || !bingoRoutes.has(requested.pathname.slice(prefix.length))) {
+    return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
+  target.pathname = requested.pathname;
+  return env.TOKENCRAFT_CRAFT_IDENTITY_SERVICE.fetch(target, {
+    method: "POST",
+    headers: {
+      Authorization: request.headers.get("Authorization") ?? "",
+      "Content-Type": "application/json",
+    },
+    body: request.body,
+    signal: request.signal,
+    redirect: "error",
+    cache: "no-store",
+  });
+}
+
 export function gatewayRuntime(env) {
   const { DATABASE_URL, SESSION_SECRET, TOKENCRAFT_DEMO_PAYLOAD_KEY, CONSOLE_ORIGIN } = env;
   const catalog = env.TOKENCRAFT_PROVIDER_CATALOG;
@@ -82,6 +150,7 @@ export function gatewayRuntime(env) {
       }),
       ...stripeRuntime(env),
       ...storageCraftRuntime(env),
+      ...identityRuntime(env),
       ...(env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS === "true" && {
         TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: "true",
       }),
@@ -90,11 +159,6 @@ export function gatewayRuntime(env) {
       ...(artcraft && {
         TOKENCRAFT_ARTCRAFT_INFERENCE: artcraft,
         TOKENCRAFT_PROVIDER_CREDENTIAL_KEY: env.TOKENCRAFT_PROVIDER_CREDENTIAL_KEY,
-      }),
-      ...(env.TOKENCRAFT_ARTCRAFT_CLIENT_SECRET && {
-        TOKENCRAFT_ARTCRAFT_ISSUER: env.TOKENCRAFT_ARTCRAFT_ISSUER,
-        TOKENCRAFT_ARTCRAFT_CLIENT_ID: env.TOKENCRAFT_ARTCRAFT_CLIENT_ID,
-        TOKENCRAFT_ARTCRAFT_CLIENT_SECRET: env.TOKENCRAFT_ARTCRAFT_CLIENT_SECRET,
       }),
     },
   };
@@ -118,7 +182,8 @@ async function nameForRuntime(env) {
   const key = await crypto.subtle.importKey("raw", encoder.encode(env.SESSION_SECRET),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const identity = encoder.encode(JSON.stringify([
-    "tokencraft/cloudflare-gateway/v1", env.SOURCE_REVISION, env.TOKENCRAFT_GATEWAY_IMAGE, runtime,
+    "tokencraft/cloudflare-gateway/v1", env.SOURCE_REVISION, env.TOKENCRAFT_GATEWAY_IMAGE,
+    env.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID, env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, runtime,
   ]));
   const signature = await crypto.subtle.sign("HMAC", key, identity);
   const digest = Array.from(new Uint8Array(signature, 0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");

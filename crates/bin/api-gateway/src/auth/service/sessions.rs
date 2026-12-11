@@ -50,7 +50,7 @@ pub async fn revoke_other_sessions(
   jwt: &JwtKeys,
   auth: &AuthContext,
   ip: Option<&str>,
-) -> ApiResult<String> {
+) -> ApiResult<Option<String>> {
   let user = &auth.user;
   let current_session_id = &auth.session_id;
   let mut tx = pool.begin().await?;
@@ -59,6 +59,11 @@ pub async fn revoke_other_sessions(
   sessions::revoke_other_sessions(&mut *tx, &user.id, current_session_id).await?;
   let data = serde_json::json!({ "scope": "others" });
   write_user_event(&mut *tx, &user.id, AuditEvent::SessionRevoked, Some(data), ip).await?;
+  if auth.shared {
+    db_queries::craft_identity::set_session_version(&mut *tx, current_session_id, new_sv).await?;
+    tx.commit().await?;
+    return Ok(None);
+  }
   tx.commit().await?;
-  jwt.mint(current_session_id.as_str(), user.id.as_str(), new_sv).map_err(ApiError::Internal)
+  jwt.mint(current_session_id.as_str(), user.id.as_str(), new_sv).map(Some).map_err(ApiError::Internal)
 }

@@ -244,15 +244,30 @@ to pause new provider-account work.
 
 ### ArtCraft ID in production
 
-Save the confidential Keycloak client secret for `craft-tokencraft` as the Worker secret `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. The production config supplies the public issuer and client ID. Enable the authorization code flow with S256 PKCE, RS256 ID tokens, and the optional `email` scope. Register the exact redirect URI `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback` for this client. The gateway connects to the public ArtCraft realm over HTTPS.
+Qualify the cutover on a separate staging Worker, TokenCraft writer, and Keycloak realm. Register the staging console's exact `/v1/auth/craft/callback` URL in Bingo and Keycloak. Enable S256 PKCE, RS256 ID tokens, the `email` scope, and an audience mapper for live token introspection. Give Bingo the Keycloak client secret and give TokenCraft its own Bingo product credential. The Keycloak client secret stays with Bingo.
 
-Apply migration 150 and the runtime grants before deploying this release. The previous gateway at schema 149 can still start after the migration. The new gateway reads and consumes temporary OIDC flows in PostgreSQL and issues the same locally revocable TokenCraft sessions as its other sign-in methods.
+Apply migrations `0206` through `0211` and the [runtime grants](../deploy/postgres/grant-runtime.sql) before starting the Bingo-enabled gateway. Preserve all previously applied migrations. For a database used by an earlier cutover prototype, compare the migration ledger with the target checkout before promotion. Use a coordinated cutover and keep a compatible rollback build that enforces shared-session checks and preserves the existing linked-account markers. Schedule [expired identity row cleanup](../deploy/postgres/purge-craft-identity.sql) on the writer.
 
-The hosted console opens the shared ArtCraft ID screen for sign-in and onboarding, then returns users to the TokenCraft page they requested. Keycloak can reuse an existing ArtCraft ID session and shows the available providers and **Register** when sign-in is required. Enable the intended identity providers and registration in Keycloak. After a failed or cancelled handoff, the console offers a fresh sign-in, registration, and the original TokenCraft sign-in.
+The **Cloudflare production** workflow uses these settings after staging passes.
 
-TokenCraft creates a personal workspace for a new, verified ArtCraft identity. If the identity’s email matches an unlinked TokenCraft account, the console opens the sign-in form for that account. Existing TokenCraft users can also open `/login?method=tokencraft` directly. Sign in with the existing account credentials and choose **User settings → Connected sign-in methods → ArtCraft ID**. The gateway resolves the identity using the issuer and subject and checks the existing TokenCraft session before linking.
+| Setting | Value |
+| --- | --- |
+| `TOKENCRAFT_CRAFT_IDENTITY_ENABLED` | Repository variable set to `true` when the cutover is ready |
+| `TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID` | Repository variable with the private HTTPS Bingo VPC Service ID |
+| `TOKENCRAFT_CRAFT_IDENTITY_ORIGIN` | Repository variable with `https://bingo.bingo.svc.cluster.local:8443` |
+| `TOKENCRAFT_CRAFT_IDENTITY_ISSUER` | Repository variable with `https://auth.craft.ing/realms/artcraft` |
+| `TOKENCRAFT_CRAFT_IDENTITY_SECRET` | Worker secret with the 32-byte base64url `tokencraft` product credential |
+| `TOKENCRAFT_ARTCRAFT_PORTAL_URL` | Repository variable with the exact ArtCraft migration portal URL ending in `/auth/craft` |
 
-For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` in Keycloak. Leaving all three settings unset disables the option.
+Use the exact production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback` for the production Keycloak client and Bingo registration. The Container sends HTTPS through its Worker intercept, which forwards only the TokenCraft auth operations to the verified private VPC origin. The gateway uses Cloudflare's Container interception CA for this client. The Worker deploy credential needs access to bind the existing VPC Service. [Cloudflare Container outbound traffic](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
+
+For the cross-product ArtCraft migration, configure the portal's TokenCraft destination as the matching console's `/login` page. Open the TokenCraft sign-in choices at `/login?method=tokencraft` to start the migration or enter an approved organization domain for enterprise sign-in.
+
+When hosted Bingo sign-in is enabled, users with older TokenCraft cookies sign in again. To preserve their profile, they prove ownership using their original TokenCraft password or supported provider and explicitly confirm the connection. A previously linked ArtCraft ID can use a fresh sign-in with the same issuer and subject for this proof. An email collision alone does not link accounts. For provider proof, register the exact same-origin `/v1/auth/craft/github/callback` or `/v1/auth/craft/google/callback` with the approved migration registration. Configure `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`, or `TOKENCRAFT_LEGACY_GOOGLE_CLIENT_ID` and `TOKENCRAFT_LEGACY_GOOGLE_CLIENT_SECRET`, respectively. Google must supply a recent `auth_time` for the Google proof.
+
+For a new profile, confirm the verified email and ask before creating the TokenCraft account. Test invitation acceptance and repeat provisioning after an interrupted response. Verify that existing account IDs and workspace roles survive either sign-in path. For revocation, sign out the test user's Keycloak sessions and check that the existing TokenCraft cookie gets a `401` immediately on a protected request. Repeat after the user signs in again. During a Bingo outage, authenticated requests must fail closed. The production release check confirms the selected revision and Bingo availability. The authenticated staging rehearsal covers the account and revocation flows.
+
+Direct Keycloak sign-in remains available for self-hosted deployments using `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. Register `APP_BASE_URL` plus `/v1/auth/craft/callback` in Keycloak. That mode uses TokenCraft's local session lifetime and revocation rules.
 
 ### Import input assets from Storage Craft
 

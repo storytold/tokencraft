@@ -1,6 +1,6 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { gatewayRoutes } from "./production-routes.mjs";
-import { gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout } from "./gateway-runtime.mjs";
+import { forwardBingo, gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout } from "./gateway-runtime.mjs";
 
 export { ProviderJobState, ProviderStateOutbound } from "./provider-job-state.mjs";
 
@@ -17,6 +17,12 @@ function gatewayUnavailable() {
   );
 }
 
+export class BingoOutbound extends WorkerEntrypoint {
+  fetch(request) {
+    return forwardBingo(this.env, request);
+  }
+}
+
 export class Gateway extends DurableObject {
   startup;
   ready = false;
@@ -27,6 +33,8 @@ export class Gateway extends DurableObject {
       await container.interceptOutboundHttp(journalHost, this.ctx.exports.ProviderStateOutbound);
     }
     if (!container.running) {
+      const bingo = new URL(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN);
+      await container.interceptOutboundHttps(bingo.hostname, this.ctx.exports.BingoOutbound);
       container.start({
         image: container.images.gateway,
         instance: "basic",

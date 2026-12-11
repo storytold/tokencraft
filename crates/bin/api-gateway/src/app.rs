@@ -75,9 +75,17 @@ pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
     }
   }
 
+  let craft_identity = crate::auth::craft_identity::CraftIdentity::from_env(&cfg)?.map(Arc::new);
+  let artcraft = if craft_identity.is_none() {
+    crate::auth::artcraft::ArtcraftAuth::from_env(&cfg.app_base_url, cfg.environment.is_hosted())?.map(Arc::new)
+  } else {
+    None
+  };
   let state = AppState {
     pool,
     jwt: Arc::new(JwtKeys::new(&cfg.session_secret)),
+    artcraft,
+    craft_identity,
     cookie_domain: cfg.cookie_domain.clone(),
     cookie_secure: cfg.cookie_secure,
     app_base_url: cfg.app_base_url.clone(),
@@ -111,8 +119,6 @@ pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
       .github_oauth
       .clone()
       .map(|g| Arc::new(crate::auth::github::GithubAuth::new(g.client_id, g.client_secret))),
-    artcraft: crate::auth::artcraft::ArtcraftAuth::from_env(&cfg.app_base_url, cfg.environment.is_hosted())?
-      .map(Arc::new),
   };
   if state.resend_api_key.is_none() {
     tracing::warn!("RESEND_API_KEY not set — outbound email will be logged and skipped");
@@ -295,7 +301,6 @@ fn build_router_inner(
         "http", method = %request.method(), route, ip = ?ip,
         trace_id = %context.trace_id, span_id = %context.span_id,
         request_id = tracing::field::Empty, execution_trace_id = tracing::field::Empty,
-        craft_user_id = tracing::field::Empty,
       )
     })
     .on_response(move |response: &axum::http::Response<axum::body::Body>, latency, span: &tracing::Span| {
@@ -313,17 +318,30 @@ fn build_router_inner(
     .route("/openapi.json", get(crate::openapi::document))
     .route("/v1/schemas/primitives", get(crate::openapi::primitive_schemas))
     .route("/v1/api_status", get(root::api_status_handler));
+  let craft_sign_in = if state.artcraft.is_some() {
+    Router::new()
+      .route("/v1/auth/craft", get(auth::artcraft_availability))
+      .route("/v1/auth/craft/start", post(auth::artcraft_start))
+      .route(crate::auth::artcraft::CALLBACK, get(auth::artcraft_callback))
+  } else {
+    Router::new()
+      .route("/v1/auth/craft", get(auth::craft_available))
+      .route("/v1/auth/craft/start", post(auth::craft_start))
+      .route(crate::auth::craft_identity::CALLBACK, get(auth::craft_callback))
+  };
   let router = Router::new()
+    .merge(craft_sign_in)
     .merge(gateway_demo::media_router(&state, demo.as_ref()))
     // auth
     .route("/v1/auth/signup", post(auth::signup_handler))
     .route("/v1/auth/login", post(auth::login_handler))
     .route("/v1/auth/logout", post(auth::logout_handler))
     .route("/v1/auth/me", get(auth::me_handler))
+    .route(crate::auth::craft_identity::GITHUB_CALLBACK, get(auth::craft_github_callback))
+    .route(crate::auth::craft_identity::GOOGLE_CALLBACK, get(auth::craft_google_callback))
+    .route("/v1/auth/craft/confirm", post(auth::craft_confirm))
+    .route("/v1/auth/craft/provision", post(auth::craft_provision))
     .route("/v1/auth/oauth/:provider/callback", post(auth::oauth_callback_handler))
-    .route("/v1/auth/craft", get(auth::artcraft_availability))
-    .route("/v1/auth/craft/start", post(auth::artcraft_start))
-    .route(crate::auth::artcraft::CALLBACK, get(auth::artcraft_callback))
     // account security: password, email, forgot/reset, sessions
     .route("/v1/auth/password", put(account::change_password_handler))
     // login methods: the password entry + SSO connections (POST {provider} links, DELETE

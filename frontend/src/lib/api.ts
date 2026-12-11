@@ -463,7 +463,36 @@ function pageQuery(before?: string, limit = 25): string {
 
 /* ── Auth ── */
 
+export type CraftSignInOptions = {
+  enabled: boolean;
+  direct?: boolean;
+  legacy_sign_in: boolean;
+  enterprise_sso: boolean;
+  legacy_github_proof: boolean;
+  legacy_google_proof: boolean;
+  legacy_artcraft_portal?: string;
+  sign_in_methods_url?: string;
+};
+
 export const api = {
+  craftAvailability: async (signal?: AbortSignal): Promise<CraftSignInOptions> => {
+    const options = await request<CraftSignInOptions | { enabled: boolean }>("GET", "/v1/auth/craft", undefined, signal);
+    if ("legacy_sign_in" in options) return options;
+    return { ...options, direct: options.enabled, legacy_sign_in: true, enterprise_sso: false,
+      legacy_github_proof: false, legacy_google_proof: false };
+  },
+  craftSignIn: (details?: ({ email: string; password: string } | { invitation?: string; reauthenticate?: boolean; intent?: "register" })
+    & { organization?: string; return_to?: string }) => request<{ authorization_url: string }>(
+    "POST", "/v1/auth/craft/start", details && "password" in details
+      ? { action: "connect", ...details } : { action: "sign_in", ...details },
+  ),
+  craftSignInWithProvider: (provider: "google" | "github", organization?: string, returnTo?: string) => request<{ authorization_url: string }>(
+    "POST", "/v1/auth/craft/start", { action: `connect_${provider}`, organization, return_to: returnTo },
+  ),
+  confirmCraftLink: () => request<void>("POST", "/v1/auth/craft/confirm", { confirmed: true }),
+  provisionCraftProfile: (attempt: string) => request<{ redirect_to: string }>(
+    "POST", "/v1/auth/craft/provision", { confirmed: true, attempt },
+  ),
   /** `invitation` (a code or magic-link token) redeems an invite during signup: the email
    * must match the invite's, and the user joins the inviting org instead of getting their
    * own. */

@@ -91,6 +91,7 @@ async fn scoped_preset_lifecycle_preserves_versions_and_rejects_client_access() 
         google: None,
         github: None,
         artcraft: None,
+        craft_identity: None,
     };
     let app = crate::build_router(state.clone()).merge(super::router().with_state(state));
     let (owner, _, account) = signup(&app, &pool).await;

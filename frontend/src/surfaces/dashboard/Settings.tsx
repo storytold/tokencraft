@@ -13,6 +13,7 @@ import { googleSsoEnabled, requestGoogleAccessToken } from "@/lib/google";
 import { useOrg } from "@/lib/org";
 import { ConnectedProviders } from "@/surfaces/providers/ConnectedProviders";
 import { EmailVerificationPrompt } from "@/surfaces/auth/EmailVerificationPrompt";
+import { useCraftSignInOptions } from "@/surfaces/auth/AuthCard";
 import { WorkspaceHeader, sectionLinkClass, sectionNavClass } from "./WorkspacePage";
 
 const settingsTabs = [
@@ -25,6 +26,7 @@ const securityPath = "/dashboard/user/settings?view=security";
 
 export default function Settings() {
   const { user } = useAuth();
+  const { options } = useCraftSignInOptions();
   const { withScope } = useOrg();
   const { hash, pathname } = useLocation();
   const [params] = useSearchParams();
@@ -77,8 +79,16 @@ export default function Settings() {
             <ChangeEmailCard />
             <EmailVerificationPrompt sectionRef={verification} />
           </div>
-          <ChangePasswordCard />
-          <LoginMethodsCard />
+          {options?.legacy_sign_in && <><ChangePasswordCard /><LoginMethodsCard /></>}
+          {options?.enabled && !options.legacy_sign_in && options.sign_in_methods_url && (
+            <Card className="p-card">
+              <h2 className="font-display font-semibold">ArtCraft ID</h2>
+              <p className="mt-1 text-sm text-muted">Manage the providers and credentials you use across Craft apps.</p>
+              <a className="mt-3 inline-block text-sm font-medium text-brand hover:underline" href={options.sign_in_methods_url}>
+                Manage sign-in methods
+              </a>
+            </Card>
+          )}
           <SessionsCard />
         </section>
       )}

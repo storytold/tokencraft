@@ -3,7 +3,8 @@
 
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde::Deserialize;
 use utoipa::IntoParams;
 
@@ -43,5 +44,8 @@ pub async fn revoke_other_sessions_handler(
   let meta = req_meta(&headers);
   let token =
     service::revoke_other_sessions(&state.pool, &state.jwt, &auth, meta.ip.as_deref()).await?;
-  Ok(with_reminted_cookie(&state, &token, OkResponse::ok()))
+  Ok(match token {
+    Some(token) => with_reminted_cookie(&state, &token, OkResponse::ok()),
+    None => Json(OkResponse::ok()).into_response(),
+  })
 }

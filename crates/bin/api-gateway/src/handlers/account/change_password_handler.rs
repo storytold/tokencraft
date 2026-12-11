@@ -8,7 +8,7 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 
 use crate::auth::service;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::handlers::api_types::OkResponse;
 use crate::handlers::support::{req_meta, with_reminted_cookie};
 use crate::middleware::AuthContext;
@@ -46,6 +46,9 @@ pub async fn change_password_handler(
   headers: HeaderMap,
   Json(body): Json<ChangePasswordBody>,
 ) -> ApiResult<Response> {
+  if auth.shared {
+    return Err(ApiError::Forbidden("manage your password in Craft Identity".into()));
+  }
   let meta = req_meta(&headers);
   let reminted = service::change_password(
     &state.pool,

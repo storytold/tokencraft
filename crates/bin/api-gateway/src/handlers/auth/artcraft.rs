@@ -28,22 +28,22 @@ pub struct ArtcraftAvailability {
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArtcraftStart {
-  return_to: Option<String>,
+  pub(super) return_to: Option<String>,
   /// The entry point to open at the shared ArtCraft ID provider. Defaults to sign-in.
-  intent: Option<ArtcraftIntent>,
+  pub(super) intent: Option<ArtcraftIntent>,
   /// Require fresh authentication for sign-in.
   #[serde(default)]
-  reauthenticate: bool,
+  pub(super) reauthenticate: bool,
   #[serde(default)]
-  link: bool,
+  pub(super) link: bool,
   /// Verify the current account's email through its connected ArtCraft ID.
   #[serde(default)]
-  verify_email: bool,
+  pub(super) verify_email: bool,
 }
 
 #[derive(Deserialize, PartialEq, ToSchema)]
 #[serde(rename_all = "kebab-case")]
-enum ArtcraftIntent {
+pub enum ArtcraftIntent {
   SignIn,
   Register,
 }

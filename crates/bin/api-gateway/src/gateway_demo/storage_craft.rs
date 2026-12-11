@@ -175,15 +175,19 @@ async fn identity_id<'e>(
             "Use your own TokenCraft session to import from Storage Craft.".into(),
         ));
     }
-    sso::artcraft_subject(executor, &auth.user.id)
-        .await?
-        .as_deref()
-        .and_then(canonical_user_id)
-        .ok_or_else(|| {
-            ApiError::Forbidden(
-                "Connect ArtCraft ID in TokenCraft settings to import from Storage Craft.".into(),
-            )
-        })
+    let identity = if auth.shared {
+        auth.craft_user_id.clone()
+    } else {
+        sso::artcraft_subject(executor, &auth.user.id)
+            .await?
+            .as_deref()
+            .and_then(canonical_user_id)
+    };
+    identity.ok_or_else(|| {
+        ApiError::Forbidden(
+            "Connect ArtCraft ID in TokenCraft settings to import from Storage Craft.".into(),
+        )
+    })
 }
 
 async fn project_access(

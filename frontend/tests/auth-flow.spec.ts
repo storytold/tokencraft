@@ -52,6 +52,22 @@ test("retrying cancelled registration stays on the shared registration path", as
   await expectHandoff(page, starts, "create");
 });
 
+test("a Bingo signup opens registration with the requested destination and exposes recovery after cancellation", async ({ page }) => {
+  const starts = await mockIdentity(page);
+  await page.route("**/v1/auth/craft", route => route.fulfill({
+    json: { enabled: true, legacy_sign_in: false, enterprise_sso: false,
+      legacy_github_proof: false, legacy_google_proof: false },
+  }));
+  await page.goto(`/signup?${redirectQuery}`);
+  await expectHandoff(page, starts, "create");
+
+  await page.goto(`/login?craft=cancelled&${redirectQuery}`);
+  await expect(page.getByRole("status").filter({ hasText: "ArtCraft ID sign-in was cancelled." })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect an existing TokenCraft account" })).toBeVisible();
+  await expect(page.getByLabel("Password", { exact: true })).toHaveCount(0);
+  expect(starts).toHaveLength(1);
+});
+
 test("a slow handoff does not show an interstitial", async ({ page }) => {
   const starts = await mockIdentity(page);
   const { promise: release, resolve } = Promise.withResolvers<void>();
