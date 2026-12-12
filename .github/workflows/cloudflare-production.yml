@@ -118,7 +118,7 @@ jobs:
     env:
       CLOUDFLARE_ACCOUNT_ID: 396ddf89dc0e00d773764ac6baa669bd
       PRODUCTION_ORIGIN: https://tokencraft-console.brandon-396.workers.dev
-      WRANGLER_VERSION: 4.170.0
+      WRANGLER_VERSION: 4.172.0
       WRANGLER_SEND_METRICS: "false"
       RELEASE_REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:

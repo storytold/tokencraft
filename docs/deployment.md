@@ -156,7 +156,7 @@ export TOKENCRAFT_SOURCE_REVISION="$(git rev-parse HEAD)"
 export TOKENCRAFT_REQUIRE_SOURCE_REVISION=1
 VITE_TOKENCRAFT_STATIC_PREVIEW=true VITE_API_BASE_URL='' npm --prefix frontend run build
 node scripts/console_security_headers.mjs --cloudflare --noindex > frontend/dist/_headers
-npx --yes wrangler@4.170.0 deploy --config deploy/cloudflare/wrangler.preview.toml --dry-run
+npx --yes wrangler@4.172.0 deploy --config deploy/cloudflare/wrangler.preview.toml --dry-run
 ```
 
 For a manual deployment, select the intended Cloudflare account with `CLOUDFLARE_ACCOUNT_ID` and remove `--dry-run`. Use the same checkout and build manifest for the public check. On the preview, `/login` displays a status message and takes no credentials. [Workers Static Assets billing](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/) · [workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)
@@ -260,7 +260,7 @@ npm --prefix frontend run build
 node scripts/console_security_headers.mjs --cloudflare --noindex > frontend/dist/_headers
 config_dir=$(mktemp -d)
 node deploy/cloudflare/production-config.mjs --staging "$GATEWAY_IMAGE" "$TOKENCRAFT_SOURCE_REVISION" > "$config_dir/wrangler.json"
-npx --yes wrangler@4.170.0 deploy --config "$config_dir/wrangler.json" --dry-run
+npx --yes wrangler@4.172.0 deploy --config "$config_dir/wrangler.json" --dry-run
 ~~~
 
 Use the verified staging deployment configuration to publish the staging Worker. Check the console and gateway revisions with the hosted console smoke test.
@@ -360,7 +360,7 @@ npm --prefix frontend ci --ignore-scripts
 npm --prefix frontend run build
 node scripts/console_security_headers.mjs --cloudflare --api-origin "$VITE_API_BASE_URL" \
   > frontend/dist/_headers
-npx --yes wrangler@4.170.0 deploy --config deploy/cloudflare/wrangler.toml --dry-run
+npx --yes wrangler@4.172.0 deploy --config deploy/cloudflare/wrangler.toml --dry-run
 ```
 
 Remove `--dry-run` to publish the reviewed console and attach its custom domain in Cloudflare. The profile disables workers.dev and preview URLs. Use the separate API check against the staged domains before promotion.

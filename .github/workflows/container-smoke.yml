@@ -171,9 +171,9 @@ jobs:
           fi
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             test -n "$CLOUDFLARE_API_TOKEN"
-            version=$(npx --yes wrangler@4.170.0 deployments list --name tokencraft-console --json |
+            version=$(npx --yes wrangler@4.172.0 deployments list --name tokencraft-console --json |
               node deploy/cloudflare/production-profile.mjs active-version)
-            active_gateway=$(npx --offline --yes wrangler@4.170.0 versions view "$version" --name tokencraft-console --json |
+            active_gateway=$(npx --offline --yes wrangler@4.172.0 versions view "$version" --name tokencraft-console --json |
               node deploy/cloudflare/production-profile.mjs active-gateway)
             live_revision=$(jq -er '.revision' <<< "$active_gateway")
             git fetch --no-tags --depth=1 origin "$live_revision"
@@ -187,7 +187,7 @@ jobs:
           test "$(docker image inspect --format '{{.Id}}' tokencraft-gateway:ci)" = "$TESTED_GATEWAY_ID"
           tag="tokencraft-gateway:$GITHUB_SHA"
           docker tag tokencraft-gateway:ci "$tag"
-          npx --yes wrangler@4.170.0 containers push "$tag"
+          npx --yes wrangler@4.172.0 containers push "$tag"
           registry_repository="registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/tokencraft-gateway"
           image=$(docker image inspect --format '{{json .RepoDigests}}' "$registry_repository:$GITHUB_SHA" |
             jq -er --arg prefix "$registry_repository@" '
