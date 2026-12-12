@@ -325,7 +325,8 @@ async fn provisions_the_invited_profile_once_and_recovers_a_lost_completion() {
   assert_eq!(fixture.lock().unwrap().operation_count, 1);
 
   fixture.lock().unwrap().fail_complete = false;
-  let (next_cookie, attempt) = start_profile(&app, None, "/login?craft=create", None).await;
+  let join = format!("/join?code={code}");
+  let (next_cookie, attempt) = start_profile(&app, Some(code), "/login?craft=join", Some(&join)).await;
   let recovered = app.clone().oneshot(with_origin(post("/v1/auth/craft/provision",
     json!({ "confirmed": true, "attempt": attempt }), Some(&next_cookie)), APP)).await.unwrap();
   assert_eq!(recovered.status(), 200);
@@ -337,6 +338,34 @@ async fn provisions_the_invited_profile_once_and_recovers_a_lost_completion() {
   assert_eq!(accounts["accounts"].as_array().unwrap().len(), 1);
   assert_eq!(accounts["accounts"][0]["account_id"], workspace);
   assert_eq!(accounts["accounts"][0]["role"], "member");
+
+  // A second fresh sign-in can recover when the successful provisioning response was lost.
+  let (binding, state) = begin_profile(&app, Some(code), Some(&join)).await;
+  let callback = format!("{CALLBACK}?code=synthetic-code&state={state}");
+  let reopened = app.clone().oneshot(get(&callback, Some(&binding))).await.unwrap();
+  assert_eq!(reopened.headers()[header::LOCATION], "/dashboard/organization");
+  let reopened_cookie = get_cookie(&reopened, SESSION);
+  let me = body_json(app.clone().oneshot(get("/v1/auth/me", Some(&reopened_cookie))).await.unwrap()).await;
+  assert_eq!(me["user"]["id"], saved.id.as_str());
+
+  let other_email = unique_email();
+  let other_principal = "5150ae61-c4f9-4d12-a092-000000000002";
+  {
+    let mut identity = fixture.lock().unwrap();
+    identity.linked = None;
+    identity.provisioning_profile = Some(json!({
+      "principalId": other_principal, "verifiedEmail": other_email, "keycloakSubject": other_principal,
+    }));
+  }
+  let (binding, state) = begin_profile(&app, Some(code), Some(&join)).await;
+  let callback = format!("{CALLBACK}?code=synthetic-code&state={state}");
+  let refused = app.clone().oneshot(get(&callback, Some(&binding))).await.unwrap();
+  assert_eq!(refused.headers()[header::LOCATION], join);
+  assert!(refused.headers().get_all(header::SET_COOKIE).iter().all(|cookie| {
+    let cookie = cookie.to_str().unwrap();
+    !cookie.starts_with(&format!("{PROVISION}=")) && !cookie.starts_with(&format!("{SESSION}="))
+  }));
+  assert!(db_queries::users::find_user_by_email(&pool, &other_email).await.unwrap().is_none());
   task.abort();
 }
 

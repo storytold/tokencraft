@@ -68,6 +68,32 @@ test("a Bingo signup opens registration with the requested destination and expos
   expect(starts).toHaveLength(1);
 });
 
+for (const { outcome, destination, invitation } of [
+  { outcome: "network failure", destination: "/join?code=7F3K-QT9M", invitation: "7F3K-QT9M" },
+  { outcome: "expired attempt", destination: returnTo, invitation: undefined },
+] as const) {
+  test(`interrupted Bingo profile setup starts fresh sign-in after ${outcome}`, async ({ page }) => {
+    const starts = await mockIdentity(page);
+    await page.route("**/v1/auth/craft", route => route.fulfill({
+      json: { enabled: true, legacy_sign_in: false, enterprise_sso: false,
+        legacy_github_proof: false, legacy_google_proof: false },
+    }));
+    const attempts: unknown[] = [];
+    await page.route("**/v1/auth/craft/provision", route => {
+      attempts.push(route.request().postDataJSON());
+      return invitation ? route.abort() : route.fulfill({ status: 401, json: {} });
+    });
+    const query = new URLSearchParams({ craft: invitation ? "join" : "create", attempt: "fixture-attempt", redirect_to: destination });
+    await page.goto(`/login?${query}`);
+    await page.getByRole("button", { name: invitation ? "Create profile and join" : "Create TokenCraft profile" }).click();
+    await expect(page.getByRole("alert")).toContainText("Sign in again with the same ArtCraft ID");
+    await page.getByRole("button", { name: "Sign in again", exact: true }).click();
+    await expect(page).toHaveURL(authorizationUrl);
+    expect(attempts).toEqual([{ confirmed: true, attempt: "fixture-attempt" }]);
+    expect(starts).toEqual([{ action: "sign_in", return_to: destination, ...(invitation ? { invitation } : {}) }]);
+  });
+}
+
 test("a slow handoff does not show an interstitial", async ({ page }) => {
   const starts = await mockIdentity(page);
   const { promise: release, resolve } = Promise.withResolvers<void>();

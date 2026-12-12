@@ -29,10 +29,16 @@ function LoginForm({ from, requestedDestination }: { from: string; requestedDest
   const [organization, setOrganization] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [restartRequired, setRestartRequired] = useState(false);
   const { options: craft, unavailable } = useCraftSignInOptions();
   const shared = craft?.enabled && !craft.direct;
   const craftResult = params.get("craft");
   const provisionAttempt = params.get("attempt");
+  const invitationPage = craftResult === "join" ? new URL(from, window.location.origin) : null;
+  const invitation = invitationPage?.pathname === "/join"
+    ? invitationPage.searchParams.get("token") ?? invitationPage.searchParams.get("code") ?? undefined
+    : undefined;
+  const canRestart = craftResult === "create" || Boolean(invitation);
   const [connecting, setConnecting] = useState(craftResult === "needs-link" || craftResult === "google-reauthenticate"
     || params.get("artcraft") === "link_required");
   const providerNotice = craft?.direct ? artcraftNotice(params.get("artcraft")) : null;
@@ -93,7 +99,24 @@ function LoginForm({ from, requestedDestination }: { from: string; requestedDest
       const result = await api.provisionCraftProfile(provisionAttempt);
       window.location.replace(safeRedirectPath(result.redirect_to) ?? "/dashboard");
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Your TokenCraft profile couldn’t be created. Try again.");
+      if (canRestart && err instanceof ApiError && (err.status === 0 || err.status === 401 || err.status >= 500)) {
+        setRestartRequired(true);
+        setError("Profile setup was interrupted. Sign in again with the same ArtCraft ID to continue.");
+      } else {
+        setError(err instanceof ApiError ? err.message : "Your TokenCraft profile couldn’t be created. Try again.");
+      }
+      setBusy(false);
+    }
+  };
+
+  const restartProvisioning = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.craftSignIn({ invitation, return_to: from });
+      openCraftAuthorization(result.authorization_url);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Sign-in is temporarily unavailable. Try again.");
       setBusy(false);
     }
   };
@@ -107,9 +130,15 @@ function LoginForm({ from, requestedDestination }: { from: string; requestedDest
           : "Use your ArtCraft ID to create a TokenCraft profile and a personal workspace."} footer={null}>
         <div className="space-y-4">
           {error && <p role="alert" className="text-sm text-rose-500">{error}</p>}
-          <Button type="button" className="w-full" disabled={busy} onClick={() => void createProfile()}>
-            {busy ? "Creating…" : invited ? "Create profile and join" : "Create TokenCraft profile"}
-          </Button>
+          {restartRequired ? (
+            <Button type="button" className="w-full" disabled={busy} onClick={() => void restartProvisioning()}>
+              {busy ? "Opening ArtCraft ID…" : "Sign in again"}
+            </Button>
+          ) : (
+            <Button type="button" className="w-full" disabled={busy} onClick={() => void createProfile()}>
+              {busy ? "Creating…" : invited ? "Create profile and join" : "Create TokenCraft profile"}
+            </Button>
+          )}
           <Button type="button" variant="outline" className="w-full" disabled={busy || !craft?.enabled}
             onClick={() => { setError(null); setConnecting(true); }}>
             Connect an existing TokenCraft account

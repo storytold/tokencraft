@@ -3,7 +3,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use db_queries::{craft_identity as queries, sessions, users};
+use db_queries::{craft_identity as queries, invitations, sessions, users};
 use ids::UserId;
 use serde::{Deserialize, Serialize};
 use sqlx::Acquire;
@@ -17,11 +17,13 @@ use crate::auth::craft_identity::{
 use crate::auth::email::{canonicalize, canonicalize_clean};
 use crate::auth::google::GoogleProofError;
 use crate::auth::password::verify_password;
-use crate::auth::service::{provision_signup_membership, resolve_invitation, resolve_invitation_code, unique_constraint, ReqMeta};
+use crate::auth::service::{provision_signup_membership, resolve_invitation_code, resolve_invitation_for_sign_in, unique_constraint, ReqMeta};
 use crate::error::{ApiError, ApiResult};
 use crate::handlers::support::{req_meta, set_cookie_header};
 use crate::state::AppState;
 use super::artcraft::{ArtcraftIntent, ArtcraftStart};
+
+const WORKSPACE_DESTINATION: &str = "/dashboard/organization";
 
 #[derive(Serialize, ToSchema)]
 pub struct CraftAvailability {
@@ -157,7 +159,7 @@ pub async fn craft_start(
       }
       let code = match invitation {
         Some(credential) if !credential.is_empty() && credential.len() <= 255 => {
-          Some(resolve_invitation(&state.pool, &credential).await?.code)
+          Some(resolve_invitation_for_sign_in(&state.pool, &credential).await?.code)
         }
         Some(_) => return Err(ApiError::BadRequest("invalid invitation".into())),
         None => None,
@@ -385,10 +387,22 @@ async fn finish_callback(
   if let Some(proof) = flow.proof {
     return link_confirmation(state, client, &result.sign_in, &proof, flow.return_to.as_deref()).await;
   }
+  let accepted_invitation = match flow.invitation_code.as_deref() {
+    Some(code) => invitations::find_invitation_by_code(&state.pool, code).await?
+      .filter(|invitation| invitation.revoked_at.is_none())
+      .and_then(|invitation| invitation.accepted_by_user_id),
+    None => None,
+  };
   if !result.linked {
     let Some(identity) = result.provisioning else {
       return login_redirect(client, "needs-link", flow.return_to.as_deref(), None);
     };
+    if let (Some(code), Some(recipient)) = (flow.invitation_code.as_deref(), accepted_invitation.as_ref()) {
+      let receipt = queries::provision_receipt(&state.pool, &identity.principal_id).await?;
+      if !receipt.is_some_and(|(_, user_id, redeemed_code)| user_id == recipient.as_str() && redeemed_code.as_deref() == Some(code)) {
+        return Ok(redirect(&join_location(client, code)?));
+      }
+    }
     // Match the original issuer and subject verified by Bingo before offering a new profile.
     let subject = client.legacy_artcraft_subject(&identity.keycloak_subject)?;
     let proof = queries::provider_proof(&state.pool, "artcraft", &subject, identity.authenticated_at).await?;
@@ -412,10 +426,13 @@ async fn finish_callback(
     set_cookie_header(&mut response, &craft::cookie(PROVISION_COOKIE, &result.sign_in, FLOW_SECONDS));
     return Ok(response);
   }
-  let cookie = finish_session(state, headers, client, &result.sign_in, None).await?;
+  let (user_id, cookie) = finish_session(state, headers, client, &result.sign_in, None).await?;
   let response = if let Some(code) = flow.invitation_code {
-    let join = join_location(client, &code)?;
-    private_response((StatusCode::SEE_OTHER, [(header::LOCATION, join)]).into_response())
+    if accepted_invitation.as_ref() == Some(&user_id) {
+      redirect(WORKSPACE_DESTINATION)
+    } else {
+      redirect(&join_location(client, &code)?)
+    }
   } else {
     redirect(flow.return_to.as_deref().unwrap_or("/dashboard"))
   };
@@ -526,10 +543,10 @@ pub async fn craft_provision(
   if let Some(operation) = operation {
     client.complete_provisioning(sign_in, &operation, &user).await?;
   }
-  let cookie = finish_session(&state, &headers, client, sign_in, Some(&user)).await?;
+  let (_, cookie) = finish_session(&state, &headers, client, sign_in, Some(&user)).await?;
   let redirect_to = match (attempt.invitation_code.as_deref(), redeemed_code.as_deref()) {
     (Some(requested), redeemed) if Some(requested) != redeemed => join_location(client, requested)?,
-    (_, Some(_)) => "/dashboard/organization".into(),
+    (_, Some(_)) => WORKSPACE_DESTINATION.into(),
     _ => attempt.return_to.unwrap_or_else(|| "/dashboard".into()),
   };
   Ok(signed_in(
@@ -619,7 +636,7 @@ pub async fn craft_confirm(
     sessions::revoke_all_sessions(&mut *tx, &user).await?;
   }
   tx.commit().await?;
-  let cookie = finish_session(&state, &headers, client, sign_in, Some(&user)).await?;
+  let (_, cookie) = finish_session(&state, &headers, client, sign_in, Some(&user)).await?;
   queries::consume_confirmation(&state.pool, &digest).await?;
   Ok(signed_in(
     &state,
@@ -634,7 +651,7 @@ async fn finish_session(
   client: &CraftIdentity,
   sign_in: &str,
   expected: Option<&UserId>,
-) -> ApiResult<String> {
+) -> ApiResult<(UserId, String)> {
   let issued = client.issue(sign_in).await?;
   let result = async {
     let id: UserId = issued
@@ -683,7 +700,7 @@ async fn finish_session(
     if age <= 0 {
       return Err(craft::invalid_session());
     }
-    Ok(craft::cookie(SESSION_COOKIE, &issued.session, age))
+    Ok((id, craft::cookie(SESSION_COOKIE, &issued.session, age)))
   }
   .await;
   if result.is_err() {
