@@ -128,9 +128,19 @@ async fn wallet_response<T: DeserializeOwned>(request: reqwest::RequestBuilder) 
             "This TokenCraft profile needs a matching active Craft account link.".into(),
         ),
         404 => ApiError::NotFound("Craft Wallet top-up not found.".into()),
-        409 => ApiError::Conflict(
-            "Craft Wallet could not accept this action. Refresh and try again.".into(),
-        ),
+        409 => {
+            let reason = response.json::<Rejection>().await.ok();
+            let message = match reason.as_ref().map(|reason| reason.error.as_str()) {
+                Some("wallet_funding_limit") => {
+                    "This amount exceeds your 24-hour top-up limit. Choose a smaller amount or try again later."
+                }
+                Some("wallet_checkout_limit") => {
+                    "Finish an open checkout or wait for it to expire before starting another."
+                }
+                _ => "Craft Wallet could not accept this action. Refresh and try again.",
+            };
+            ApiError::Conflict(message.into())
+        }
         _ => unavailable(),
     })
 }
@@ -489,7 +499,7 @@ async fn reserve(
         || status == 409
             && matches!(
                 reason.error.as_str(),
-                "insufficient_balance" | "wallet_under_review" | "hold_canceled"
+                "insufficient_balance" | "wallet_under_review" | "hold_canceled" | "wallet_spending_paused"
             )
     {
         return Ok(false);
@@ -532,6 +542,40 @@ mod tests {
     use axum::{extract::State, http::StatusCode, routing::post};
     use db_queries::gateway_requests::{DispatchAuthorization, SubmitBindings, begin_provider_submission, claim_provider_run};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn craft_wallet_admission_reports_limits_and_declines_paused_reservations() {
+        let app = Router::new()
+            .route("/v2/holds", post(|| async {
+                (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "wallet_spending_paused" })))
+            }))
+            .route("/topups", post(|| async {
+                (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "wallet_checkout_limit" })))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let wallet = Settings {
+            console: origin.clone(),
+            origin,
+            key: "fixture".into(),
+            http: Client::new(),
+        };
+        let job = db_queries::gateway_craft_wallet::Job {
+            request_id: "job-fixture".into(),
+            local_user_id: "user-fixture".into(),
+            linked_subject: "sandbox-subject".into(),
+            amount_usd_units: "1200000000000000".into(),
+            lease: 1,
+            action: "reserve".into(),
+        };
+        assert!(!reserve(&wallet, &job).await.unwrap());
+        assert!(matches!(
+            wallet_response::<TopupReceipt>(wallet.request(Method::POST, "/topups")).await,
+            Err(ApiError::Conflict(message)) if message == "Finish an open checkout or wait for it to expire before starting another."
+        ));
+        server.abort();
+    }
 
     #[tokio::test]
     async fn craft_wallet_recovers_a_lost_reservation_and_captures_once() {
