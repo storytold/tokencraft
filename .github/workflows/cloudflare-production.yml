@@ -298,7 +298,7 @@ jobs:
                 "$RUNNER_TEMP/production-ready.headers" &&
               curl -fsS --max-time 20 "$PRODUCTION_ORIGIN/release.json" |
                 jq -e --arg revision "$RELEASE_REVISION" '.source_revision == $revision' >/dev/null; then
-              bash scripts/smoke_hosted_console.sh "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
+              bash scripts/smoke_hosted_console.sh --require-bingo "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
                 "$RELEASE_REVISION" frontend/dist/release.json
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/catalog/offers" |
                 jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
@@ -308,8 +308,6 @@ jobs:
                     (if $pilot == "true" then [$managed[0].offers[].id] else [] end) +
                     (if $artcraft == "true" then [$profile[0].offers[].id] else [] end) | sort
                   )' >/dev/null
-              curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/auth/craft" |
-                jq -e '.enabled == true and .legacy_sign_in == false' >/dev/null
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/features" |
                 jq -e --arg disabled "$TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS" '
                   ($disabled == "false") as $enabled | .byok == $enabled and .workflows == $enabled

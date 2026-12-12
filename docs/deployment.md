@@ -266,11 +266,11 @@ npx --yes wrangler@4.170.0 deploy --config "$config_dir/wrangler.json" --dry-run
 Use the verified staging deployment configuration to publish the staging Worker. Check the console and gateway revisions with the hosted console smoke test.
 
 ~~~sh
-bash scripts/smoke_hosted_console.sh "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" \
+bash scripts/smoke_hosted_console.sh --require-bingo "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" \
   "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" "$TOKENCRAFT_SOURCE_REVISION" frontend/dist/release.json
 ~~~
 
-Use the same staging console origin in the Bingo handoff and revocation tests. The anonymous edge probe expects the native HTTP 401 from `/v1/auth/me`.
+Use the same staging console origin in the Bingo handoff and revocation tests. The anonymous edge probe expects the native HTTP 401 from `/v1/auth/me`. The Bingo gate also checks the gateway revision and a fresh `/v1/auth/craft` response that confirms Bingo is available and legacy sign-in is disabled.
 
 ### ArtCraft ID in production
 
