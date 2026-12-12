@@ -6,6 +6,11 @@ const revisionPattern = /^[a-f0-9]{40}$/;
 const imagePattern = /^registry\.cloudflare\.com\/[a-f0-9]{32}\/tokencraft-gateway@(sha256:[a-f0-9]{64})$/;
 const workerVersion = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const gatewayChecks = ["TokenCraft release and Bingo sign-in", "TokenCraft release and Bingo sign-in after browser checks"];
+const issuerChecks = [
+  "public issuer on the approved Bingo login Worker and private endpoint isolation",
+  "uncached issuer navigation on the approved Bingo login Worker",
+  "public issuer on the approved Bingo login Worker and private endpoint isolation after browser checks",
+];
 const artCraftWorkerChecks = [
   "ArtCraft portal and native API on the approved Worker",
   "ArtCraft portal and native API on the approved Worker after browser checks",
@@ -67,13 +72,17 @@ export function verifyCutoverEvidence(staging, reports, { revision, image, origi
     }
     if (!Array.isArray(report.checks) || checks.size !== report.checks.length
         || report.checks.some(check => typeof check?.name !== "string" || !check.name || check.result !== "passed")
-        || ![...gatewayChecks, ...browserChecks[report.mode]].every(name => checks.has(name))) {
+        || ![...gatewayChecks, ...issuerChecks, ...browserChecks[report.mode]].every(name => checks.has(name))) {
       throw new Error(`The ${report.mode} report is missing required passing Auth checks`);
     }
   }
 
   const handoff = reports.find(report => report.mode === "handoff");
   const revocation = reports.find(report => report.mode === "revocation");
+  if (typeof handoff.loginWorkerVersion !== "string" || !workerVersion.test(handoff.loginWorkerVersion)
+      || reports.some(report => report.loginWorkerVersion !== handoff.loginWorkerVersion)) {
+    throw new Error("All three reports must cover the same Bingo login Worker version");
+  }
   if (!revisionPattern.test(handoff.artCraftGatewayRevision ?? "")
       || !revisionPattern.test(handoff.artCraftWorkerSourceRevision ?? "")
       || !revisionPattern.test(handoff.craftHubSourceRevision ?? "")

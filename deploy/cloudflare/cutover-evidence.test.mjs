@@ -16,12 +16,16 @@ const stagingRelease = { source_revision: revision, image: gatewayImage("d".repe
 
 function report(mode, browserChecks) {
   return { environment: "staging", result: "passed", mode, issuer,
+    loginWorkerVersion: "cdccfd50-fcb8-4c0a-b503-250a228d4554",
     origins: { tokencraft: origin, artcraft: artCraftOrigin, "craft-hub": "https://hub-staging.craft.ing" },
     artCraftGatewayRevision: "e".repeat(40), artCraftWorkerSourceRevision: "7".repeat(40),
     artCraftWorkerVersion: "4430bb72-6bba-4fc1-85da-37b407fdba80", craftHubSourceRevision: "f".repeat(40),
     craftHubWorkerVersion: "cbd57497-5eb8-4eed-8130-83b43886bbb3", tokenCraftSourceRevision: revision,
     startedAt: "2026-12-12T16:10:00.000Z", finishedAt: "2026-12-12T16:15:00.000Z", browserVersion: "135.0.7049.10",
     checks: ["TokenCraft release and Bingo sign-in", ...browserChecks, "TokenCraft release and Bingo sign-in after browser checks",
+      "public issuer on the approved Bingo login Worker and private endpoint isolation",
+      "uncached issuer navigation on the approved Bingo login Worker",
+      "public issuer on the approved Bingo login Worker and private endpoint isolation after browser checks",
       ...(mode === "invitation" ? [] : ["ArtCraft portal and native API on the approved Worker",
         "ArtCraft portal and native API on the approved Worker after browser checks"])]
       .map(name => ({ name, result: "passed" })),
@@ -68,6 +72,8 @@ test("the first cutover requires passing browser checks from after the verified 
     (reports) => reports[1].checks.splice(1, 1), (reports) => { reports[2].checks[1].result = "failed"; },
     (reports) => reports[1].checks.push(reports[1].checks[1]),
     (reports) => reports[0].checks.pop(),
+    (reports) => { reports[1].checks = reports[1].checks
+      .filter(check => check.name !== "uncached issuer navigation on the approved Bingo login Worker"); },
   ]) {
     const reports = rehearsal();
     adjust(reports);
@@ -75,6 +81,16 @@ test("the first cutover requires passing browser checks from after the verified 
   }
   const [handoff, invitation] = rehearsal();
   assert.throws(() => verifyCutoverEvidence(stagingRelease, [handoff, invitation, handoff], target), /one Bingo smoke report each/);
+});
+
+test("all three authenticated reports name the same approved Bingo login Worker", () => {
+  const skewed = rehearsal();
+  skewed[1].loginWorkerVersion = "d64ac8b1-a1b3-40cf-84c3-c51eee1c4b0b";
+  assert.throws(() => verifyCutoverEvidence(stagingRelease, skewed, target), /same Bingo login Worker version/);
+
+  const missing = rehearsal();
+  for (const report of missing) delete report.loginWorkerVersion;
+  assert.throws(() => verifyCutoverEvidence(stagingRelease, missing, target), /same Bingo login Worker version/);
 });
 
 test("the authenticated reports cover the same neighboring app releases", () => {
