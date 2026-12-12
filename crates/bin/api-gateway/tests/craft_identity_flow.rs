@@ -43,6 +43,8 @@ struct IdentityFixture {
   started: u8,
   linked: Option<String>,
   revoked: bool,
+  unconfirmed_revocation: bool,
+  revocation_calls: usize,
   unavailable: bool,
   reauthenticated: bool,
   finishes: usize,
@@ -175,8 +177,13 @@ async fn identity_endpoint(
       json!({ "localAccountId": fixture.linked, "craftUserId": "usr_00000000000000000000000001" })
     }
     "sessions/revoke" => {
-      fixture.revoked = true;
-      json!({ "revoked": true })
+      fixture.revocation_calls += 1;
+      if fixture.unconfirmed_revocation {
+        json!({ "revoked": false })
+      } else {
+        fixture.revoked = true;
+        json!({ "revoked": true })
+      }
     }
     _ => panic!("unexpected fixture operation"),
   };
@@ -658,7 +665,7 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
     )
     .unwrap(),
   ));
-  let app = api_gateway::build_router(state);
+  let app = api_gateway::build_router(state.clone());
   let request = async |req| app.clone().oneshot(req).await.unwrap();
 
   let email = unique_email();
@@ -821,19 +828,45 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
   let deep_link = "/connect?source=setup#keys";
   let returning = request(start(json!({ "action": "sign_in", "return_to": deep_link }), APP)).await;
   let binding = get_cookie(&returning, BROWSER);
-  let state = handle(10 + fixture.lock().unwrap().started);
+  let oauth_state = handle(10 + fixture.lock().unwrap().started);
   let returning = request(get(
-    &format!("{CALLBACK}?state={state}&code=synthetic-code"),
+    &format!("{CALLBACK}?state={oauth_state}&code=synthetic-code"),
     Some(&binding),
   ))
   .await;
   assert_eq!(returning.headers()[header::LOCATION], deep_link);
   let shared = get_cookie(&returning, SESSION);
-  assert_eq!(
-    request(get("/v1/auth/me", Some(&shared))).await.status(),
-    200
-  );
-  fixture.lock().unwrap().revoked = true;
+  let me = request(get("/v1/auth/me", Some(&shared))).await;
+  assert_eq!(me.status(), StatusCode::OK);
+  let me = body_json(me).await;
+  let session_id = me["session_id"].as_str().unwrap();
+  let logout = |origin| with_origin(post("/v1/auth/logout", json!({}), Some(&shared)), origin);
+  let local_revoked = || async {
+    sqlx::query_scalar::<_, bool>("SELECT revoked_at IS NOT NULL FROM sessions WHERE id = $1")
+      .bind(session_id).fetch_one(&pool).await.unwrap()
+  };
+  let calls = fixture.lock().unwrap().revocation_calls;
+  assert_eq!(request(logout("https://other.fixture.test")).await.status(), StatusCode::FORBIDDEN);
+  assert_eq!(fixture.lock().unwrap().revocation_calls, calls);
+
+  fixture.lock().unwrap().unconfirmed_revocation = true;
+  let unconfirmed = request(logout(APP)).await;
+  assert_eq!(unconfirmed.status(), StatusCode::SERVICE_UNAVAILABLE);
+  assert!(!unconfirmed.headers().contains_key(header::SET_COOKIE));
+  assert_eq!(request(get("/v1/auth/me", Some(&shared))).await.status(), StatusCode::OK);
+  fixture.lock().unwrap().unconfirmed_revocation = false;
+
+  let readonly_pool = sqlx::postgres::PgPoolOptions::new().max_connections(1)
+    .connect_with(pool.connect_options().as_ref().clone().options([("default_transaction_read_only", "on")]))
+    .await.unwrap();
+  let mut readonly_state = state;
+  readonly_state.pool = readonly_pool.clone();
+  let partial = api_gateway::build_router(readonly_state).oneshot(logout(APP)).await.unwrap();
+  assert_eq!(partial.status(), StatusCode::INTERNAL_SERVER_ERROR);
+  assert!(!partial.headers().contains_key(header::SET_COOKIE));
+  readonly_pool.close().await;
+  assert!(fixture.lock().unwrap().revoked);
+  assert!(!local_revoked().await);
   assert_eq!(request(get("/v1/accounts", Some(&shared))).await.status(), 401);
   assert_eq!(
     request(get("/v1/auth/me", Some(&format!("{shared}; {old_cookie}"))))
@@ -841,6 +874,14 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
       .status(),
     401
   );
+  for _ in 0..2 {
+    let retry = request(logout(APP)).await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert!(retry.headers().get_all(header::SET_COOKIE).iter().any(|cookie| {
+      cookie.to_str().unwrap() == format!("{SESSION}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0")
+    }));
+    assert!(local_revoked().await);
+  }
   task.abort();
 }
 

@@ -52,6 +52,18 @@ pub async fn session_binding<'e>(
     .await
 }
 
+pub async fn revoke_bound_session<'e>(exec: impl PgExecutor<'e>, digest: &[u8]) -> sqlx::Result<()> {
+  sqlx::query(
+    "UPDATE sessions AS s SET revoked_at = now()
+      FROM craft_identity_sessions AS binding
+      WHERE binding.token_digest = $1 AND binding.session_id = s.id AND s.revoked_at IS NULL",
+  )
+  .bind(digest)
+  .execute(exec)
+  .await?;
+  Ok(())
+}
+
 pub async fn set_session_version<'e>(
   exec: impl PgExecutor<'e>,
   id: &SessionId,

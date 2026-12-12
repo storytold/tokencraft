@@ -452,9 +452,16 @@ impl CraftIdentity {
   }
 
   pub(crate) async fn revoke(&self, session: &str) -> ApiResult<()> {
-    let _: Value = self
+    #[derive(Deserialize)]
+    struct Revocation { revoked: bool }
+
+    let receipt: Revocation = self
       .call("sessions/revoke", json!({ "session": session }))
-      .await?;
+      .await
+      .map_err(|_| unavailable())?;
+    if !receipt.revoked {
+      return Err(unavailable());
+    }
     Ok(())
   }
 }

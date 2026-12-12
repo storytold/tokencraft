@@ -295,6 +295,8 @@ When hosted Bingo sign-in is enabled, users with older TokenCraft cookies sign i
 
 For a new profile, confirm the verified email and ask before creating the TokenCraft account. Test invitation acceptance and repeat provisioning after an interrupted response. Verify that existing account IDs and workspace roles survive either sign-in path. For revocation, sign out the test user's Keycloak sessions and check that the existing TokenCraft cookie gets a `401` immediately on a protected request. Repeat after the user signs in again. During a Bingo outage, authenticated requests must fail closed. The production release check confirms the selected revision and Bingo availability. The authenticated staging rehearsal covers the account and revocation flows.
 
+For a Bingo-backed session, same-origin `POST /v1/auth/logout` clears the cookie after Bingo confirms revocation and the gateway revokes the bound PostgreSQL session. Retry an interrupted logout with the same cookie, even if Bingo already revoked it. The console's session-specific sign-out uses `DELETE /v1/auth/sessions/{id}` to revoke the selected TokenCraft session and preserve any replacement cookie.
+
 Direct Keycloak sign-in remains available for self-hosted deployments using `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. Register `APP_BASE_URL` plus `/v1/auth/craft/callback` in Keycloak. That mode uses TokenCraft's local session lifetime and revocation rules.
 
 ### Import input assets from Storage Craft
