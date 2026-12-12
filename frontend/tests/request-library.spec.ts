@@ -281,6 +281,8 @@ test("History drills from a UTC day into request costs, events, timing samples, 
     ...resultRow("req_image_run", "Synthetic Recraft", future),
     client_ref: null, cost_state: "supplier_settled", chat_options: {},
     estimated_usd_nanos: 24_000_000,
+    funding: { mode: "managed_credits", provider: "fal", provider_name: "fal",
+      managed_wallet_amount_usd_units: "1200000000000000" },
     correlation: { trace_id: "4".repeat(32), caller_trace_id: "1".repeat(32) },
     upstream: { result_expires_at: future, reported_usd_nanos: "22000000", input_tokens: null, output_tokens: null },
     supplier_settlement: { revision: 2, amount_usd_nanos: "0", recorded_at: created },
@@ -370,6 +372,8 @@ test("History drills from a UTC day into request costs, events, timing samples, 
   const costs = page.getByLabel("Request cost lifecycle in USD");
   await expect(costs).toContainText("$0.022");
   await expect(costs).toContainText("Revision 2 · $0.024 below estimate");
+  await expect(page.getByText("Craft Wallet quote", { exact: true })).toBeVisible();
+  await expect(page.getByText("$0.0000000012", { exact: true })).toBeVisible();
   await expect(page.getByRole("group", { name: "Recorded lifecycle timings" })).toContainText("3.50 s");
   const downloading = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download generation metadata" }).click();

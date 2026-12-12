@@ -218,6 +218,8 @@ jobs:
           VITE_API_BASE_URL: ""
           VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
           TOKENCRAFT_STORAGE_CRAFT_ORIGIN: ${{ vars.TOKENCRAFT_STORAGE_CRAFT_ORIGIN }}
+          TOKENCRAFT_CRAFT_WALLET_ORIGIN: ${{ vars.TOKENCRAFT_CRAFT_WALLET_ORIGIN }}
+          VITE_CRAFT_WALLET_ACCOUNT_ORIGIN: ${{ vars.TOKENCRAFT_CRAFT_WALLET_ACCOUNT_ORIGIN }}
           NEEDS_IMAGE: ${{ steps.plan.outputs.needs_image }}
         run: |
           set -euo pipefail
@@ -254,13 +256,20 @@ jobs:
             import { stripeCheckoutSecrets } from "./deploy/cloudflare/gateway-runtime.mjs";
             console.log(JSON.stringify(stripeCheckoutSecrets));
           ')
+          wallet_secrets=$(node --input-type=module -e '
+            import { craftWalletSecrets } from "./deploy/cloudflare/gateway-runtime.mjs";
+            console.log(JSON.stringify(craftWalletSecrets));
+          ')
+          wallet=$(jq -r '.vars.TOKENCRAFT_CRAFT_WALLET_ORIGIN // ""' "$RUNNER_TEMP/wrangler.json")
           if ! npx --offline --yes "wrangler@$WRANGLER_VERSION" secret list --format json --config "$RUNNER_TEMP/wrangler.json" |
             jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
-              --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --argjson stripeSecrets "$stripe_secrets" '
+              --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --argjson stripeSecrets "$stripe_secrets" \
+              --arg wallet "$wallet" --argjson walletSecrets "$wallet_secrets" '
               (["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_ARTCRAFT_CLIENT_SECRET"] +
                 (if $pilot == "true" then ["FAL_KEY"] else [] end) +
                 (if $artcraft == "true" then ["TOKENCRAFT_PROVIDER_CREDENTIAL_KEY"] else [] end) +
-                (if $stripe == "paused" then $stripeSecrets else [] end)) as $required |
+                (if $stripe == "paused" then $stripeSecrets else [] end) +
+                (if $wallet == "" then [] else $walletSecrets end)) as $required |
               ($required - [.[] | select(.type == "secret_text") | .name]) == []' >/dev/null; then
             echo '::error::Unable to verify all required encrypted Worker secrets for the selected profile.'
             exit 1

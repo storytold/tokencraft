@@ -8,6 +8,36 @@ export const stripeCheckoutSecrets = [
   "TOKENCRAFT_STRIPE_WEBHOOK_SECRET",
 ];
 
+export const craftWalletSecrets = [
+  "TOKENCRAFT_CRAFT_WALLET_KEY",
+  "TOKENCRAFT_CRAFT_WALLET_ACCESS_CLIENT_ID",
+  "TOKENCRAFT_CRAFT_WALLET_ACCESS_CLIENT_SECRET",
+];
+
+export function craftWalletOrigin(value, consoleOrigin) {
+  if (!value) return;
+  const origin = URL.parse(value);
+  if (!origin || origin.protocol !== "https:" || origin.pathname !== "/" || origin.search || origin.hash ||
+      origin.username || origin.password || origin.origin === consoleOrigin) {
+    throw new Error("Craft Wallet requires a separate HTTPS app API origin");
+  }
+  return origin.origin;
+}
+
+function craftWalletRuntime(env) {
+  const origin = craftWalletOrigin(env.TOKENCRAFT_CRAFT_WALLET_ORIGIN, env.CONSOLE_ORIGIN);
+  if (!origin) return {};
+  if (stagesStripeCheckout(env.TOKENCRAFT_STRIPE_CHECKOUT)) {
+    throw new Error("Select either Craft Wallet or TokenCraft Stripe checkout");
+  }
+  const settings = { TOKENCRAFT_CRAFT_WALLET_ORIGIN: origin, TOKENCRAFT_CRAFT_WALLET_SANDBOX: "true" };
+  for (const key of craftWalletSecrets) {
+    if (!env[key]?.trim()) throw new Error(`Missing Craft Wallet Worker binding: ${key}`);
+    settings[key] = env[key];
+  }
+  return settings;
+}
+
 export function stagesStripeCheckout(mode) {
   if (mode === "paused") return true;
   if (mode === undefined || mode === "off") return false;
@@ -81,6 +111,7 @@ export function gatewayRuntime(env) {
         TOKENCRAFT_MCP_CLIENTS: env.TOKENCRAFT_MCP_CLIENTS,
       }),
       ...stripeRuntime(env),
+      ...craftWalletRuntime(env),
       ...storageCraftRuntime(env),
       ...(env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS === "true" && {
         TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: "true",

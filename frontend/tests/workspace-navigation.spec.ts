@@ -245,6 +245,94 @@ test("the compact billing workspace keeps checkout and charge receipt links scop
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
+test("Craft Wallet preserves exact balances and recovers checkout after reload", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await mockWorkspace(page);
+  await page.route("**/v1/commerce", route => route.fulfill({ json: {
+    managed_credits: true, checkout: false, craft_wallet: true,
+  } }));
+  await page.route("**/v1/billing/craft-wallet/options?*", route => route.fulfill({ json: {
+    packs: [1000, 2500, 5000], providers: [{ id: "stripe", label: "Card" }, { id: "paypal", label: "PayPal" }],
+  } }));
+  const requestId = "req_01m881w0c8np13xfvetqsbk8m0";
+  const topup = {
+    id: "12345678-9012-4123-8123-123456789abc", provider: "stripe", amountCents: 1000,
+    checkoutUrl: null, paidAt: "2026-12-12T12:00:00Z", refundedCents: 400,
+    presentmentCurrency: "eur", presentmentAmount: "964",
+  };
+  await page.route("**/v1/billing/craft-wallet/topups/" + topup.id + "?*", route => route.fulfill({ json: topup }));
+  await page.route("**/v1/billing/craft-wallet/history?*", route => {
+    const query = new URL(route.request().url()).searchParams;
+    expect(query.get("account_id")).toBe(account);
+    return route.fulfill({ json: query.has("before") ? {
+      entries: [{ id: "1", kind: "payment_refund", caller: "stripe", reference: null,
+        deltaUsdUnits: "-4000000000000000000000000", postedAt: "2026-12-12T12:10:00Z" }], next: null,
+    } : {
+      entries: [{ id: "2", kind: "capture", caller: "tokencraft", reference: requestId,
+        deltaUsdUnits: "-1200000000000000", postedAt: "2026-12-12T12:11:00Z" }], next: "2",
+    } });
+  });
+  const topups: { provider: string; key: string | undefined }[] = [];
+  await page.route("**/v1/billing/craft-wallet/topups?*", route => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: { topups: [topup], next: null } });
+    topups.push({ provider: request.postDataJSON().provider, key: request.headers()["idempotency-key"] });
+    if (topups.length === 1) {
+      return route.fulfill({ status: 503, json: { error: {
+        code: "service_unavailable", message: "Craft Wallet is temporarily unavailable.",
+      } } });
+    }
+    return route.fulfill({ json: { checkoutUrl: null } });
+  });
+  let balance = "";
+  await page.route("**/v1/billing/craft-wallet?*", route => route.fulfill({ json: {
+    currency: "USD", availableUsdUnits: balance, postedUsdUnits: balance, reservedUsdUnits: "0", underReview: false,
+  } }));
+  for (const [units, amount] of [
+    ["10456001000000000000000000", "$10.456001"],
+    ["10456000000000000000000000", "$10.456"],
+    ["10400000000000000000000000", "$10.40"],
+    ["1200000000000000", "$0.0000000012"],
+    ["1", "$0.000000000000000000000001"],
+  ]) {
+    balance = units;
+    await page.goto(`${workspace}/billing?project_id=${project}`);
+    await expect(page.getByText("Available balance").locator("..").getByText(amount, { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  }
+  await expect(page.getByRole("button", { name: /^Add/ })).toHaveCount(3);
+  await page.getByRole("combobox", { name: "Payment method" }).click();
+  await page.getByRole("option", { name: "PayPal" }).click();
+  await page.getByRole("button", { name: /^Add/ }).first().click();
+  await expect(page.getByRole("alert")).toHaveText("Craft Wallet is temporarily unavailable.");
+  await page.reload();
+  await page.getByRole("combobox", { name: "Payment method" }).click();
+  await page.getByRole("option", { name: "PayPal" }).click();
+  await page.getByRole("button", { name: /^Add/ }).first().click();
+  await expect.poll(() => topups).toHaveLength(2);
+  expect(topups[0]).toEqual({ provider: "paypal", key: expect.any(String) });
+  expect(topups[1]).toEqual(topups[0]);
+
+  await expect(page.getByRole("link", { name: "View request" })).toHaveAttribute("href", workspace + "/requests?request_id=" + requestId);
+  await expect(page.getByText("-$0.0000000012", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Load more" }).click();
+  await expect(page.getByText("Payment refund", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Payments", exact: true }).click();
+  await page.getByRole("button", { name: "View receipt for $10.00 top-up" }).click();
+  const receipt = page.getByRole("dialog", { name: "Top-up receipt" });
+  await expect(receipt.getByText("Partially refunded")).toBeVisible();
+  await expect(receipt.getByText(/EUR\s9\.64/)).toBeVisible();
+  await expect(receipt.getByText("$4.00", { exact: true })).toBeVisible();
+  await receipt.getByRole("button", { name: "Close" }).click();
+
+  await page.route("**/v1/billing/craft-wallet/options?*", route => route.fulfill({ json: {
+    packs: [1000, 2500, 5000], providers: [],
+  } }));
+  await page.reload();
+  await expect(page.getByText("Top-ups are unavailable.")).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Add/ })).toHaveCount(0);
+});
+
 test("trace subscriptions recover a pending creation and display automatic deliveries", async ({ page }) => {
   await mockWorkspace(page);
   const subscription = { id: "whs_fixture", name: "Studio tracing", destination_id: "collector", client_ref: "rendering",

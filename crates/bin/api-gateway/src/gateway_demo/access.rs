@@ -117,6 +117,10 @@ impl Access {
         matches!(self.authority, Authority::Session { .. })
     }
 
+    pub(super) fn can_fund_shared_wallet(&self) -> bool {
+        matches!(self.authority, Authority::Session { impersonating: false, .. })
+    }
+
     pub(super) fn budget_credential(&self) -> Option<gateway_projects::credential_budget::Credential<'_>> {
         use gateway_projects::credential_budget::Credential;
         match &self.authority {
@@ -321,6 +325,7 @@ pub async fn resolve(
                 admitting_key_id: None,
                 client_ref: entry.client_ref,
                 authority: Authority::Session {
+                    impersonating: auth.is_impersonation(),
                     user: auth.user.id,
                     session: auth.session_id,
                     version: auth.user.session_version,

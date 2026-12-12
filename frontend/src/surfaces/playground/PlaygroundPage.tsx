@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUpRight, AudioLines, Box, Clapperboard, FlaskConical, I
 import { Badge, Button, Card, Checkbox, Input, Select, Textarea } from "@/components/ui";
 import { useAuth } from "@/lib/auth";
 import { MODEL_BY_SLUG } from "@/lib/catalog";
+import { formatWalletUsd } from "@/lib/craft-wallet";
 import { scheduleDeadline } from "@/lib/deadline";
 import { isGatewayEndpointUnavailable, withProject, type ProjectScope } from "@/lib/gateway";
 import { outputSettingsSummary, validAnimation, type ImageBackground } from "@/lib/operation";
@@ -831,6 +832,8 @@ function PlaygroundForm({ choice, scope, clientRef, clientDraft, setClientDraft,
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [quoteInput, scope, key, clientRef, imageEdit, canQuoteEdit, sourceSha, editPrompt, funding, canFund]);
 
+  const craftWalletFunding = Boolean(wallet?.credits?.craft_wallet || quote?.funding?.managed_wallet_amount_usd_units);
+
   function submit(event: FormEvent) {
     event.preventDefault();
     if (!quote || !canRun) return;
@@ -852,16 +855,21 @@ function PlaygroundForm({ choice, scope, clientRef, clientDraft, setClientDraft,
       {(managedProvider || fundingProviders.length > 0) && <div className="space-y-2">
         <label className={label}>Payment
           <Select value={fundingMode === "managed_credits" ? "managed_credits" : `provider:${fundingProvider?.binding}`} onValueChange={(value) => setFundingChoice(value)}>
-            {managedProvider && <option value="managed_credits">Use TokenCraft credits</option>}
+            {managedProvider && <option value="managed_credits">Use {craftWalletFunding ? "Craft Wallet" : "TokenCraft credits"}</option>}
             {fundingProviders.map((connection) => <option key={connection.binding} value={`provider:${connection.binding}`}>
               Use my {connection.name} account
             </option>)}
           </Select>
         </label>
         {wallet?.credits && <div className="text-xs text-muted" role="status">
-          <p>Available credit {formatNanoUsd(wallet.credits.available_usd_nanos)}</p>
-          <p>Reserved credit {formatNanoUsd(wallet.credits.reserved_usd_nanos)}</p>
-          {wallet.credits.admissions_paused && <p>New runs using TokenCraft credits are paused.</p>}
+          {wallet.credits.craft_wallet ? <>
+            <p>Available in Craft Wallet {formatWalletUsd(wallet.credits.craft_wallet.availableUsdUnits)}</p>
+            <p>Held in Craft Wallet {formatWalletUsd(wallet.credits.craft_wallet.reservedUsdUnits)}</p>
+          </> : <>
+            <p>Available credit {formatNanoUsd(wallet.credits.available_usd_nanos)}</p>
+            <p>Reserved credit {formatNanoUsd(wallet.credits.reserved_usd_nanos)}</p>
+          </>}
+          {wallet.credits.admissions_paused && <p>New runs using {craftWalletFunding ? "Craft Wallet" : "TokenCraft credits"} are paused.</p>}
         </div>}
         {wallet?.error && <p className="text-xs text-muted" role="status">{wallet.error}</p>}
         {fundingProviders.map((connection) => (
@@ -1001,8 +1009,11 @@ function PlaygroundForm({ choice, scope, clientRef, clientDraft, setClientDraft,
           {offer ? <>
             {quote?.funding && <p className="font-medium">{fundingLabel(quote.funding)}</p>}
             <p className={quote?.funding ? "text-xs text-muted" : "font-medium"}>
-              {quote?.funding?.mode === "provider_account" ? "Provider estimate" : "Estimate"}{" "}
-              <span className="font-mono">{offer.estimated_usd_nanos == null ? "Unavailable" : usd(offer.estimated_usd_nanos)}</span>
+              {quote?.funding?.managed_wallet_amount_usd_units ? "Quoted price"
+                : quote?.funding?.mode === "provider_account" ? "Provider estimate" : "Estimate"}{" "}
+              <span className="font-mono">{quote?.funding?.managed_wallet_amount_usd_units
+                ? formatWalletUsd(quote.funding.managed_wallet_amount_usd_units)
+                : offer.estimated_usd_nanos == null ? "Unavailable" : usd(offer.estimated_usd_nanos)}</span>
             </p>
             {!quote?.funding && <p className="text-xs text-muted">{offer.self_hosted ? "Self-hosted route" : offer.live ? "Provider route" : "Fixture route"}</p>}
             {!probabilityOfferMatches && <p className="text-xs text-rose-600 dark:text-rose-300">The estimate did not include an offer that supports the requested token probabilities.</p>}

@@ -4,6 +4,32 @@ The same TokenCraft gateway, worker and console artifacts serve hosted and self-
 
 With commerce off, configure provider bindings and credentials or point offers at compute you operate. Users can sign in to the deployment, use project keys, inspect usage and enforce budgets, and export scoped request events. The billing URL shows Usage. Top-up and wallet routes and the checkout worker are absent. The gateway needs no checkout database login, merchant account, or processor credentials in this mode.
 
+## Craft Wallet sandbox
+
+Craft Wallet is an optional shared USD ledger. It supports Stripe test Checkout with Adaptive Pricing and PayPal sandbox Checkout. Bingo verifies account ownership. Use a disposable development gateway and loopback connector fixtures. Keep the existing checkout processor unset in this profile.
+
+1. Run [Craft Wallet](https://github.com/storytold/craft-service-infrastructure/blob/codex/craft-wallet-usd/craft-wallet/README.md) and Bingo with synthetic credentials. Use a TokenCraft personal account whose locally verified ArtCraft ID issuer, subject, and user ID match a registered Bingo product link.
+2. Apply migration 0207 and the runtime grants. Run Craft Wallet's migration command before starting its updated service with the v2 balance and reservation API and the payment options endpoint. Set `FOUNDATION_ENV=development`, `TOKENCRAFT_CRAFT_WALLET_ORIGIN`, and `TOKENCRAFT_CRAFT_WALLET_KEY` on the sandbox API and worker. The key is the `tokencraft` app credential from Craft Wallet. Set `APP_BASE_URL` to the console origin registered in the wallet. `GET /v1/commerce` reports `craft_wallet: true` when enabled.
+3. Open **Billing** from the personal account. Choose a payment method and fixed USD top-up, complete the processor sandbox checkout, and confirm that the wallet updates after payment verification. The console labels sandbox top-ups.
+4. To exercise spend, enable `TOKENCRAFT_ENABLE_MANAGED_CREDITS=true`, configure a paired fixed-price managed offer on a loopback connector, and open managed admissions. The personal owner's browser session queues a wallet hold before provider dispatch. The worker captures on durable success and releases on definite failure or cancellation. A denied reservation fails the queued request. Requests with an uncertain provider outcome keep the hold for reconciliation.
+5. Set `VITE_CRAFT_WALLET_ACCOUNT_ORIGIN` when building the console to add **Manage Craft Wallet** to Billing. Use the exact origin of the wallet account window. The window opens separately and signs in through Bingo's ArtCraft ID flow.
+
+For a sub-nano charge, add the optional `managed_wallet_price_usd_per_image` map to the provider binding's consumer integration. The key is the managed offer ID and the value is a positive USD decimal string with up to 24 fractional digits. For example, `{"fal_managed":"0.0000000012"}` pairs with an offer rate of `2` nano-USD per image for budget checks. The signed quote's `funding.managed_wallet_amount_usd_units` is `"1200000000000000"` for one image. That exact amount is used for the reservation and debit. Offers without a price override use their current rate converted exactly. The shared balance is returned under `craft_wallet` by the consumer credits endpoint. Native TokenCraft credits keep their nano-USD fields.
+
+For a hosted rehearsal using `scripts/consumer_byok_fixture.mjs`, set `TOKENCRAFT_FIXTURE_SUPPLIER_PORT`, `TOKENCRAFT_FIXTURE_CONNECTED_PORT`, and `TOKENCRAFT_FIXTURE_MANAGED_PORT` to three available loopback ports. Use the connected and managed ports in the connector binding configuration so restarts preserve the origins. With those variables unset, local smoke tests continue to use ephemeral loopback ports.
+
+Managed admissions start paused on a new TokenCraft database. Once the disposable gateway, linked identity, wallet, and fixture connector pass preflight, run the following as the owner of the disposable TokenCraft database. Funding a wallet and enabling the environment variable alone still leave this database control paused.
+
+```sql
+UPDATE public.gateway_credit_admission_control SET paused = false WHERE singleton;
+```
+
+The console shows exact USD wallet prices and balances. It keeps at least two decimal places and trims trailing zeros after that, for example $10.456 and $0.0000000012. Request details include the signed Craft Wallet quote alongside provider cost evidence.
+
+Craft Wallet applies account-wide checkout and balance limits and can pause creation of new job reservations. TokenCraft shows the applicable limit when a top-up is declined and waits for processor confirmation before displaying a closed checkout receipt. When a spending pause or account closure declines a reservation, the worker ends the queued request before provider dispatch. The worker continues settling holds it already obtained. [Wallet admission controls](https://github.com/storytold/craft-service-infrastructure/blob/codex/craft-wallet-usd/craft-wallet/README.md#admission-controls)
+
+The wallet integration leaves existing hosted checkout and TokenCraft credit balances intact in their normal deployments. Keep the wallet credential and worker running while reconciling sandbox operations. Use a fresh database before changing a sandbox gateway to ordinary or hosted mode. Production wallet funding requires the separate merchant, policy, and operations gates in the linked design.
+
 ## Stage Stripe infrastructure on Cloudflare
 
 The production release works with Stripe off and requires no Stripe account or secrets in that mode. The **Cloudflare production** workflow defaults to preserving the current setting. A Worker that has never staged Stripe resolves to **off**.

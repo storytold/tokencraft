@@ -53,7 +53,7 @@ BEGIN
                                 'gateway_provider_dispatch_evidence',
                                 'workflow_run_review_requests', 'workflow_run_review_decisions')
           AND c.relname NOT IN ('gateway_credit_accounts', 'gateway_credit_holds', 'gateway_credit_postings',
-                                'gateway_credit_admission_control')
+                                'gateway_credit_admission_control', 'gateway_craft_wallet_jobs')
           AND c.relname NOT LIKE 'gateway_checkout_%'
     LOOP
         CASE relation.relkind
@@ -135,6 +135,12 @@ BEGIN
         ) THEN
             RAISE EXCEPTION 'Runtime role can alter management key authority';
         END IF;
+    END IF;
+
+    IF to_regclass('public.gateway_craft_wallet_jobs') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT ON public.gateway_craft_wallet_jobs TO %I', runtime_name);
+        EXECUTE format('GRANT UPDATE (state, updated_at, retry_after, lease)
+                        ON public.gateway_craft_wallet_jobs TO %I', runtime_name);
     END IF;
 
     IF to_regclass('public.gateway_credit_accounts') IS NOT NULL THEN

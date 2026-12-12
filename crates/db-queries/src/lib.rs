@@ -19,6 +19,7 @@ pub mod gateway_operations;
 pub mod gateway_dispatch_controls;
 pub mod gateway_provider_dispatch_evidence;
 pub mod gateway_credits;
+pub mod gateway_craft_wallet;
 pub mod gateway_chat_presets;
 pub mod gateway_evaluation_suites;
 pub mod gateway_catalog_releases;

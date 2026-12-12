@@ -81,24 +81,28 @@ const supplier = createServer(async (request, response) => {
   }
 });
 
-async function listen(server) {
-  server.listen(0, '127.0.0.1');
+async function listen(server, portVariable) {
+  const rawPort = process.env[portVariable];
+  if (rawPort !== undefined && (!/^[1-9][0-9]{0,4}$/u.test(rawPort) || Number(rawPort) > 65_535)) {
+    throw new Error(portVariable + ' must be a loopback port from 1 to 65535');
+  }
+  server.listen(Number(rawPort ?? 0), '127.0.0.1');
   await once(server, 'listening');
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-supplierOrigin = await listen(supplier);
+supplierOrigin = await listen(supplier, 'TOKENCRAFT_FIXTURE_SUPPLIER_PORT');
 const upstream = { origin: supplierOrigin, artifactOrigins: [supplierOrigin] };
 const connected = await listen(await queueServer({
   state: 'connected-state',
   token: process.env.TOKENCRAFT_CONNECTOR_TOKEN_CONNECTED,
   tenantKeys: true,
   provider: fal(upstream),
-}));
+}), 'TOKENCRAFT_FIXTURE_CONNECTED_PORT');
 const managed = await listen(await queueServer({
   state: 'managed-state',
   token: process.env.TOKENCRAFT_CONNECTOR_TOKEN_MANAGED,
   provider: fal({ ...upstream, key: process.env.FIXTURE_MANAGED_KEY }),
-}));
+}), 'TOKENCRAFT_FIXTURE_MANAGED_PORT');
 await writeFile('consumer-addresses.tmp', JSON.stringify({ supplier: supplierOrigin, connected, managed }));
 await rename('consumer-addresses.tmp', 'consumer-addresses.json');

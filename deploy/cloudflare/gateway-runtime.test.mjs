@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { gatewayName, gatewayRuntime, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
+import { craftWalletSecrets, gatewayName, gatewayRuntime, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
 
 const runtime = {
   CONSOLE_ORIGIN: "https://console.example.test",
@@ -108,4 +108,28 @@ test("staged Stripe reaches the gateway with checkout purchases paused", async (
     assert.notEqual(await gatewayName({ ...staged, [key]: `${value}-rotated` }), await gatewayName(staged));
   }
   assert.throws(() => gatewayRuntime({ ...staged, TOKENCRAFT_STRIPE_CHECKOUT: "open" }), /Unknown Cloudflare Stripe/);
+});
+
+test("hosted Craft Wallet uses a protected sandbox and keeps legacy Stripe off", async () => {
+  const secrets = Object.fromEntries(craftWalletSecrets.map((key) => [key, `fixture-${key}`]));
+  const inactive = { ...runtime, ...secrets };
+  assert.equal(await gatewayName(inactive), await gatewayName(runtime));
+  for (const key of craftWalletSecrets) assert.equal(gatewayRuntime(inactive).processEnv[key], undefined);
+
+  const enabled = { ...inactive, TOKENCRAFT_CRAFT_WALLET_ORIGIN: "https://wallet.example.test" };
+  const { processEnv } = gatewayRuntime(enabled);
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_WALLET_ORIGIN, "https://wallet.example.test");
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_WALLET_SANDBOX, "true");
+  assert.equal(processEnv.TOKENCRAFT_ENABLE_MANAGED_CREDITS, undefined);
+  assert.equal(processEnv.TOKENCRAFT_CHECKOUT_PROCESSOR, undefined);
+  assert.notEqual(await gatewayName(enabled), await gatewayName(inactive));
+  for (const key of craftWalletSecrets) {
+    assert.equal(processEnv[key], secrets[key]);
+    assert.throws(() => gatewayRuntime({ ...enabled, [key]: "" }), new RegExp(key));
+  }
+  assert.throws(() => gatewayRuntime({ ...enabled, TOKENCRAFT_CRAFT_WALLET_ORIGIN: "http://wallet.example.test" }),
+    /separate HTTPS app API origin/);
+  const staged = Object.fromEntries(stripeCheckoutSecrets.map((key) => [key, `fixture-${key}`]));
+  assert.throws(() => gatewayRuntime({ ...enabled, ...staged, TOKENCRAFT_STRIPE_CHECKOUT: "paused" }),
+    /either Craft Wallet or TokenCraft Stripe checkout/);
 });

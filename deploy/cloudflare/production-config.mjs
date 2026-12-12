@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gatewayRoutes } from "./production-routes.mjs";
-import { stagesStripeCheckout } from "./gateway-runtime.mjs";
+import { craftWalletOrigin, stagesStripeCheckout } from "./gateway-runtime.mjs";
 import { compareRelease } from "./production-release.mjs";
 
 const [image, revision, gatewayRevision = revision] = process.argv.slice(2);
@@ -29,6 +29,9 @@ const providerPilot = process.env.TOKENCRAFT_PROVIDER_PILOT === "true";
 const artcraft = process.env.TOKENCRAFT_ARTCRAFT_INFERENCE === "true";
 const connectors = providerPilot || artcraft;
 const stripe = stagesStripeCheckout(process.env.TOKENCRAFT_STRIPE_CHECKOUT);
+const consoleOrigin = "https://tokencraft-console.brandon-396.workers.dev";
+const wallet = craftWalletOrigin(process.env.TOKENCRAFT_CRAFT_WALLET_ORIGIN, consoleOrigin);
+if (wallet && stripe) throw new Error("Select either Craft Wallet or TokenCraft Stripe checkout");
 const busyGateway = connectors || stripe;
 const disableByokAndWorkflows = process.env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS !== "false";
 const catalog = providerPilot
@@ -49,12 +52,13 @@ console.log(JSON.stringify({
   workers_dev: true,
   preview_urls: false,
   vars: {
-    CONSOLE_ORIGIN: "https://tokencraft-console.brandon-396.workers.dev",
+    CONSOLE_ORIGIN: consoleOrigin,
     SOURCE_REVISION: gatewayRevision,
     TOKENCRAFT_GATEWAY_IMAGE: image,
     TOKENCRAFT_PROVIDER_CATALOG: catalog,
     TOKENCRAFT_ARTCRAFT_INFERENCE: artcraft ? "true" : undefined,
     TOKENCRAFT_STRIPE_CHECKOUT: stripe ? "paused" : undefined,
+    TOKENCRAFT_CRAFT_WALLET_ORIGIN: wallet,
     TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: disableByokAndWorkflows ? "true" : undefined,
     TOKENCRAFT_MCP_CLIENTS: JSON.stringify(mcpClients),
     TOKENCRAFT_ARTCRAFT_ISSUER: "https://auth.craft.ing/realms/artcraft",

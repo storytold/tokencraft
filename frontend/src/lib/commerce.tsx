@@ -1,7 +1,7 @@
 import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
 import { gatewayRequest } from "./gateway";
 
-type Commerce = { managed_credits: boolean; checkout: boolean };
+type Commerce = { managed_credits: boolean; checkout: boolean; craft_wallet?: boolean };
 const inactive = { managed_credits: false, checkout: false };
 const CommerceContext = createContext<Commerce | undefined>(undefined);
 
@@ -12,6 +12,7 @@ export function CommerceProvider({ children }: { children: ReactNode }) {
     gatewayRequest<Commerce>("/v1/commerce", { signal: controller.signal })
       .then((result) => {
         if (!controller.signal.aborted) setFeatures({
+          craft_wallet: result.craft_wallet === true,
           managed_credits: result.managed_credits === true,
           checkout: result.managed_credits === true && result.checkout === true,
         });

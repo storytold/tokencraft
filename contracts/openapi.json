@@ -4307,6 +4307,338 @@
         ]
       }
     },
+    "/v1/billing/craft-wallet": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "operationId": "balance",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Account ID for session callers. A bearer key already carries its account.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Project ID. Sessions without this value use their account's default project.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "USD balance for the linked Craft account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WalletBalance"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      }
+    },
+    "/v1/billing/craft-wallet/history": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "operationId": "history",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Fetch records older than the prior page's next cursor.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size from 1 to 100. Defaults to 25.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Posted activity for the linked Craft account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WalletHistory"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      }
+    },
+    "/v1/billing/craft-wallet/options": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "operationId": "funding_options",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Account ID for session callers. A bearer key already carries its account.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Project ID. Sessions without this value use their account's default project.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Available payment providers and USD top-ups.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FundingOptions"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      }
+    },
+    "/v1/billing/craft-wallet/topups": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "operationId": "list_topups",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Fetch records older than the prior page's next cursor.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size from 1 to 100. Defaults to 25.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "TokenCraft top-up receipts for the linked Craft account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WalletTopups"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "billing"
+        ],
+        "operationId": "start",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Account ID for session callers. A bearer key already carries its account.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Project ID. Sessions without this value use their account's default project.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Stable key for the top-up intent.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TopupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Sandbox checkout for a USD top-up.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopupReceipt"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      }
+    },
+    "/v1/billing/craft-wallet/topups/{id}": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "operationId": "status",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Account ID for session callers. A bearer key already carries its account.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Project ID. Sessions without this value use their account's default project.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Craft Wallet top-up ID.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The linked account's top-up receipt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopupReceipt"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      }
+    },
     "/v1/billing/topups": {
       "get": {
         "tags": [
@@ -27284,6 +27616,12 @@
           "checkout": {
             "type": "boolean"
           },
+          "craft_wallet": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "managed_credits": {
             "type": "boolean"
           }
@@ -28509,9 +28847,6 @@
         "type": "object",
         "required": [
           "currency",
-          "posted_usd_nanos",
-          "reserved_usd_nanos",
-          "available_usd_nanos",
           "admissions_paused"
         ],
         "properties": {
@@ -28519,13 +28854,29 @@
             "type": "boolean"
           },
           "available_usd_nanos": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "craft_wallet": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WalletBalance"
+              }
+            ]
           },
           "currency": {
             "type": "string"
           },
           "posted_usd_nanos": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "recent_charges": {
             "type": [
@@ -28547,7 +28898,10 @@
             ]
           },
           "reserved_usd_nanos": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -30599,13 +30953,20 @@
                   "null"
                 ]
               },
+              "managed_wallet_amount_usd_units": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Exact Craft Wallet reservation in units of 10^-24 USD, as an integer string."
+              },
               "managed_wallet_estimate_usd_nanos": {
                 "type": [
                   "integer",
                   "null"
                 ],
                 "format": "int64",
-                "description": "The amount eligible for a hosted wallet reservation."
+                "description": "Nano-USD estimate used for budget enforcement and native credits."
               },
               "mode": {
                 "type": "string",
@@ -30663,6 +31024,29 @@
           "managed_credits",
           "provider_account"
         ]
+      },
+      "FundingOptions": {
+        "type": "object",
+        "required": [
+          "packs",
+          "providers"
+        ],
+        "properties": {
+          "packs": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentOption"
+            }
+          }
+        }
       },
       "GatewayError": {
         "type": "object",
@@ -36082,6 +36466,28 @@
             "type": "string"
           }
         }
+      },
+      "PaymentOption": {
+        "type": "object",
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/PaymentProvider"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "PaymentProvider": {
+        "type": "string",
+        "enum": [
+          "stripe",
+          "paypal"
+        ]
       },
       "PendingInvitationItem": {
         "type": "object",
@@ -42609,6 +43015,94 @@
           }
         }
       },
+      "TopupReceipt": {
+        "type": "object",
+        "required": [
+          "id",
+          "currency",
+          "amountCents",
+          "expiresAt",
+          "refundedCents"
+        ],
+        "properties": {
+          "amountCents": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "checkoutUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "closedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "paidAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "presentmentAmount": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "presentmentCurrency": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/PaymentProvider"
+          },
+          "refundedCents": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "TopupRequest": {
+        "type": "object",
+        "required": [
+          "amount_cents"
+        ],
+        "properties": {
+          "amount_cents": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "provider": {
+            "$ref": "#/components/schemas/PaymentProvider"
+          }
+        },
+        "additionalProperties": false
+      },
       "TopupView": {
         "type": "object",
         "required": [
@@ -44402,6 +44896,112 @@
           }
         },
         "additionalProperties": false
+      },
+      "WalletBalance": {
+        "type": "object",
+        "required": [
+          "currency",
+          "postedUsdUnits",
+          "availableUsdUnits",
+          "reservedUsdUnits",
+          "underReview"
+        ],
+        "properties": {
+          "availableUsdUnits": {
+            "type": "string",
+            "description": "Spendable units of 10^-24 USD, as an integer string."
+          },
+          "currency": {
+            "type": "string"
+          },
+          "postedUsdUnits": {
+            "type": "string",
+            "description": "Signed integer string in units of 10^-24 USD."
+          },
+          "reservedUsdUnits": {
+            "type": "string",
+            "description": "Held units of 10^-24 USD, as an integer string."
+          },
+          "underReview": {
+            "type": "boolean"
+          }
+        }
+      },
+      "WalletEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "caller",
+          "deltaUsdUnits",
+          "postedAt"
+        ],
+        "properties": {
+          "caller": {
+            "type": "string"
+          },
+          "deltaUsdUnits": {
+            "type": "string",
+            "description": "Signed integer string in units of 10^-24 USD."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "postedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Request ID for TokenCraft job entries."
+          }
+        }
+      },
+      "WalletHistory": {
+        "type": "object",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WalletEntry"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WalletTopups": {
+        "type": "object",
+        "required": [
+          "topups"
+        ],
+        "properties": {
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TopupReceipt"
+            }
+          }
+        }
       },
       "WebFetchInput": {
         "type": "object",
