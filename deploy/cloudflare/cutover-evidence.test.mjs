@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { verifyCutoverEvidence } from "./cutover-evidence.mjs";
+
+const origin = "https://tokencraft-console-staging.fixture.workers.dev";
+const issuer = "https://auth-staging.craft.ing/realms/craft-staging";
+const artCraftOrigin = "https://app-staging.craft.ing";
+const revision = "a".repeat(40);
+const digest = "b".repeat(64);
+const gatewayImage = account => `registry.cloudflare.com/${account}/tokencraft-gateway@sha256:${digest}`;
+const edgeVerified = "2026-12-12T16:00:00Z";
+const now = Date.parse("2026-12-12T18:00:00Z");
+const target = { revision, image: gatewayImage("c".repeat(32)), origin, now };
+const stagingRelease = { source_revision: revision, image: gatewayImage("d".repeat(32)), staging_origin: origin,
+  keycloak_issuer: issuer, artcraft_portal: `${artCraftOrigin}/auth/craft`, edge_verified_at: edgeVerified };
+
+function report(mode, browserChecks) {
+  return { environment: "staging", result: "passed", mode, issuer,
+    origins: { tokencraft: origin, artcraft: artCraftOrigin, "craft-hub": "https://hub-staging.craft.ing" },
+    artCraftGatewayRevision: "e".repeat(40), craftHubSourceRevision: "f".repeat(40),
+    craftHubWorkerVersion: "cbd57497-5eb8-4eed-8130-83b43886bbb3", tokenCraftSourceRevision: revision,
+    startedAt: "2026-12-12T16:10:00.000Z", finishedAt: "2026-12-12T16:15:00.000Z", browserVersion: "135.0.7049.10",
+    checks: ["TokenCraft release and Bingo sign-in", ...browserChecks, "TokenCraft release and Bingo sign-in after browser checks"]
+      .map(name => ({ name, result: "passed" })),
+  };
+}
+
+function rehearsal() {
+  return [
+    report("handoff", ["both account consents", "same issuer session, original product IDs, and workspace membership", "distinct host-only app session cookies"]),
+    report("invitation", ["invited TokenCraft profile and workspace after an interrupted response"]),
+    report("revocation", ["original cookies denied after Keycloak session revocation",
+      "fresh sign-in restores profile and project access while old cookies stay revoked"]),
+  ];
+}
+
+test("the first cutover accepts the staged content digest and all three authenticated reports", () => {
+  assert.doesNotThrow(() => verifyCutoverEvidence(stagingRelease, rehearsal().reverse(), target));
+});
+
+test("the first cutover rejects a different digest, revision, origin, or realm", () => {
+  for (const receipt of [
+    undefined, { ...stagingRelease, image: stagingRelease.image.replace(digest, "a".repeat(64)) },
+    { ...stagingRelease, source_revision: "7".repeat(40) }, { ...stagingRelease, staging_origin: "https://other-staging.craft.ing" },
+    { ...stagingRelease, keycloak_issuer: "https://auth.craft.ing/realms/artcraft" },
+    { ...stagingRelease, keycloak_issuer: "https://credential@auth-staging.craft.ing/realms/craft-staging" },
+    { ...stagingRelease, artcraft_portal: "https://app.getartcraft.com/auth/craft" },
+    { ...stagingRelease, edge_verified_at: "2026-12-12T19:00:00Z" },
+  ]) {
+    assert.throws(() => verifyCutoverEvidence(receipt, rehearsal(), target), /match the production gateway image/);
+  }
+});
+
+test("the first cutover requires passing browser checks from after the verified staging deployment", () => {
+  for (const invalid of [
+    { result: "failed" }, { browserVersion: null }, { issuer: "https://other-staging.craft.ing/realms/craft-staging" },
+    { origins: { tokencraft: "https://other-staging.craft.ing" } }, { tokenCraftSourceRevision: "7".repeat(40) },
+    { startedAt: "2026-12-12T15:59:59Z" }, { startedAt: "2026-12-12T16:20:00Z" }, { finishedAt: "2026-12-12T20:00:00Z" },
+  ]) {
+    const reports = rehearsal();
+    Object.assign(reports[0], invalid);
+    assert.throws(() => verifyCutoverEvidence(stagingRelease, reports, target), /handoff report must be a successful browser run/);
+  }
+  for (const adjust of [
+    (reports) => reports[1].checks.splice(1, 1), (reports) => { reports[2].checks[1].result = "failed"; },
+    (reports) => reports[1].checks.push(reports[1].checks[1]),
+  ]) {
+    const reports = rehearsal();
+    adjust(reports);
+    assert.throws(() => verifyCutoverEvidence(stagingRelease, reports, target), /missing required passing Auth checks/);
+  }
+  const [handoff, invitation] = rehearsal();
+  assert.throws(() => verifyCutoverEvidence(stagingRelease, [handoff, invitation, handoff], target), /one Bingo smoke report each/);
+});
+
+test("the authenticated reports cover the same neighboring app releases", () => {
+  const reports = rehearsal();
+  reports[2].craftHubWorkerVersion = "87d75895-6657-4ea2-a4be-78044212a01b";
+  assert.throws(() => verifyCutoverEvidence(stagingRelease, reports, target), /same ArtCraft and Crafting Hub releases/);
+  assert.throws(() => verifyCutoverEvidence({ ...stagingRelease, artcraft_portal: "https://other-staging.craft.ing/auth/craft" },
+    rehearsal(), target), /same ArtCraft and Crafting Hub releases/);
+});

@@ -126,9 +126,12 @@ jobs:
               "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" "$GITHUB_SHA" frontend/dist/release.json; then
               mkdir -p "$RUNNER_TEMP/staging-result"
               cp frontend/dist/release.json "$RUNNER_TEMP/staging-result/console-release.json"
-              jq --arg origin "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" --arg verified "$(date -u +%FT%TZ)" \
-                '{source_revision, image, staging_origin: $origin, edge_verified_at: $verified}' \
-                "$RUNNER_TEMP/staging-gateway-release/published-gateway.json" > "$RUNNER_TEMP/staging-result/staging-release.json"
+              jq --arg verified "$(date -u +%FT%TZ)" '.vars | {
+                source_revision: .SOURCE_REVISION, image: .TOKENCRAFT_GATEWAY_IMAGE,
+                staging_origin: .CONSOLE_ORIGIN, keycloak_issuer: .TOKENCRAFT_CRAFT_IDENTITY_ISSUER,
+                artcraft_portal: .TOKENCRAFT_ARTCRAFT_PORTAL_URL,
+                edge_verified_at: $verified
+              }' "$RUNNER_TEMP/staging-wrangler.json" > "$RUNNER_TEMP/staging-result/staging-release.json"
               exit 0
             fi
             if (( attempt < 5 )); then sleep 5; fi

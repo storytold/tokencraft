@@ -20,6 +20,14 @@ on:
         required: false
         type: boolean
         default: false
+      identity_staging_run_id:
+        description: Successful Cloudflare auth staging workflow run for the first Bingo cutover
+        required: false
+        type: string
+      identity_rehearsal_reports:
+        description: JSON array of the handoff, invitation recovery, and revocation reports for the first Bingo cutover
+        required: false
+        type: string
       inference_profile:
         description: Keep the active profile, or explicitly select which inference routes to enable
         type: choice
@@ -166,6 +174,13 @@ jobs:
           gateway_image=$MANUAL_GATEWAY_IMAGE
           disabled=$MANUAL_DISABLE_BYOK_AND_WORKFLOWS
           rollout=gradual
+          [[ "$gateway_revision" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            digest=${gateway_image##*@sha256:}
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            test "$gateway_image" = "registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/tokencraft-gateway@sha256:$digest"
+            [[ "$disabled" == true || "$disabled" == false ]]
+          fi
           version_file=$(mktemp)
           trap 'rm -f "$version_file"' EXIT
           version=$(npx --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
@@ -208,6 +223,40 @@ jobs:
           fi
           printf 'GATEWAY_IMAGE=%s\nTOKENCRAFT_GATEWAY_SOURCE_REVISION=%s\nTOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS=%s\nCONTAINERS_ROLLOUT=%s\n' \
             "$gateway_image" "$gateway_revision" "$disabled" "$rollout" >> "$GITHUB_ENV"
+      - name: Verify the staged release workflow
+        id: identity_staging
+        if: steps.plan.outputs.staging_origin != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_RUN_ID: ${{ inputs.identity_staging_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$STAGING_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Supply the successful Cloudflare auth staging run ID for this cutover.'
+            exit 1
+          fi
+          attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGING_RUN_ID" |
+            jq -er --arg repository "$GITHUB_REPOSITORY" --arg revision "$RELEASE_REVISION" '
+              select(.path == ".github/workflows/cloudflare-auth-staging.yml" and
+                .status == "completed" and .conclusion == "success" and .event == "workflow_dispatch" and
+                .head_repository.full_name == $repository and .head_branch == "main" and .head_sha == $revision) |
+              .run_attempt | select(type == "number" and . >= 1 and . == floor)')
+          printf 'attempt=%s\n' "$attempt" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.plan.outputs.staging_origin != ''
+        with:
+          name: tokencraft-auth-staging-release-${{ steps.identity_staging.outputs.attempt }}
+          path: ${{ runner.temp }}/auth-staging-cutover
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.identity_staging_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify authenticated staging evidence for this cutover
+        if: steps.plan.outputs.staging_origin != ''
+        env:
+          AUTH_REHEARSAL_REPORTS: ${{ inputs.identity_rehearsal_reports }}
+          STAGING_ORIGIN: ${{ steps.plan.outputs.staging_origin }}
+        run: node deploy/cloudflare/cutover-evidence.mjs "$RUNNER_TEMP/auth-staging-cutover/staging-release.json"
       - uses: actions/download-artifact@v4
         if: steps.plan.outputs.needs_image == 'true'
         with:
