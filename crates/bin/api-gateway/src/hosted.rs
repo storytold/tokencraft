@@ -8,7 +8,7 @@ use axum::response::Response;
 use config::Config;
 use reqwest::Url;
 
-use crate::{auth::cookie, error::ApiError};
+use crate::{auth::{cookie, craft_identity}, error::ApiError};
 
 pub(crate) fn configure(cfg: &mut Config) -> anyhow::Result<IpAddr> {
   db::verify_hosted_url(&cfg.database_url)?;
@@ -59,10 +59,12 @@ pub(crate) async fn protect_session_origin(
   request: Request,
   next: Next,
 ) -> Result<Response, ApiError> {
+  let headers = request.headers();
   if !request.method().is_safe()
-    && !matches!(cookie::session_cookie(request.headers()), cookie::SessionCookie::Missing)
+    && (!matches!(cookie::session_cookie(headers), cookie::SessionCookie::Missing)
+      || !matches!(cookie::read_cookie(headers, craft_identity::SESSION_COOKIE), cookie::SessionCookie::Missing))
   {
-    let mut origins = request.headers().get_all(ORIGIN).iter();
+    let mut origins = headers.get_all(ORIGIN).iter();
     if origins.next() != Some(&console_origin) || origins.next().is_some() {
       return Err(ApiError::Forbidden("session writes require the configured console origin".into()));
     }
@@ -75,25 +77,44 @@ mod tests {
   use super::*;
 
   #[tokio::test]
-  async fn ambiguous_session_cookie_still_requires_the_console_origin() {
-    use axum::{body::Body, http::header::COOKIE, routing::post, Router};
+  async fn session_writes_require_exactly_one_configured_console_origin() {
+    use axum::{body::Body, http::{header::COOKIE, Method, StatusCode}, routing::get, Router};
     use tower::ServiceExt;
 
     let app = Router::new()
-      .route("/", post(|| async { "accepted" }))
+      .route("/", get(|| async { "accepted" }).post(|| async { "accepted" }))
       .layer(axum::middleware::from_fn_with_state(
         HeaderValue::from_static("https://console.example"),
         protect_session_origin,
       ));
-    let request = Request::builder()
-      .method("POST")
-      .uri("/")
-      .header(COOKIE, "foundation_session=first")
-      .header(COOKIE, "foundation_session=second")
-      .body(Body::empty())
-      .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    let shared = format!("{}={}", craft_identity::SESSION_COOKIE, craft_identity::new_handle());
+    let cases: &[(&[&str], StatusCode)] = &[
+      (&[], StatusCode::FORBIDDEN),
+      (&["https://other.example"], StatusCode::FORBIDDEN),
+      (&["https://console.example", "https://console.example"], StatusCode::FORBIDDEN),
+      (&["https://console.example"], StatusCode::OK),
+    ];
+    for cookies in [
+      vec![shared.as_str()],
+      vec![shared.as_str(), shared.as_str()],
+      vec!["foundation_session=first", "foundation_session=second"],
+    ] {
+      for (origins, expected) in cases {
+        let mut request = Request::builder().method(Method::POST).uri("/");
+        for cookie in &cookies {
+          request = request.header(COOKIE, *cookie);
+        }
+        for origin in *origins {
+          request = request.header(ORIGIN, *origin);
+        }
+        let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), *expected, "origins: {origins:?}");
+      }
+    }
+    let read = Request::builder().method(Method::GET).uri("/").header(COOKIE, shared).body(Body::empty()).unwrap();
+    assert_eq!(app.clone().oneshot(read).await.unwrap().status(), StatusCode::OK);
+    let no_session = Request::builder().method(Method::POST).uri("/").body(Body::empty()).unwrap();
+    assert_eq!(app.oneshot(no_session).await.unwrap().status(), StatusCode::OK);
   }
 
   #[test]
