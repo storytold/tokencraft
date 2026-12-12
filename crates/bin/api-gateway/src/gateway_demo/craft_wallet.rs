@@ -137,6 +137,7 @@ async fn wallet_response<T: DeserializeOwned>(request: reqwest::RequestBuilder) 
                 Some("wallet_checkout_limit") => {
                     "Finish an open checkout or wait for it to expire before starting another."
                 }
+                Some("wallet_account_closed") => "This Craft Wallet is closed.",
                 _ => "Craft Wallet could not accept this action. Refresh and try again.",
             };
             ApiError::Conflict(message.into())
@@ -499,7 +500,11 @@ async fn reserve(
         || status == 409
             && matches!(
                 reason.error.as_str(),
-                "insufficient_balance" | "wallet_under_review" | "hold_canceled" | "wallet_spending_paused"
+                "insufficient_balance"
+                    | "wallet_under_review"
+                    | "hold_canceled"
+                    | "wallet_spending_paused"
+                    | "wallet_account_closed"
             )
     {
         return Ok(false);
@@ -546,8 +551,13 @@ mod tests {
     #[tokio::test]
     async fn craft_wallet_admission_reports_limits_and_declines_paused_reservations() {
         let app = Router::new()
-            .route("/v2/holds", post(|| async {
-                (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "wallet_spending_paused" })))
+            .route("/v2/holds", post(|Json(body): Json<serde_json::Value>| async move {
+                let error = if body["operationId"] == "closed-fixture" {
+                    "wallet_account_closed"
+                } else {
+                    "wallet_spending_paused"
+                };
+                (StatusCode::CONFLICT, Json(serde_json::json!({ "error": error })))
             }))
             .route("/topups", post(|| async {
                 (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "wallet_checkout_limit" })))
@@ -561,7 +571,7 @@ mod tests {
             key: "fixture".into(),
             http: Client::new(),
         };
-        let job = db_queries::gateway_craft_wallet::Job {
+        let mut job = db_queries::gateway_craft_wallet::Job {
             request_id: "job-fixture".into(),
             local_user_id: "user-fixture".into(),
             linked_subject: "sandbox-subject".into(),
@@ -569,6 +579,8 @@ mod tests {
             lease: 1,
             action: "reserve".into(),
         };
+        assert!(!reserve(&wallet, &job).await.unwrap());
+        job.request_id = "closed-fixture".into();
         assert!(!reserve(&wallet, &job).await.unwrap());
         assert!(matches!(
             wallet_response::<TopupReceipt>(wallet.request(Method::POST, "/topups")).await,
