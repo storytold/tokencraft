@@ -16,8 +16,10 @@ pub async fn has_account<'e>(exec: impl PgExecutor<'e>, user: &UserId) -> sqlx::
 }
 
 pub async fn record_account<'e>(exec: impl PgExecutor<'e>, user: &UserId) -> sqlx::Result<bool> {
+  // Cutover may wait for a concurrent approval. Record the time after acquiring the user lock.
   let result = sqlx::query(
-    "INSERT INTO craft_identity_accounts (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+    "INSERT INTO craft_identity_accounts (user_id, linked_at) VALUES ($1, statement_timestamp())
+     ON CONFLICT (user_id) DO NOTHING",
   )
   .bind(user.as_str())
   .execute(exec)

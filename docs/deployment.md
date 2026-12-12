@@ -297,6 +297,8 @@ For a new profile, confirm the verified email and ask before creating the TokenC
 
 For a Bingo-backed session, same-origin `POST /v1/auth/logout` clears the cookie after Bingo confirms revocation and the gateway revokes the bound PostgreSQL session. Retry an interrupted logout with the same cookie, even if Bingo already revoked it. The console's session-specific sign-out uses `DELETE /v1/auth/sessions/{id}` to revoke the selected TokenCraft session and preserve any replacement cookie.
 
+When an existing profile links to ArtCraft ID, TokenCraft retires MCP authorizations issued under the prior sign-in. Reconnect those clients after signing in with ArtCraft ID. Test pending authorization codes, issued access tokens, and refresh tokens as part of the cutover rehearsal.
+
 Direct Keycloak sign-in remains available for self-hosted deployments using `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. Register `APP_BASE_URL` plus `/v1/auth/craft/callback` in Keycloak. That mode uses TokenCraft's local session lifetime and revocation rules.
 
 ### Import input assets from Storage Craft

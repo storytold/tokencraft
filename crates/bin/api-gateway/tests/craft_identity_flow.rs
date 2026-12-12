@@ -12,6 +12,7 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::{get as route_get, post as route_post}, Json, Router};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use db_queries::{gateway_mcp, gateway_requests::RequestScope};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use ring::hmac;
 use serde_json::{json, Value};
@@ -33,6 +34,10 @@ const PROVISION: &str = "__Host-tokencraft-shared-provision";
 const SESSION: &str = "__Host-tokencraft-shared";
 const SESSION_SECRET: &str = "fixture-tokencraft-session-key";
 const PASSWORD: &str = "synthetic password for ownership";
+const MCP_RESOURCE: &str = "https://token.fixture.test/mcp";
+const MCP_CLIENT: &str = "fixture-client";
+const MCP_REDIRECT: &str = "https://client.fixture.test/callback";
+const MCP_CHALLENGE: &str = "fixture-s256-challenge";
 
 fn handle(number: u8) -> String {
   URL_SAFE_NO_PAD.encode([number; 32])
@@ -684,6 +689,23 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
   assert_eq!(request(get("/v1/accounts", Some(&old_cookie))).await.status(), 401);
   let old_accounts = body_json(accounts).await;
   assert_eq!(old_accounts["accounts"][0]["role"], "owner");
+  let user: ids::UserId = user_id.parse().unwrap();
+  let account: ids::AccountId = old_accounts["accounts"][0]["account_id"].as_str().unwrap().parse().unwrap();
+  db_queries::gateway_projects::ensure_default(&pool, &account).await.unwrap();
+  let project: ids::GatewayProjectId = sqlx::query_scalar::<_, String>(
+    "SELECT id FROM gateway_projects WHERE account_id = $1 AND is_default",
+  ).bind(account.as_str()).fetch_one(&pool).await.unwrap().parse().unwrap();
+  let scope = RequestScope { account: &account, project: &project, client_ref: None };
+  let credential = |name| format!("{user_id}-{name}");
+  let prior_code = credential("prior-code");
+  let prior_pending_code = credential("prior-pending-code");
+  let prior_access = credential("prior-access");
+  let prior_refresh = credential("prior-refresh");
+  let prior_grant = seed_mcp_grant(&pool, &user, scope, &prior_code).await;
+  seed_mcp_grant(&pool, &user, scope, &prior_pending_code).await;
+  let scopes = gateway_mcp::exchange_code(&pool, mcp_exchange(&prior_code, &prior_access, &prior_refresh)).await.unwrap();
+  assert!(scopes.is_some());
+  assert!(gateway_mcp::find_access(&pool, &prior_access, MCP_RESOURCE).await.unwrap().is_some());
 
   let options = body_json(request(get("/v1/auth/craft", None)).await).await;
   assert_eq!(options["enabled"], true);
@@ -805,6 +827,27 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
   let accounts = request(get("/v1/accounts", Some(&shared))).await;
   assert_eq!(accounts.status(), 200);
   assert_eq!(body_json(accounts).await, old_accounts);
+  assert!(gateway_mcp::find_access(&pool, &prior_access, MCP_RESOURCE).await.unwrap().is_none());
+  assert!(gateway_mcp::list_grants(&pool, &user, MCP_RESOURCE).await.unwrap().is_empty());
+  let mut tx = pool.begin().await.unwrap();
+  assert!(gateway_mcp::lock_access(&mut tx, scope, &prior_grant, &user, &prior_access, "requests:read").await.unwrap().is_none());
+  tx.rollback().await.unwrap();
+  assert!(gateway_mcp::exchange_code(&pool,
+    mcp_exchange(&prior_pending_code, &credential("pending-access"), &credential("pending-refresh")),
+  ).await.unwrap().is_none());
+  assert!(gateway_mcp::rotate_token(&pool,
+    mcp_exchange(&prior_refresh, &credential("prior-access-rotated"), &credential("prior-refresh-rotated")).rotation,
+  ).await.unwrap().is_none());
+
+  let new_code = credential("new-code");
+  let new_access = credential("new-access");
+  let new_refresh = credential("new-refresh");
+  let new_grant = seed_mcp_grant(&pool, &user, scope, &new_code).await;
+  assert!(gateway_mcp::exchange_code(&pool, mcp_exchange(&new_code, &new_access, &new_refresh)).await.unwrap().is_some());
+  assert!(gateway_mcp::find_access(&pool, &new_access, MCP_RESOURCE).await.unwrap().is_some());
+  let grants = gateway_mcp::list_grants(&pool, &user, MCP_RESOURCE).await.unwrap();
+  assert_eq!(grants.len(), 1);
+  assert_eq!(grants[0].id, new_grant);
 
   fixture.lock().unwrap().unavailable = true;
   assert_eq!(request(get("/v1/auth/craft", None)).await.status(), 503);
@@ -835,6 +878,10 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
   ))
   .await;
   assert_eq!(returning.headers()[header::LOCATION], deep_link);
+  assert!(gateway_mcp::find_access(&pool, &new_access, MCP_RESOURCE).await.unwrap().is_some());
+  assert!(gateway_mcp::rotate_token(&pool,
+    mcp_exchange(&new_refresh, &credential("new-access-rotated"), &credential("new-refresh-rotated")).rotation,
+  ).await.unwrap().is_some());
   let shared = get_cookie(&returning, SESSION);
   let me = request(get("/v1/auth/me", Some(&shared))).await;
   assert_eq!(me.status(), StatusCode::OK);
@@ -883,6 +930,27 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
     assert!(local_revoked().await);
   }
   task.abort();
+}
+
+async fn seed_mcp_grant(
+  pool: &db::PgPool, user: &ids::UserId, scope: RequestScope<'_>, code_hash: &str,
+) -> ids::GatewayMcpGrantId {
+  let session_version = db_queries::users::find_user_by_id(pool, user).await.unwrap().unwrap().session_version;
+  let id = ids::GatewayMcpGrantId::generate();
+  gateway_mcp::create_grant(pool, gateway_mcp::NewGrant {
+    id: &id, user, session_version, account: scope.account, project: scope.project, client_ref: None,
+    client: MCP_CLIENT, redirect_uri: MCP_REDIRECT, resource: MCP_RESOURCE, scopes: &["requests:read".into()],
+    challenge: MCP_CHALLENGE, code_hash,
+  }).await.unwrap();
+  id
+}
+
+fn mcp_exchange<'a>(previous_hash: &'a str, access_hash: &'a str, refresh_hash: &'a str) -> gateway_mcp::CodeExchange<'a> {
+  gateway_mcp::CodeExchange {
+    rotation: gateway_mcp::TokenRotation { previous_hash, access_hash, refresh_hash, client: MCP_CLIENT, resource: MCP_RESOURCE },
+    redirect_uri: MCP_REDIRECT,
+    challenge: MCP_CHALLENGE,
+  }
 }
 
 #[tokio::test]
