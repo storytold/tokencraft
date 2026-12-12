@@ -15,6 +15,11 @@ on:
         description: Full source revision of the verified gateway image for a console-only release
         required: false
         type: string
+      identity_rehearsal_passed:
+        description: Handoff, invitation recovery, and revocation passed in staging for this first Bingo cutover
+        required: false
+        type: boolean
+        default: false
       inference_profile:
         description: Keep the active profile, or explicitly select which inference routes to enable
         type: choice
@@ -152,6 +157,8 @@ jobs:
           MANUAL_GATEWAY_IMAGE: ${{ inputs.gateway_image }}
           MANUAL_GATEWAY_REVISION: ${{ inputs.gateway_revision }}
           MANUAL_DISABLE_BYOK_AND_WORKFLOWS: ${{ inputs.disable_byok_and_workflows }}
+          TOKENCRAFT_IDENTITY_REHEARSAL_CONFIRMED: ${{ inputs.identity_rehearsal_passed == true }}
+          TOKENCRAFT_STAGING_CONSOLE_ORIGIN: ${{ vars.TOKENCRAFT_STAGING_CONSOLE_ORIGIN }}
         run: |
           set -euo pipefail
           test -n "$CLOUDFLARE_API_TOKEN"
@@ -159,18 +166,17 @@ jobs:
           gateway_image=$MANUAL_GATEWAY_IMAGE
           disabled=$MANUAL_DISABLE_BYOK_AND_WORKFLOWS
           rollout=gradual
-          if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$INFERENCE_PROFILE" == preserve ||
-                "$STRIPE_CHECKOUT" == preserve || "$gateway_revision" != "$RELEASE_REVISION" ]]; then
-            version_file=$(mktemp)
-            trap 'rm -f "$version_file"' EXIT
-            version=$(npx --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
-              node deploy/cloudflare/production-profile.mjs active-version)
-            npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$version" --name tokencraft-console --json > "$version_file"
-            settings=$(node deploy/cloudflare/production-profile.mjs "$INFERENCE_PROFILE" "$STRIPE_CHECKOUT" < "$version_file")
-            printf 'TOKENCRAFT_EXPECTED_WORKER_VERSION=%s\n%s\n' "$version" "$settings" >> "$GITHUB_ENV"
-          else
-            node deploy/cloudflare/production-profile.mjs "$INFERENCE_PROFILE" "$STRIPE_CHECKOUT" >> "$GITHUB_ENV"
+          version_file=$(mktemp)
+          trap 'rm -f "$version_file"' EXIT
+          version=$(npx --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
+            node deploy/cloudflare/production-profile.mjs active-version)
+          npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$version" --name tokencraft-console --json > "$version_file"
+          staging_origin=$(node deploy/cloudflare/production-profile.mjs identity-cutover "$gateway_revision" < "$version_file")
+          if [[ -n "$staging_origin" ]]; then
+            printf 'staging_origin=%s\n' "$staging_origin" >> "$GITHUB_OUTPUT"
           fi
+          settings=$(node deploy/cloudflare/production-profile.mjs "$INFERENCE_PROFILE" "$STRIPE_CHECKOUT" < "$version_file")
+          printf 'TOKENCRAFT_EXPECTED_WORKER_VERSION=%s\n%s\n' "$version" "$settings" >> "$GITHUB_ENV"
           if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$gateway_revision" != "$RELEASE_REVISION" ]]; then
             active_gateway=$(node deploy/cloudflare/production-profile.mjs active-gateway < "$version_file")
             live_revision=$(jq -er '.revision' <<< "$active_gateway")
@@ -245,6 +251,15 @@ jobs:
             "$TOKENCRAFT_GATEWAY_SOURCE_REVISION" > "$RUNNER_TEMP/wrangler.json"
           npx --yes "wrangler@$WRANGLER_VERSION" deploy --config "$RUNNER_TEMP/wrangler.json" \
             --containers-rollout "$CONTAINERS_ROLLOUT" --dry-run
+      - name: Verify the rehearsed Bingo release in staging
+        if: steps.plan.outputs.staging_origin != ''
+        shell: bash
+        env:
+          STAGING_ORIGIN: ${{ steps.plan.outputs.staging_origin }}
+        run: |
+          set -euo pipefail
+          bash scripts/smoke_hosted_console.sh --require-bingo "$STAGING_ORIGIN" "$STAGING_ORIGIN" \
+            "$RELEASE_REVISION" frontend/dist/release.json
       - name: Publish and verify the production release
         if: steps.release.outputs.current == 'true'
         env:
@@ -274,13 +289,11 @@ jobs:
             echo '::error::Unable to verify all required encrypted Worker secrets for the selected profile.'
             exit 1
           fi
-          if [[ -n "${TOKENCRAFT_EXPECTED_WORKER_VERSION:-}" ]]; then
-            version=$(npx --offline --yes "wrangler@$WRANGLER_VERSION" deployments list --config "$RUNNER_TEMP/wrangler.json" --json |
-              node deploy/cloudflare/production-profile.mjs active-version)
-            if [[ "$version" != "$TOKENCRAFT_EXPECTED_WORKER_VERSION" ]]; then
-              echo '::error::The active Worker changed during the build. Dispatch the release again to preserve its current settings.'
-              exit 1
-            fi
+          version=$(npx --offline --yes "wrangler@$WRANGLER_VERSION" deployments list --config "$RUNNER_TEMP/wrangler.json" --json |
+            node deploy/cloudflare/production-profile.mjs active-version)
+          if [[ "$version" != "$TOKENCRAFT_EXPECTED_WORKER_VERSION" ]]; then
+            echo '::error::The active Worker changed during the build. Dispatch the release again to preserve its current settings.'
+            exit 1
           fi
           flags=(--containers-rollout "$CONTAINERS_ROLLOUT")
           if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then

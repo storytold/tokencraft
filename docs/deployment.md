@@ -286,6 +286,9 @@ The **Cloudflare production** workflow uses these settings after staging passes.
 | `TOKENCRAFT_CRAFT_IDENTITY_ISSUER` | Repository variable with `https://auth.craft.ing/realms/artcraft` |
 | `TOKENCRAFT_CRAFT_IDENTITY_SECRET` | Worker secret with the 32-byte base64url `tokencraft` product credential |
 | `TOKENCRAFT_ARTCRAFT_PORTAL_URL` | Repository variable with the exact ArtCraft migration portal URL ending in `/auth/craft` |
+| `TOKENCRAFT_STAGING_CONSOLE_ORIGIN` | Repository variable with the verified staging console origin for the first Bingo cutover |
+
+For the first cutover from direct Keycloak sign-in, dispatch **Cloudflare production** manually with the gateway image built from the same commit as the console. Set `identity_rehearsal_passed` after the hosted handoff, invitation recovery, and revocation checks pass for that revision. Before publishing, the workflow reruns the hosted console smoke against the configured staging origin. It checks the built console manifest, the gateway's exact source revision, and the uncached Bingo sign-in response. Routine releases on an existing Bingo Worker follow the regular deployment checks.
 
 Use the exact production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback` for the production Keycloak client and Bingo registration. The Container sends HTTPS through its Worker intercept, which forwards only the TokenCraft auth operations to the verified private VPC origin. The gateway uses Cloudflare's Container interception CA for this client. The Worker deploy credential needs access to bind the existing VPC Service. [Cloudflare Container outbound traffic](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
 

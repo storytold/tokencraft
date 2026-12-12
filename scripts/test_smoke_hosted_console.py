@@ -160,9 +160,18 @@ class HostedConsoleReadinessTest(unittest.TestCase):
     def test_bingo_gate_requires_a_fresh_response_with_legacy_sign_in_disabled(self):
         cases = [
             ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store"}, 0),
+            ({"enabled": True, "legacy_sign_in": False},
+             {"Cache-Control": "no-store", "CF-Cache-Status": "DYNAMIC", "CDN-Cache-Control": "no-store"}, 0),
             ({"enabled": True}, {"Cache-Control": "no-store"}, 1),
             ({"enabled": True, "legacy_sign_in": True}, {"Cache-Control": "no-store"}, 1),
             ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store", "Age": "10"}, 1),
+            ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store", "Age": "0"}, 1),
+            ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store", "CF-Cache-Status": "HIT"}, 1),
+            ({"enabled": True, "legacy_sign_in": False},
+             {"Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "public, max-age=60"}, 1),
+            ({"enabled": True, "legacy_sign_in": False},
+             {"Cache-Control": "no-store", "CDN-Cache-Control": 'private="header, no-store, header"'}, 1),
+            ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": 'private="header, no-store, header"'}, 1),
         ]
         for availability, headers, expected in cases:
             with self.subTest(availability=availability, headers=headers):

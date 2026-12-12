@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { stagesStripeCheckout } from "./gateway-runtime.mjs";
+import { stagingConsole } from "./production-config.mjs";
 
 export function activeVersion(deployments) {
   const active = [...deployments].sort((a, b) => Date.parse(b.created_on) - Date.parse(a.created_on))[0];
   const version = active?.versions?.[0];
   if (active?.versions?.length !== 1 || version?.percentage !== 100 ||
       !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(version.version_id)) {
-    throw new Error("Production must have a single active Worker version to preserve its inference profile");
+    throw new Error("Production must have a single active Worker version to plan the release");
   }
   return version.version_id;
 }
@@ -36,6 +37,20 @@ export function activeGateway(version, accountId) {
     throw new Error("The active Worker has an unsupported BYOK and Workflows setting");
   }
   return { revision, image, disabled: disabled === "true" };
+}
+
+export function cutoverStagingOrigin(version, { event, confirmed, releaseRevision, gatewayRevision, origin }) {
+  const activeOrigin = plainBinding(version, "TOKENCRAFT_CRAFT_IDENTITY_ORIGIN");
+  const activeIssuer = plainBinding(version, "TOKENCRAFT_CRAFT_IDENTITY_ISSUER");
+  const activeService = plainBinding(version, "TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID");
+  if (activeOrigin && activeIssuer && activeService) return undefined;
+  if (event !== "workflow_dispatch" || confirmed !== "true") {
+    throw new Error("Dispatch the first Bingo cutover manually after completing the authenticated staging rehearsal");
+  }
+  if (!/^[a-f0-9]{40}$/.test(releaseRevision ?? "") || gatewayRevision !== releaseRevision) {
+    throw new Error("The first Bingo cutover must use the same source revision for the console and gateway");
+  }
+  return stagingConsole(origin).origin;
 }
 
 export function productionProfile(mode, version) {
@@ -95,6 +110,15 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       console.log(activeVersion(JSON.parse(readFileSync(0, "utf8"))));
     } else if (mode === "active-gateway") {
       console.log(JSON.stringify(activeGateway(JSON.parse(readFileSync(0, "utf8")), process.env.CLOUDFLARE_ACCOUNT_ID)));
+    } else if (mode === "identity-cutover") {
+      const origin = cutoverStagingOrigin(JSON.parse(readFileSync(0, "utf8")), {
+        event: process.env.GITHUB_EVENT_NAME,
+        confirmed: process.env.TOKENCRAFT_IDENTITY_REHEARSAL_CONFIRMED,
+        releaseRevision: process.env.RELEASE_REVISION,
+        gatewayRevision: process.argv[3],
+        origin: process.env.TOKENCRAFT_STAGING_CONSOLE_ORIGIN,
+      });
+      if (origin) console.log(origin);
     } else {
       const version = mode === "preserve" || stripeMode === "preserve"
         ? JSON.parse(readFileSync(0, "utf8"))

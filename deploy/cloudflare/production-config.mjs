@@ -11,7 +11,7 @@ function isStagingHost(url) {
   return url?.hostname.split(/[.-]/).includes("staging") ?? false;
 }
 
-function stagingConsole(value) {
+export function stagingConsole(value) {
   const url = URL.parse(value ?? "");
   if (!isStagingHost(url) || url.protocol !== "https:" || url.username || url.password ||
       url.port || url.pathname !== "/" || url.search || url.hash) {

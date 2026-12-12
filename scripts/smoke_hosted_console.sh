@@ -112,14 +112,19 @@ check_headers() {
       sub(/[ \t\r]+$/, "", line)
       return line
     }
+    function cache_policy_value(line, value) {
+      value = tolower(header_value(line))
+      gsub(/"([^"\\]|\\.)*"/, "\"\"", value)
+      return value
+    }
     /^HTTP\// {
       status = ($2 + 0 == expected_status)
       policies = private = no_store = stamps = matching_stamp = ages = acceptable_age = 0
-      content_types = matching_type = 0
+      content_types = matching_type = cached = storable_cdn_policy = 0
     }
     tolower($0) ~ /^cache-control:/ {
       policies++
-      count = split(tolower(header_value($0)), directives, ",")
+      count = split(cache_policy_value($0), directives, ",")
       for (i = 1; i <= count; i++) {
         gsub(/^[ \t]+|[ \t]+$/, "", directives[i])
         if (directives[i] == "private") private = 1
@@ -135,6 +140,13 @@ check_headers() {
       value = header_value($0)
       acceptable_age = (value ~ /^0+$/ || (expected_policy == "static-no-store" && value ~ /^[0-9]+$/))
     }
+    tolower($0) ~ /^cf-cache-status:/ {
+      if (tolower(header_value($0)) !~ /^(dynamic|bypass|none(\/unknown)?)$/) cached = 1
+    }
+    tolower($0) ~ /^(cloudflare-cdn-cache-control|cdn-cache-control|surrogate-control|vercel-cdn-cache-control):/ {
+      value = cache_policy_value($0)
+      if (value !~ /(^|,)[[:space:]]*no-store[[:space:]]*(,|$)/) storable_cdn_policy = 1
+    }
     tolower($0) ~ /^content-type:/ {
       content_types++
       value = tolower(header_value($0))
@@ -148,6 +160,7 @@ check_headers() {
         valid = valid && policies == 1 && no_store && (ages == 0 || (ages == 1 && acceptable_age))
       }
       if (expected_policy == "private") valid = valid && private
+      if (expected_policy == "auth-no-store") valid = valid && !cached && !ages && !storable_cdn_policy
       if (expected_type != "") valid = valid && content_types == 1 && matching_type
       exit !valid
     }
@@ -178,7 +191,7 @@ check_session_cache_policy() {
 check_bingo_sign_in() {
   local origin=$1 target=$2
   if ! request application/json --fail --output "$probe_body" --dump-header "$probe_headers" -- "$origin/v1/auth/craft" ||
-    ! check_headers 200 "$gateway_revision" no-store <"$probe_headers" ||
+    ! check_headers 200 "$gateway_revision" auth-no-store application/json <"$probe_headers" ||
     ! jq -es 'length == 1 and .[0].enabled == true and .[0].legacy_sign_in == false' "$probe_body" >/dev/null; then
     printf 'FAIL %s /v1/auth/craft must report fresh Bingo sign-in with legacy sign-in disabled\n' "$target" >&2
     return 1
