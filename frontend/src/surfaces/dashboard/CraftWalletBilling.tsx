@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Button, Card, buttonClass } from "@/components/ui";
+import { Button, Card, Select, buttonClass } from "@/components/ui";
 import { formatWalletUsd, type CraftWalletBalance } from "@/lib/craft-wallet";
 import { errorMessage, gatewayRequest, withProject } from "@/lib/gateway";
 import { WorkspaceHeader } from "./WorkspacePage";
 
 type Topup = { checkoutUrl: string | null; paidAt: string | null; expiresAt: string };
-const packs = [1000, 2500, 5000];
+type FundingOptions = { packs: number[]; providers: { id: string; label: string }[] };
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", currencyDisplay: "code" });
 const path = "/v1/billing/craft-wallet";
 
@@ -30,12 +30,15 @@ export function CraftWalletBilling({ account }: { account: string }) {
   const [params] = useSearchParams();
   const attempt = params.get("craft_wallet_topup");
   const [balance, setBalance] = useState<CraftWalletBalance>();
+  const [options, setOptions] = useState<FundingOptions>();
+  const [choice, setChoice] = useState("");
+  const provider = options?.providers.find(({ id }) => id === choice)?.id ?? options?.providers[0]?.id;
   const [receipt, setReceipt] = useState<Topup>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const pending = useRef<AbortController | undefined>(undefined);
-  const intents = useRef(new Map<number, string>());
+  const intents = useRef(new Map<string, string>());
 
   useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
@@ -45,12 +48,14 @@ export function CraftWalletBilling({ account }: { account: string }) {
     let tries = 0;
     async function load() {
       try {
-        const [current, topup] = await Promise.all([
+        const [current, funding, topup] = await Promise.all([
           gatewayRequest<CraftWalletBalance>(withProject(path, undefined, account), { signal }),
+          gatewayRequest<FundingOptions>(withProject(path + "/options", undefined, account), { signal }),
           attempt ? gatewayRequest<Topup>(withProject(path + "/topups/" + encodeURIComponent(attempt), undefined, account), { signal }) : undefined,
         ]);
         if (signal.aborted) return;
         setBalance(current);
+        setOptions(funding);
         setReceipt(topup);
         setError(undefined);
         if (topup && !topup.paidAt && Date.parse(topup.expiresAt) > Date.now() && tries++ < 30) {
@@ -68,21 +73,22 @@ export function CraftWalletBilling({ account }: { account: string }) {
   }, [account, attempt, refresh]);
 
   async function fund(amount: number) {
-    if (pending.current) return;
+    if (!provider || pending.current) return;
     const controller = new AbortController();
     pending.current = controller;
     setBusy(true);
     setError(undefined);
-    const key = intents.current.get(amount) ?? crypto.randomUUID();
-    intents.current.set(amount, key);
+    const intent = provider + ":" + amount;
+    const key = intents.current.get(intent) ?? crypto.randomUUID();
+    intents.current.set(intent, key);
     try {
       const topup = await gatewayRequest<Topup>(withProject(path + "/topups", undefined, account), {
         method: "POST", signal: controller.signal,
         headers: { "Content-Type": "application/json", "Idempotency-Key": key },
-        body: JSON.stringify({ amount_cents: amount }),
+        body: JSON.stringify({ amount_cents: amount, provider }),
       });
       if (controller.signal.aborted) return;
-      intents.current.delete(amount);
+      intents.current.delete(intent);
       if (topup.checkoutUrl) window.location.assign(topup.checkoutUrl);
       else setRefresh(value => value + 1);
     } catch (cause) {
@@ -110,9 +116,18 @@ export function CraftWalletBilling({ account }: { account: string }) {
         }}>
         Manage Craft Wallet <span className="sr-only">(opens in a new window)</span>
       </a>}
-      <p className="text-sm text-muted">Use a Stripe test card. Checkout shows the charge in your local currency when supported.</p>
+      {options && options.providers.length === 0 && <p className="text-sm text-muted">Top-ups are unavailable.</p>}
+      {options && options.providers.length > 0 && <>
+        <p className="text-sm text-muted">Use a sandbox payment method. Checkout shows the total before you pay.</p>
+        {options.providers.length > 1 && <label className="block w-full max-w-xs space-y-1.5 text-sm font-medium">
+          Payment method
+          <Select value={provider} onValueChange={setChoice} disabled={busy || balance?.underReview}>
+            {options.providers.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          </Select>
+        </label>}
+      </>}
       <div className="flex flex-wrap gap-2">
-        {packs.map((amount) => <Button key={amount} type="button" variant="outline"
+        {options?.packs.map((amount) => <Button key={amount} type="button" variant="outline"
           disabled={busy || !balance || balance.underReview} onClick={() => void fund(amount)}>
           Add {usd.format(amount / 100)}
         </Button>)}

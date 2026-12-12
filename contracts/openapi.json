@@ -4352,6 +4352,51 @@
         ]
       }
     },
+    "/v1/billing/craft-wallet/options": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "operationId": "funding_options",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "description": "Account ID for session callers. A bearer key already carries its account.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Project ID. Sessions without this value use their account's default project.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Available payment providers and USD top-ups.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FundingOptions"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          }
+        ]
+      }
+    },
     "/v1/billing/craft-wallet/topups": {
       "post": {
         "tags": [
@@ -4399,7 +4444,7 @@
         },
         "responses": {
           "200": {
-            "description": "Stripe sandbox checkout for a USD top-up.",
+            "description": "Sandbox checkout for a USD top-up.",
             "content": {
               "application/json": {
                 "schema": {
@@ -30856,6 +30901,29 @@
           "provider_account"
         ]
       },
+      "FundingOptions": {
+        "type": "object",
+        "required": [
+          "packs",
+          "providers"
+        ],
+        "properties": {
+          "packs": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentOption"
+            }
+          }
+        }
+      },
       "GatewayError": {
         "type": "object",
         "required": [
@@ -36274,6 +36342,28 @@
             "type": "string"
           }
         }
+      },
+      "PaymentOption": {
+        "type": "object",
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/PaymentProvider"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "PaymentProvider": {
+        "type": "string",
+        "enum": [
+          "stripe",
+          "paypal"
+        ]
       },
       "PendingInvitationItem": {
         "type": "object",
@@ -42849,6 +42939,9 @@
               "null"
             ]
           },
+          "provider": {
+            "$ref": "#/components/schemas/PaymentProvider"
+          },
           "refundedCents": {
             "type": "integer",
             "format": "int32",
@@ -42866,6 +42959,9 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "provider": {
+            "$ref": "#/components/schemas/PaymentProvider"
           }
         },
         "additionalProperties": false

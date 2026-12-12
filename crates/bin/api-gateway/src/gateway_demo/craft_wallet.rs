@@ -176,16 +176,40 @@ pub(super) struct WalletBalance {
     pub(super) under_review: bool,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum PaymentProvider {
+    #[default]
+    Stripe,
+    Paypal,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+struct PaymentOption {
+    id: PaymentProvider,
+    label: String,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+pub(super) struct FundingOptions {
+    packs: Vec<u32>,
+    providers: Vec<PaymentOption>,
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TopupRequest {
     amount_cents: u32,
+    #[serde(default)]
+    provider: PaymentProvider,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TopupReceipt {
     id: String,
+    #[serde(default)]
+    provider: PaymentProvider,
     currency: String,
     amount_cents: u32,
     checkout_url: Option<String>,
@@ -199,9 +223,14 @@ pub(super) struct TopupReceipt {
 fn verify_checkout(receipt: &TopupReceipt) -> ApiResult<()> {
     if let Some(value) = &receipt.checkout_url {
         let url = Url::parse(value).map_err(|_| unavailable())?;
-        if url.origin().ascii_serialization() != "https://checkout.stripe.com"
+        let origin = match receipt.provider {
+            PaymentProvider::Stripe => "https://checkout.stripe.com",
+            PaymentProvider::Paypal => "https://www.sandbox.paypal.com",
+        };
+        if url.origin().ascii_serialization() != origin
             || !url.username().is_empty()
             || url.password().is_some()
+            || (receipt.provider == PaymentProvider::Paypal && url.path() != "/checkoutnow")
         {
             return Err(unavailable());
         }
@@ -224,10 +253,23 @@ pub(super) async fn balance(
     ))
 }
 
+#[utoipa::path(get, path = "/v1/billing/craft-wallet/options", tag = "billing", params(ScopeQuery),
+    security(("session_cookie" = [])),
+    responses((status = 200, description = "Available payment providers and USD top-ups.", body = FundingOptions)))]
+pub(super) async fn funding_options(
+    State(state): State<AppState>,
+    Extension(wallet): Extension<Arc<Settings>>,
+    auth: AuthContext,
+    Query(query): Query<ScopeQuery>,
+) -> ApiResult<Json<FundingOptions>> {
+    let owner = owner(&state, auth, query).await?;
+    Ok(Json(wallet_response(wallet.owner_request(Method::GET, "/v1/topups/options", &owner)).await?))
+}
+
 #[utoipa::path(post, path = "/v1/billing/craft-wallet/topups", tag = "billing", params(ScopeQuery,
     ("Idempotency-Key" = String, Header, description = "Stable key for the top-up intent.")),
     request_body = TopupRequest, security(("session_cookie" = [])),
-    responses((status = 200, description = "Stripe sandbox checkout for a USD top-up.", body = TopupReceipt)))]
+    responses((status = 200, description = "Sandbox checkout for a USD top-up.", body = TopupReceipt)))]
 pub(super) async fn start(
     State(state): State<AppState>,
     Extension(wallet): Extension<Arc<Settings>>,
@@ -255,11 +297,15 @@ pub(super) async fn start(
         return Err(ApiError::BadRequest("Choose a listed USD top-up.".into()));
     }
     let owner = owner(&state, auth, query).await?;
-    let receipt = wallet_response(wallet.owner_request(Method::POST, "/v1/topups", &owner)
+    let receipt: TopupReceipt = wallet_response(wallet.owner_request(Method::POST, "/v1/topups", &owner)
         .header("Idempotency-Key", key)
         .json(&serde_json::json!({
-            "amountCents": input.amount_cents, "returnPath": format!("/dashboard/{}/billing", owner.account),
+            "amountCents": input.amount_cents, "provider": input.provider,
+            "returnPath": format!("/dashboard/{}/billing", owner.account),
         }))).await?;
+    if receipt.provider != input.provider || receipt.amount_cents != input.amount_cents || receipt.currency != "USD" {
+        return Err(unavailable());
+    }
     verify_checkout(&receipt)?;
     Ok(Json(receipt))
 }
@@ -292,6 +338,7 @@ pub(super) async fn status(
 pub(super) fn routes(wallet: Arc<Settings>) -> Router<AppState> {
     Router::new()
         .route(PATH, get(balance))
+        .route("/v1/billing/craft-wallet/options", get(funding_options))
         .route(
             "/v1/billing/craft-wallet/topups",
             post(start).layer(DefaultBodyLimit::max(2048)),

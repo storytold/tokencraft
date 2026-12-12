@@ -251,6 +251,14 @@ test("Craft Wallet keeps cents and every significant digit on a narrow billing s
   await page.route("**/v1/commerce", route => route.fulfill({ json: {
     managed_credits: true, checkout: false, craft_wallet: true,
   } }));
+  await page.route("**/v1/billing/craft-wallet/options?*", route => route.fulfill({ json: {
+    packs: [1000, 2500, 5000], providers: [{ id: "stripe", label: "Card" }, { id: "paypal", label: "PayPal" }],
+  } }));
+  let provider = "";
+  await page.route("**/v1/billing/craft-wallet/topups?*", route => {
+    provider = route.request().postDataJSON().provider;
+    return route.fulfill({ json: { checkoutUrl: null } });
+  });
   let balance = "";
   await page.route("**/v1/billing/craft-wallet?*", route => route.fulfill({ json: {
     currency: "USD", availableUsdUnits: balance, postedUsdUnits: balance, reservedUsdUnits: "0", underReview: false,
@@ -268,6 +276,10 @@ test("Craft Wallet keeps cents and every significant digit on a narrow billing s
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
   }
   await expect(page.getByRole("button", { name: /^Add/ })).toHaveCount(3);
+  await page.getByRole("combobox", { name: "Payment method" }).click();
+  await page.getByRole("option", { name: "PayPal" }).click();
+  await page.getByRole("button", { name: /^Add/ }).first().click();
+  await expect.poll(() => provider).toBe("paypal");
 });
 
 test("trace subscriptions recover a pending creation and display automatic deliveries", async ({ page }) => {

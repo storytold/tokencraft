@@ -333,6 +333,7 @@ pub(crate) use process::ProcessRole;
         commerce::status,
         commerce::refund,
         craft_wallet::balance,
+        craft_wallet::funding_options,
         craft_wallet::start,
         craft_wallet::status,
         handlers::result,
