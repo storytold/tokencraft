@@ -305,10 +305,12 @@ jobs:
         shell: bash
         env:
           STAGING_ORIGIN: ${{ steps.plan.outputs.staging_origin }}
+          AUTH_REHEARSAL_REPORTS: ${{ inputs.identity_rehearsal_reports }}
         run: |
           set -euo pipefail
           bash scripts/smoke_hosted_console.sh --require-bingo "$STAGING_ORIGIN" "$STAGING_ORIGIN" \
             "$RELEASE_REVISION" frontend/dist/release.json
+          node deploy/cloudflare/cutover-evidence.mjs "$RUNNER_TEMP/auth-staging-cutover/staging-release.json" --verify-live
       - name: Publish and verify the production release
         if: steps.release.outputs.current == 'true'
         env:

@@ -11,6 +11,11 @@ function isStagingHost(url) {
   return url?.hostname.split(/[.-]/).includes("staging") ?? false;
 }
 
+export function isStagingOrigin(value) {
+  const url = typeof value === "string" ? URL.parse(value) : null;
+  return isStagingHost(url) && url.protocol === "https:" && url.origin === value && !url.port;
+}
+
 export function stagingConsole(value) {
   const url = URL.parse(value ?? "");
   if (!isStagingHost(url) || url.protocol !== "https:" || url.username || url.password ||
@@ -68,10 +73,14 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
 
   const consoleOrigin = staging ? stagingConsole(env.TOKENCRAFT_STAGING_CONSOLE_ORIGIN) : undefined;
   if (staging) {
-    const origins = [consoleOrigin, issuer, privateUrl, portal];
+    const hubOrigin = env.TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN;
+    if (!isStagingOrigin(hubOrigin)) {
+      throw new Error("Set TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN to the approved HTTPS staging origin");
+    }
+    const origins = [consoleOrigin, issuer, privateUrl, portal, new URL(hubOrigin)];
     if (issuer.pathname !== "/realms/craft-staging" || issuer.port || portal?.port || !origins.every(isStagingHost) ||
         new Set(origins.map((url) => url.hostname)).size !== origins.length) {
-      throw new Error("Use distinct staging hostnames for TokenCraft, the craft-staging issuer, private Bingo, and the ArtCraft portal");
+      throw new Error("Use distinct staging hostnames for TokenCraft, the craft-staging issuer, private Bingo, the ArtCraft portal, and Crafting Hub");
     }
   } else if (issuer.pathname === "/realms/craft-staging" || [issuer, privateUrl, portal].some(isStagingHost)) {
     throw new Error("Use production identity endpoints for a production Worker");

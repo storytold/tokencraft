@@ -11,6 +11,7 @@ const release = { source_revision: revision };
 const staging = {
   CLOUDFLARE_ACCOUNT_ID: account,
   TOKENCRAFT_STAGING_CONSOLE_ORIGIN: "https://tokencraft-console-staging.fixture.workers.dev",
+  TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN: "https://hub-staging.example.test",
   TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: "00000000-0000-4000-8000-000000000008",
   TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.bingo-staging.svc.cluster.local:8443",
   TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth-staging.craft.ing/realms/craft-staging",
@@ -61,6 +62,10 @@ test("auth staging rejects mismatched deployment and product inputs", () => {
     { TOKENCRAFT_STAGING_CONSOLE_ORIGIN: "https://tokencraft-console.brandon-396.workers.dev" },
     { TOKENCRAFT_STAGING_CONSOLE_ORIGIN: "https://other-staging.fixture.workers.dev" },
     { TOKENCRAFT_STAGING_CONSOLE_ORIGIN: "https://auth-staging.craft.ing" },
+    { TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN: undefined },
+    { TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN: "https://hub.example.test" },
+    { TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN: "https://app-staging.craft.ing" },
+    { TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN: "https://hub-staging.example.test/api/health" },
     { TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth.craft.ing/realms/artcraft" },
     { TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth-staging.craft.ing/realms/artcraft" },
     { TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth-staging.craft.ing:8443/realms/craft-staging" },

@@ -25,6 +25,7 @@ jobs:
     env:
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.TOKENCRAFT_STAGING_CLOUDFLARE_ACCOUNT_ID }}
       TOKENCRAFT_STAGING_CONSOLE_ORIGIN: ${{ vars.TOKENCRAFT_STAGING_CONSOLE_ORIGIN }}
+      TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN: ${{ vars.TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN }}
       TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: ${{ vars.TOKENCRAFT_STAGING_BINGO_VPC_SERVICE_ID }}
       TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: ${{ vars.TOKENCRAFT_STAGING_BINGO_ORIGIN }}
       TOKENCRAFT_CRAFT_IDENTITY_ISSUER: ${{ vars.TOKENCRAFT_STAGING_KEYCLOAK_ISSUER }}
@@ -126,10 +127,10 @@ jobs:
               "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" "$GITHUB_SHA" frontend/dist/release.json; then
               mkdir -p "$RUNNER_TEMP/staging-result"
               cp frontend/dist/release.json "$RUNNER_TEMP/staging-result/console-release.json"
-              jq --arg verified "$(date -u +%FT%TZ)" '.vars | {
+              jq --arg verified "$(date -u +%FT%TZ)" --arg hub "$TOKENCRAFT_STAGING_CRAFT_HUB_ORIGIN" '.vars | {
                 source_revision: .SOURCE_REVISION, image: .TOKENCRAFT_GATEWAY_IMAGE,
                 staging_origin: .CONSOLE_ORIGIN, keycloak_issuer: .TOKENCRAFT_CRAFT_IDENTITY_ISSUER,
-                artcraft_portal: .TOKENCRAFT_ARTCRAFT_PORTAL_URL,
+                artcraft_portal: .TOKENCRAFT_ARTCRAFT_PORTAL_URL, craft_hub_origin: $hub,
                 edge_verified_at: $verified
               }' "$RUNNER_TEMP/staging-wrangler.json" > "$RUNNER_TEMP/staging-result/staging-release.json"
               exit 0
