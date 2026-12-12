@@ -28678,9 +28678,6 @@
         "type": "object",
         "required": [
           "currency",
-          "posted_usd_nanos",
-          "reserved_usd_nanos",
-          "available_usd_nanos",
           "admissions_paused"
         ],
         "properties": {
@@ -28688,13 +28685,29 @@
             "type": "boolean"
           },
           "available_usd_nanos": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "craft_wallet": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WalletBalance"
+              }
+            ]
           },
           "currency": {
             "type": "string"
           },
           "posted_usd_nanos": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "recent_charges": {
             "type": [
@@ -28716,7 +28729,10 @@
             ]
           },
           "reserved_usd_nanos": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -30768,13 +30784,20 @@
                   "null"
                 ]
               },
+              "managed_wallet_amount_usd_units": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Exact Craft Wallet reservation in units of 10^-24 USD, as an integer string."
+              },
               "managed_wallet_estimate_usd_nanos": {
                 "type": [
                   "integer",
                   "null"
                 ],
                 "format": "int64",
-                "description": "The amount eligible for a hosted wallet reservation."
+                "description": "Nano-USD estimate used for budget enforcement and native credits."
               },
               "mode": {
                 "type": "string",
@@ -44645,23 +44668,26 @@
         "type": "object",
         "required": [
           "currency",
-          "postedUsdNanos",
-          "availableUsdNanos",
-          "reservedUsdNanos",
+          "postedUsdUnits",
+          "availableUsdUnits",
+          "reservedUsdUnits",
           "underReview"
         ],
         "properties": {
-          "availableUsdNanos": {
-            "type": "string"
+          "availableUsdUnits": {
+            "type": "string",
+            "description": "Spendable units of 10^-24 USD, as an integer string."
           },
           "currency": {
             "type": "string"
           },
-          "postedUsdNanos": {
-            "type": "string"
+          "postedUsdUnits": {
+            "type": "string",
+            "description": "Signed integer string in units of 10^-24 USD."
           },
-          "reservedUsdNanos": {
-            "type": "string"
+          "reservedUsdUnits": {
+            "type": "string",
+            "description": "Held units of 10^-24 USD, as an integer string."
           },
           "underReview": {
             "type": "boolean"

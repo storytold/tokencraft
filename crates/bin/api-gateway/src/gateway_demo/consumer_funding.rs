@@ -21,6 +21,7 @@ use super::{
         public_model_id,
     },
     catalog_refresh::CatalogStore,
+    craft_wallet::{UNITS_PER_NANO_USD, parse_usd_units},
     chat_input::{Message, Role},
     handlers,
     projects::audit,
@@ -45,6 +46,9 @@ pub(super) struct Integration {
     /// Optional hosted mapping from a connected offer ID to a distinct managed offer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     managed_offers: BTreeMap<String, String>,
+    /// Optional exact USD price per image, keyed by the managed offer ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    managed_wallet_price_usd_per_image: BTreeMap<String, String>,
 }
 
 impl Integration {
@@ -100,9 +104,12 @@ pub(super) enum Funding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binding: Option<String>,
         provider_name: String,
-        /// The amount eligible for a hosted wallet reservation.
+        /// Nano-USD estimate used for budget enforcement and native credits.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         managed_wallet_estimate_usd_nanos: Option<i64>,
+        /// Exact Craft Wallet reservation in units of 10^-24 USD, as an integer string.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed_wallet_amount_usd_units: Option<String>,
     },
     ProviderAccount {
         provider: Provider,
@@ -151,6 +158,11 @@ pub(super) fn configure_connections<'a>(
             ensure!(offers.iter().all(|offer| offer.provider == first.provider),
                 "a consumer BYOK binding must serve one provider ID");
         }
+        ensure!(
+            connection.integration.managed_wallet_price_usd_per_image.keys()
+                .all(|id| connection.integration.managed_offers.values().any(|managed| managed == id)),
+            "exact Craft Wallet prices require a managed offer on the same binding"
+        );
         for (connected, managed) in &connection.integration.managed_offers {
             let connected = offers.iter().find(|offer| &offer.id == connected)
                 .ok_or_else(|| anyhow::anyhow!("managed pairing requires an offer on its BYOK binding"))?;
@@ -165,6 +177,16 @@ pub(super) fn configure_connections<'a>(
                     && managed_ids.insert(&managed.id),
                 "managed pairing requires a distinct operator-key binding and a fixed-price image offer"
             );
+            if let Some(price) = connection.integration.managed_wallet_price_usd_per_image.get(&managed.id) {
+                let Pricing::Image { usd_nanos_per_image, .. } = managed.pricing else {
+                    unreachable!("managed pairing requires image pricing");
+                };
+                ensure!(
+                    parse_usd_units(price).is_some_and(|units| units > 0
+                        && units.div_ceil(UNITS_PER_NANO_USD) == usd_nanos_per_image as u128),
+                    "exact Craft Wallet price must be positive and round up to the image offer's nano-USD rate"
+                );
+            }
         }
     }
     Ok(())
@@ -292,12 +314,35 @@ pub(super) async fn quote(
     let estimate = quote
         .selected_candidate()
         .and_then(|candidate| candidate.estimated_usd_nanos);
+    let wallet_amount = if !byok && providers.is_some_and(|runtime| runtime.shared_wallet) {
+        let estimate_units = estimate.and_then(|estimate| u128::try_from(estimate).ok())
+            .filter(|estimate| *estimate > 0)
+            .map(|estimate| estimate * UNITS_PER_NANO_USD)
+            .ok_or_else(unavailable)?;
+        let amount = match connection.integration.managed_wallet_price_usd_per_image.get(&offer.id) {
+            None => estimate_units,
+            Some(price) => {
+                let Workload::Image { count, .. } = quote.input.workload else {
+                    return Err(unavailable());
+                };
+                parse_usd_units(price).and_then(|units| units.checked_mul(u128::from(count)))
+                    .filter(|units| *units > 0 && *units <= estimate_units)
+                    .ok_or_else(unavailable)?
+            }
+        };
+        Some(amount.to_string())
+    } else {
+        None
+    };
+    let exact_quote_input = wallet_amount.as_ref()
+        .zip(connection.integration.managed_wallet_price_usd_per_image.get(&offer.id));
     quote.funding = Some(match selection.mode {
         FundingMode::ManagedCredits => Funding::ManagedCredits {
             provider: selection.provider.clone(),
             binding: Some(binding_name.to_owned()),
             provider_name: connection.integration.name.clone(),
             managed_wallet_estimate_usd_nanos: estimate,
+            managed_wallet_amount_usd_units: wallet_amount.clone(),
         },
         FundingMode::ProviderAccount => Funding::ProviderAccount {
             provider: selection.provider.clone(),
@@ -314,7 +359,13 @@ pub(super) async fn quote(
         credential.map(|key| key.version),
     ))
     .map_err(|_| ApiError::Internal("could not encode consumer quote".into()))?;
-    quote.id = format!("quo_{}", digest(identity));
+    quote.id = if let Some((amount, _)) = exact_quote_input {
+        let identity = serde_json::to_vec(&("craft_wallet_units_v1", digest(identity), amount))
+            .map_err(|_| ApiError::Internal("could not encode exact consumer quote".into()))?;
+        format!("quo_{}", digest(identity))
+    } else {
+        format!("quo_{}", digest(identity))
+    };
     Ok(quote)
 }
 
@@ -345,9 +396,14 @@ pub(super) struct CreditsQuery {
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct CreditSummary {
     currency: &'static str,
-    posted_usd_nanos: String,
-    reserved_usd_nanos: String,
-    available_usd_nanos: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    posted_usd_nanos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_usd_nanos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_usd_nanos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    craft_wallet: Option<super::craft_wallet::WalletBalance>,
     admissions_paused: bool,
     request: Option<CreditCharge>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -397,10 +453,15 @@ pub(super) async fn credits(
         tx.commit().await?;
         let shared = super::craft_wallet::linked_balance(&wallet, user.as_str(), subject).await?;
         return Ok(Json(CreditSummary {
-            currency: "USD", posted_usd_nanos: shared.posted_usd_nanos, reserved_usd_nanos: shared.reserved_usd_nanos,
-            available_usd_nanos: shared.available_usd_nanos, request: None, recent_charges: None,
+            currency: "USD",
+            posted_usd_nanos: None,
+            reserved_usd_nanos: None,
+            available_usd_nanos: None,
+            request: None,
+            recent_charges: None,
             admissions_paused: balance.paused || shared.under_review
                 || !providers.is_some_and(|runtime| runtime.managed_credits_enabled),
+            craft_wallet: Some(shared),
         }));
     }
     let request = match query.request_id {
@@ -427,9 +488,10 @@ pub(super) async fn credits(
     tx.commit().await?;
     Ok(Json(CreditSummary {
         currency: "USD",
-        posted_usd_nanos: balance.posted.to_string(),
-        reserved_usd_nanos: balance.reserved.to_string(),
-        available_usd_nanos: (balance.posted - balance.reserved).to_string(),
+        posted_usd_nanos: Some(balance.posted.to_string()),
+        reserved_usd_nanos: Some(balance.reserved.to_string()),
+        available_usd_nanos: Some((balance.posted - balance.reserved).to_string()),
+        craft_wallet: None,
         admissions_paused: balance.paused || !providers.is_some_and(|runtime| runtime.managed_credits_enabled),
         request,
         recent_charges,

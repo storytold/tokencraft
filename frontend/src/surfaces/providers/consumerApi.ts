@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { CraftWalletBalance } from "@/lib/craft-wallet";
 import { errorMessage, gatewayRequest, isGatewayEndpointUnavailable, withProject, type ProjectScope } from "@/lib/gateway";
 import type { ModelQuote, QuoteInput } from "@/surfaces/comparison/api";
 
@@ -7,6 +8,7 @@ export type RequestFunding = FundingSelection & {
   provider_name: string;
   tokencraft_credits_spent?: number;
   managed_wallet_estimate_usd_nanos?: number;
+  managed_wallet_amount_usd_units?: string;
 };
 
 export type ProviderConnection = {
@@ -23,9 +25,13 @@ export type ProviderConnection = {
 
 export type ConnectionScope = Omit<ProjectScope, "project_id"> & { project_id?: string };
 
-type ConsumerCredits = {
+type ConsumerCredits = ({
   available_usd_nanos: string;
   reserved_usd_nanos: string;
+  craft_wallet?: undefined;
+} | {
+  craft_wallet: CraftWalletBalance;
+}) & {
   admissions_paused: boolean;
   request: {
     amount_usd_nanos: string;

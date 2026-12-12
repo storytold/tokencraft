@@ -40,7 +40,8 @@ WITH decision AS (
         WHEN r.quote #>> '{funding,mode}' IS DISTINCT FROM 'managed_credits' THEN true
         WHEN wallet.request_id IS NOT NULL THEN
             wallet.state = 'held' AND wallet.local_user_id IS NOT DISTINCT FROM r.actor_id
-            AND wallet.amount_usd_nanos = r.estimated_usd_nanos AND (r.quote ->> 'currency') IS NOT DISTINCT FROM 'USD'
+            AND wallet.amount_usd_units = public.gateway_craft_wallet_quote_units(r.quote, r.estimated_usd_nanos)
+            AND (r.quote ->> 'currency') IS NOT DISTINCT FROM 'USD'
         ELSE EXISTS (
             SELECT 1 FROM gateway_credit_holds h
             WHERE h.request_id = r.id AND h.account_id = r.account_id AND h.project_id = r.project_id

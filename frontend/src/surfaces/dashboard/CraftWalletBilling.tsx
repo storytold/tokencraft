@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Button, Card, buttonClass } from "@/components/ui";
+import { formatWalletUsd, type CraftWalletBalance } from "@/lib/craft-wallet";
 import { errorMessage, gatewayRequest, withProject } from "@/lib/gateway";
 import { WorkspaceHeader } from "./WorkspacePage";
 
-type Balance = { availableUsdNanos: string; underReview: boolean };
 type Topup = { checkoutUrl: string | null; paidAt: string | null; expiresAt: string };
 const packs = [1000, 2500, 5000];
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", currencyDisplay: "code" });
@@ -29,7 +29,7 @@ const accountUrl = walletWindowUrl(import.meta.env.VITE_CRAFT_WALLET_ACCOUNT_ORI
 export function CraftWalletBilling({ account }: { account: string }) {
   const [params] = useSearchParams();
   const attempt = params.get("craft_wallet_topup");
-  const [balance, setBalance] = useState<Balance>();
+  const [balance, setBalance] = useState<CraftWalletBalance>();
   const [receipt, setReceipt] = useState<Topup>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -46,7 +46,7 @@ export function CraftWalletBilling({ account }: { account: string }) {
     async function load() {
       try {
         const [current, topup] = await Promise.all([
-          gatewayRequest<Balance>(withProject(path, undefined, account), { signal }),
+          gatewayRequest<CraftWalletBalance>(withProject(path, undefined, account), { signal }),
           attempt ? gatewayRequest<Topup>(withProject(path + "/topups/" + encodeURIComponent(attempt), undefined, account), { signal }) : undefined,
         ]);
         if (signal.aborted) return;
@@ -98,7 +98,7 @@ export function CraftWalletBilling({ account }: { account: string }) {
     <Card className="space-y-4 p-6">
       <h2 className="font-display text-lg font-semibold">Craft Wallet sandbox</h2>
       {balance
-        ? <p className="font-display text-3xl font-bold tabular-nums">{usd.format(Number(balance.availableUsdNanos) / 1e9)}</p>
+        ? <p className="font-display text-3xl font-bold tabular-nums">{formatWalletUsd(balance.availableUsdUnits)}</p>
         : !error && <p role="status">Loading balance…</p>}
       {balance?.underReview && <p role="status">Wallet spending and top-ups are paused for review.</p>}
       {accountUrl && <a href={accountUrl} target="_blank" rel="noopener noreferrer"

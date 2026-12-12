@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUpRight, AudioLines, Box, Clapperboard, FlaskConical, I
 import { Badge, Button, Card, Checkbox, Input, Select, Textarea } from "@/components/ui";
 import { useAuth } from "@/lib/auth";
 import { MODEL_BY_SLUG } from "@/lib/catalog";
+import { formatWalletUsd } from "@/lib/craft-wallet";
 import { scheduleDeadline } from "@/lib/deadline";
 import { isGatewayEndpointUnavailable, withProject, type ProjectScope } from "@/lib/gateway";
 import { outputSettingsSummary, validAnimation, type ImageBackground } from "@/lib/operation";
@@ -859,8 +860,13 @@ function PlaygroundForm({ choice, scope, clientRef, clientDraft, setClientDraft,
           </Select>
         </label>
         {wallet?.credits && <div className="text-xs text-muted" role="status">
-          <p>Available credit {formatNanoUsd(wallet.credits.available_usd_nanos)}</p>
-          <p>Reserved credit {formatNanoUsd(wallet.credits.reserved_usd_nanos)}</p>
+          {wallet.credits.craft_wallet ? <>
+            <p>Available in Craft Wallet {formatWalletUsd(wallet.credits.craft_wallet.availableUsdUnits)}</p>
+            <p>Held in Craft Wallet {formatWalletUsd(wallet.credits.craft_wallet.reservedUsdUnits)}</p>
+          </> : <>
+            <p>Available credit {formatNanoUsd(wallet.credits.available_usd_nanos)}</p>
+            <p>Reserved credit {formatNanoUsd(wallet.credits.reserved_usd_nanos)}</p>
+          </>}
           {wallet.credits.admissions_paused && <p>New runs using TokenCraft credits are paused.</p>}
         </div>}
         {wallet?.error && <p className="text-xs text-muted" role="status">{wallet.error}</p>}
@@ -1001,8 +1007,11 @@ function PlaygroundForm({ choice, scope, clientRef, clientDraft, setClientDraft,
           {offer ? <>
             {quote?.funding && <p className="font-medium">{fundingLabel(quote.funding)}</p>}
             <p className={quote?.funding ? "text-xs text-muted" : "font-medium"}>
-              {quote?.funding?.mode === "provider_account" ? "Provider estimate" : "Estimate"}{" "}
-              <span className="font-mono">{offer.estimated_usd_nanos == null ? "Unavailable" : usd(offer.estimated_usd_nanos)}</span>
+              {quote?.funding?.managed_wallet_amount_usd_units ? "Craft Wallet price"
+                : quote?.funding?.mode === "provider_account" ? "Provider estimate" : "Estimate"}{" "}
+              <span className="font-mono">{quote?.funding?.managed_wallet_amount_usd_units
+                ? formatWalletUsd(quote.funding.managed_wallet_amount_usd_units)
+                : offer.estimated_usd_nanos == null ? "Unavailable" : usd(offer.estimated_usd_nanos)}</span>
             </p>
             {!quote?.funding && <p className="text-xs text-muted">{offer.self_hosted ? "Self-hosted route" : offer.live ? "Provider route" : "Fixture route"}</p>}
             {!probabilityOfferMatches && <p className="text-xs text-rose-600 dark:text-rose-300">The estimate did not include an offer that supports the requested token probabilities.</p>}

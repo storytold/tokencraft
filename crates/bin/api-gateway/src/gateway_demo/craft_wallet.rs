@@ -23,6 +23,25 @@ use crate::{
 
 const PATH: &str = "/v1/billing/craft-wallet";
 
+pub(super) const UNITS_PER_NANO_USD: u128 = 10u128.pow(15);
+const UNITS_PER_USD: u128 = 10u128.pow(24);
+
+pub(super) fn parse_usd_units(value: &str) -> Option<u128> {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty() || whole.len() > 14 || fraction.len() > 24
+        || (fraction.is_empty() && value.ends_with('.'))
+        || !whole.bytes().chain(fraction.bytes()).all(|digit| digit.is_ascii_digit())
+    {
+        return None;
+    }
+    let fractional_units = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u128>().ok()? * 10u128.pow(24 - fraction.len() as u32)
+    };
+    Some(whole.parse::<u128>().ok()? * UNITS_PER_USD + fractional_units)
+}
+
 pub(super) struct Settings {
     origin: Url,
     console: Url,
@@ -148,9 +167,12 @@ async fn owner(state: &AppState, auth: AuthContext, query: ScopeQuery) -> ApiRes
 #[serde(rename_all = "camelCase")]
 pub(super) struct WalletBalance {
     currency: String,
-    pub(super) posted_usd_nanos: String,
-    pub(super) available_usd_nanos: String,
-    pub(super) reserved_usd_nanos: String,
+    /// Signed integer string in units of 10^-24 USD.
+    pub(super) posted_usd_units: String,
+    /// Spendable units of 10^-24 USD, as an integer string.
+    pub(super) available_usd_units: String,
+    /// Held units of 10^-24 USD, as an integer string.
+    pub(super) reserved_usd_units: String,
     pub(super) under_review: bool,
 }
 
@@ -198,7 +220,7 @@ pub(super) async fn balance(
 ) -> ApiResult<Json<WalletBalance>> {
     let owner = owner(&state, auth, query).await?;
     Ok(Json(
-        wallet_response(wallet.owner_request(Method::GET, "/v1/wallet", &owner)).await?,
+        wallet_response(wallet.owner_request(Method::GET, "/v2/wallet", &owner)).await?,
     ))
 }
 
@@ -291,7 +313,7 @@ pub(super) fn routes(wallet: Arc<Settings>) -> Router<AppState> {
 #[serde(rename_all = "camelCase")]
 struct Hold {
     operation_id: String,
-    amount_usd_nanos: Option<String>,
+    amount_usd_units: Option<String>,
     status: String,
 }
 
@@ -304,9 +326,8 @@ pub(super) async fn queue(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     access: &super::access::Access,
     request: &ids::GatewayRequestId,
-    amount: i64,
 ) -> ApiResult<()> {
-    if !access.can_fund_shared_wallet() || amount <= 0 {
+    if !access.can_fund_shared_wallet() {
         return Err(ApiError::Forbidden(
             "Use your own browser session for shared-wallet spending.".into(),
         ));
@@ -328,7 +349,6 @@ pub(super) async fn queue(
         request.as_str(),
         user.as_str(),
         &linked,
-        amount,
     )
     .await?;
     Ok(())
@@ -344,7 +364,7 @@ pub(super) async fn linked_balance(
         user_id: user.to_owned(),
         linked_subject: subject,
     };
-    wallet_response(wallet.owner_request(Method::GET, "/v1/wallet", &owner)).await
+    wallet_response(wallet.owner_request(Method::GET, "/v2/wallet", &owner)).await
 }
 
 pub(super) fn spawn(
@@ -399,10 +419,10 @@ async fn reserve(
         linked_subject: job.linked_subject.clone(),
         user_id: job.local_user_id.clone(),
     };
-    let amount = job.amount_usd_nanos.to_string();
+    let amount = job.amount_usd_units.as_str();
     let response = wallet
-        .owner_request(Method::POST, "/v1/holds", &owner)
-        .json(&serde_json::json!({ "operationId": job.request_id, "amountUsdNanos": amount }))
+        .owner_request(Method::POST, "/v2/holds", &owner)
+        .json(&serde_json::json!({ "operationId": job.request_id, "amountUsdUnits": amount }))
         .send()
         .await
         .map_err(|_| anyhow::anyhow!("Craft Wallet reservation unavailable"))?;
@@ -410,7 +430,7 @@ async fn reserve(
         let receipt: Hold = response.json().await?;
         ensure!(
             receipt.operation_id == job.request_id
-                && receipt.amount_usd_nanos.as_deref() == Some(&amount)
+                && receipt.amount_usd_units.as_deref() == Some(amount)
                 && receipt.status == "held",
             "unexpected Craft Wallet reservation receipt"
         );
@@ -439,7 +459,7 @@ async fn settle(
     let response = wallet
         .request(
             Method::POST,
-            &format!("/v1/holds/{}/{action}", job.request_id),
+            &format!("/v2/holds/{}/{action}", job.request_id),
         )
         .send()
         .await
@@ -448,7 +468,12 @@ async fn settle(
         .map_err(|_| anyhow::anyhow!("Craft Wallet settlement refused"))?;
     let receipt: Hold = response.json().await?;
     ensure!(
-        receipt.operation_id == job.request_id && receipt.status == expected,
+        receipt.operation_id == job.request_id
+            && receipt.status == expected
+            && match receipt.amount_usd_units.as_deref() {
+                Some(amount) => amount == job.amount_usd_units.as_str(),
+                None => action == "release",
+            },
         "unexpected Craft Wallet settlement receipt"
     );
     Ok(())
@@ -494,7 +519,7 @@ mod tests {
         sqlx::query("INSERT INTO gateway_requests (id, account_id, project_id, actor_id, idempotency_digest, intent_digest,
                      model, offer_id, provider, quote, adapter, estimated_usd_nanos)
                      VALUES ($1, $2, $3, $4, repeat('b',64), repeat('c',64), 'fixture', 'fixture', 'fal',
-                     '{\"currency\":\"USD\",\"funding\":{\"mode\":\"managed_credits\"}}', 'connector_queue', 100)")
+                     '{\"currency\":\"USD\",\"funding\":{\"mode\":\"managed_credits\",\"managed_wallet_amount_usd_units\":\"1200000000000000\"}}', 'connector_queue', 100)")
             .bind(request.as_str()).bind(account.as_str()).bind(project.as_str()).bind(user.as_str())
             .execute(&pool).await.unwrap();
         let binding = crate::auth::service::sha256_hex(request.as_str());
@@ -512,7 +537,6 @@ mod tests {
             request.as_str(),
             user.as_str(),
             &linked,
-            100,
         )
         .await
         .unwrap();
@@ -534,30 +558,30 @@ mod tests {
         let captures = Arc::new(AtomicUsize::new(0));
         let request_id = request.to_string();
         let app = Router::new()
-            .route("/v1/holds", post({
+            .route("/v2/holds", post({
                 let request_id = request_id.clone();
                 move |State((reservations, _)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
                     Json(body): Json<serde_json::Value>| {
                     let request_id = request_id.clone();
                     async move {
                         assert_eq!(body["operationId"], request_id);
-                        assert_eq!(body["amountUsdNanos"], "100");
+                        assert_eq!(body["amountUsdUnits"], "1200000000000000");
                         let status = if reservations.fetch_add(1, Ordering::SeqCst) == 0 {
                             StatusCode::SERVICE_UNAVAILABLE
                         } else {
                             StatusCode::OK
                         };
                         (status, Json(serde_json::json!({
-                            "operationId": request_id, "amountUsdNanos": "100", "status": "held",
+                            "operationId": request_id, "amountUsdUnits": "1200000000000000", "status": "held",
                         })))
                     }
                 }
             }))
-            .route("/v1/holds/:id/capture", post(
+            .route("/v2/holds/:id/capture", post(
                 |State((_, captures)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
                     Path(id): Path<String>| async move {
                     captures.fetch_add(1, Ordering::SeqCst);
-                    Json(serde_json::json!({ "operationId": id, "amountUsdNanos": "100", "status": "captured" }))
+                    Json(serde_json::json!({ "operationId": id, "amountUsdUnits": "1200000000000000", "status": "captured" }))
                 }
             ))
             .with_state((Arc::clone(&reservations), Arc::clone(&captures)));

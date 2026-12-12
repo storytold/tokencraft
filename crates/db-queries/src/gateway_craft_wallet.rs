@@ -11,15 +11,15 @@ pub async fn enqueue(
     request: &str,
     user: &str,
     subject: &str,
-    amount: i64,
 ) -> sqlx::Result<()> {
     // Workers never hold a database transaction over a wallet call. Keep the
     // request outside the ordinary dispatch window until a receipt is committed.
     sqlx::query(
         "WITH queued AS (
            INSERT INTO public.gateway_craft_wallet_jobs (request_id, local_user_id, linked_subject,
-             amount_usd_nanos, original_dispatch_after)
-           SELECT id, $2, $3, $4, dispatch_after FROM public.gateway_requests WHERE id = $1
+             amount_usd_units, original_dispatch_after)
+           SELECT id, $2, $3, public.gateway_craft_wallet_quote_units(quote, estimated_usd_nanos),
+             dispatch_after FROM public.gateway_requests WHERE id = $1
            RETURNING request_id
          )
          UPDATE public.gateway_requests r SET dispatch_after = greatest(r.dispatch_after,
@@ -29,7 +29,6 @@ pub async fn enqueue(
     .bind(request)
     .bind(user)
     .bind(subject)
-    .bind(amount)
     .execute(connection)
     .await?;
     Ok(())
@@ -40,7 +39,7 @@ pub struct Job {
     pub request_id: String,
     pub local_user_id: String,
     pub linked_subject: String,
-    pub amount_usd_nanos: i64,
+    pub amount_usd_units: String,
     pub lease: i64,
     pub action: String,
 }
@@ -65,7 +64,7 @@ pub async fn claim(pool: &PgPool) -> sqlx::Result<Option<Job>> {
          )
          UPDATE public.gateway_craft_wallet_jobs w SET retry_after = statement_timestamp() + interval '45 seconds',
            lease = lease + 1 FROM due WHERE w.request_id = due.request_id
-         RETURNING w.request_id, w.local_user_id, w.linked_subject, w.amount_usd_nanos, w.lease, due.action",
+         RETURNING w.request_id, w.local_user_id, w.linked_subject, w.amount_usd_units::text AS amount_usd_units, w.lease, due.action",
     )
     .fetch_optional(pool)
     .await
