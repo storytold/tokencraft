@@ -245,6 +245,31 @@ test("the compact billing workspace keeps checkout and charge receipt links scop
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
+test("Craft Wallet keeps cents and every significant digit on a narrow billing screen", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await mockWorkspace(page);
+  await page.route("**/v1/commerce", route => route.fulfill({ json: {
+    managed_credits: true, checkout: false, craft_wallet: true,
+  } }));
+  let balance = "";
+  await page.route("**/v1/billing/craft-wallet?*", route => route.fulfill({ json: {
+    currency: "USD", availableUsdUnits: balance, postedUsdUnits: balance, reservedUsdUnits: "0", underReview: false,
+  } }));
+  for (const [units, amount] of [
+    ["10456001000000000000000000", "$10.456001"],
+    ["10456000000000000000000000", "$10.456"],
+    ["10400000000000000000000000", "$10.40"],
+    ["1200000000000000", "$0.0000000012"],
+    ["1", "$0.000000000000000000000001"],
+  ]) {
+    balance = units;
+    await page.goto(`${workspace}/billing?project_id=${project}`);
+    await expect(page.getByText(amount, { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  }
+  await expect(page.getByRole("button", { name: /^Add/ })).toHaveCount(3);
+});
+
 test("trace subscriptions recover a pending creation and display automatic deliveries", async ({ page }) => {
   await mockWorkspace(page);
   const subscription = { id: "whs_fixture", name: "Studio tracing", destination_id: "collector", client_ref: "rendering",

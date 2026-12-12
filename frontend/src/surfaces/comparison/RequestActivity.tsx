@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { Clock, ListFilter, Radio, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui";
 import { useAuth } from "@/lib/auth";
+import { formatWalletUsd } from "@/lib/craft-wallet";
 import { gatewayEnabled, withProject, type ProjectScope } from "@/lib/gateway";
 import { outputSettingsSummary } from "@/lib/operation";
 import { historyKeyFilters } from "@/lib/keyAttribution";
@@ -395,6 +396,10 @@ function TraceDetail({ trace, scope, showWorkflow, showDataHandling, canceling, 
             placeholder="Unknown" onBrowse={activity?.canFilterKeys ? activity.browse : undefined} />
         </>}
         <div><dt className="text-muted">Provider</dt><dd className="mt-1">{providerLabel(trace.provider)}</dd></div>
+        {trace.funding?.managed_wallet_amount_usd_units !== undefined && <div className="min-w-0">
+          <dt className="text-muted">Craft Wallet quote</dt>
+          <dd className="mt-1 wrap-break-word font-mono">{formatWalletUsd(trace.funding.managed_wallet_amount_usd_units)}</dd>
+        </div>}
         {!activity && <><div><dt className="text-muted">{trace.funding?.mode === "provider_account" ? "Provider estimate" : "Quoted estimate"}</dt>
           <dd className="mt-1 font-mono">{usd(trace.estimated_usd_nanos)}</dd></div>
         <div><dt className="text-muted">{trace.upstream ? "Provider-reported cost" : "Mock provider reported"}</dt>

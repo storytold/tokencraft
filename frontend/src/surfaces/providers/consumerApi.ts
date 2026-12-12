@@ -111,6 +111,7 @@ export function useConsumerCredits(scope?: ProjectScope, requestId?: string, rev
 }
 
 export function fundingLabel(funding: RequestFunding) {
+  if (funding.managed_wallet_amount_usd_units !== undefined) return "Craft Wallet";
   return funding.mode === "provider_account"
     ? `0 TokenCraft credits · billed by ${funding.provider_name}`
     : "TokenCraft credits";

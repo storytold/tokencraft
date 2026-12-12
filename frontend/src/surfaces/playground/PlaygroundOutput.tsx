@@ -1,4 +1,5 @@
 import { Box, FileAudio, FileImage, FileText, Film, LoaderCircle } from "lucide-react";
+import { formatWalletUsd } from "@/lib/craft-wallet";
 import type { ProjectScope } from "@/lib/gateway";
 import { formatNanoUsd, usd, type Trace } from "@/surfaces/comparison/api";
 import { modalityNames, type Modality } from "@/surfaces/requests/modelOptions";
@@ -16,13 +17,13 @@ type OutputProps = {
 
 export function PlaygroundOutput(props: OutputProps) {
   const { scope, trace } = props;
-  const managed = trace?.funding?.mode === "managed_credits";
-  const wallet = useConsumerCredits(managed ? scope : undefined, trace?.id, trace?.status);
+  const creditFunded = trace?.funding?.mode === "managed_credits" && trace.funding.managed_wallet_amount_usd_units === undefined;
+  const wallet = useConsumerCredits(creditFunded ? scope : undefined, trace?.id, trace?.status);
   const charge = wallet?.credits?.request;
   const imageUsage = props.submitting ? undefined : trace?.upstream?.image_usage;
-  if (!managed && !imageUsage) return <OutputContent {...props} />;
+  if (!creditFunded && !imageUsage) return <OutputContent {...props} />;
   return <div className="flex flex-1 flex-col gap-3">
-    {managed && <p className="text-xs text-muted" role="status">
+    {creditFunded && <p className="text-xs text-muted" role="status">
       {charge?.status === "captured" ? `TokenCraft charged ${formatNanoUsd(charge.charged_usd_nanos)}`
         : charge?.status === "held" ? `TokenCraft reserved ${formatNanoUsd(charge.amount_usd_nanos)}`
         : charge?.status === "released" ? "TokenCraft released the reservation"
@@ -75,19 +76,23 @@ function OutputContent({ scope, trace, requestId, submitting, selectedKind, stat
   }
 
   const fixture = trace.mock_result;
+  const walletPrice = trace.funding?.managed_wallet_amount_usd_units;
   const cost = trace.supplier_settlement
     ? ["Settled cost", formatNanoUsd(trace.supplier_settlement.amount_usd_nanos)]
     : trace.upstream?.reported_usd_nanos
       ? ["Reported cost", formatNanoUsd(trace.upstream.reported_usd_nanos)]
       : fixture && trace.mock_reported_usd_nanos !== null
         ? ["Fixture cost", usd(trace.mock_reported_usd_nanos)]
-        : ["Quoted estimate", usd(trace.estimated_usd_nanos)];
+        : walletPrice === undefined ? ["Quoted estimate", usd(trace.estimated_usd_nanos)] : undefined;
   return (
     <div className="space-y-4">
       <dl className="flex flex-wrap gap-x-6 gap-y-2 border-b border-border pb-3 text-xs">
         <div><dt className="text-muted">Model</dt><dd className="mt-0.5 break-all font-mono">{trace.model}</dd></div>
         {trace.funding && <div><dt className="text-muted">Payment</dt><dd className="mt-0.5">{fundingLabel(trace.funding)}</dd></div>}
-        <div><dt className="text-muted">{cost[0]}</dt><dd className="mt-0.5 font-mono">{cost[1]}</dd></div>
+        {walletPrice !== undefined && <div className="min-w-0">
+          <dt className="text-muted">Craft Wallet quote</dt><dd className="mt-0.5 wrap-break-word font-mono">{formatWalletUsd(walletPrice)}</dd>
+        </div>}
+        {cost && <div><dt className="text-muted">{cost[0]}</dt><dd className="mt-0.5 font-mono">{cost[1]}</dd></div>}
       </dl>
       {trace.upstream?.result_expires_at ? (
         <RequestResult key={JSON.stringify([scope.account_id, scope.project_id, trace.id, trace.upstream.result_expires_at])}

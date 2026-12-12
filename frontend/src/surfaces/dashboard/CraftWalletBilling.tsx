@@ -98,7 +98,7 @@ export function CraftWalletBilling({ account }: { account: string }) {
     <Card className="space-y-4 p-6">
       <h2 className="font-display text-lg font-semibold">Craft Wallet sandbox</h2>
       {balance
-        ? <p className="font-display text-3xl font-bold tabular-nums">{formatWalletUsd(balance.availableUsdUnits)}</p>
+        ? <p className="wrap-break-word font-display text-3xl font-bold tabular-nums">{formatWalletUsd(balance.availableUsdUnits)}</p>
         : !error && <p role="status">Loading balance…</p>}
       {balance?.underReview && <p role="status">Wallet spending and top-ups are paused for review.</p>}
       {accountUrl && <a href={accountUrl} target="_blank" rel="noopener noreferrer"

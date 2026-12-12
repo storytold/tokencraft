@@ -16,6 +16,8 @@ Craft Wallet is an optional shared USD ledger. It uses Stripe test Checkout with
 
 For a sub-nano charge, add the optional `managed_wallet_price_usd_per_image` map to the provider binding's consumer integration. The key is the managed offer ID and the value is a positive USD decimal string with up to 24 fractional digits. For example, `{"fal_managed":"0.0000000012"}` pairs with an offer rate of `2` nano-USD per image for budget checks. The signed quote's `funding.managed_wallet_amount_usd_units` is `"1200000000000000"` for one image. That exact amount is used for the reservation and debit. Offers without a price override use their current rate converted exactly. The shared balance is returned under `craft_wallet` by the consumer credits endpoint. Native TokenCraft credits keep their nano-USD fields.
 
+The console shows exact USD wallet prices and balances. It keeps at least two decimal places and trims trailing zeros after that, for example $10.456 and $0.0000000012. Request details include the signed Craft Wallet quote alongside provider cost evidence.
+
 The wallet integration leaves existing hosted checkout and TokenCraft credit balances intact in their normal deployments. Keep the wallet credential and worker running while reconciling sandbox operations. Use a fresh database before changing a sandbox gateway to ordinary or hosted mode. Production wallet funding requires the separate merchant, policy, and operations gates in the linked design.
 
 ## Stage Stripe infrastructure on Cloudflare
