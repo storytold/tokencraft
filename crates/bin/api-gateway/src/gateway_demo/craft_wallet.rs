@@ -134,6 +134,9 @@ async fn wallet_response<T: DeserializeOwned>(request: reqwest::RequestBuilder) 
                 Some("wallet_funding_limit") => {
                     "This amount exceeds your 24-hour top-up limit. Choose a smaller amount or try again later."
                 }
+                Some("wallet_balance_limit") => {
+                    "This top-up would exceed your wallet balance limit. Choose a smaller amount or check pending payments."
+                }
                 Some("wallet_checkout_limit") => {
                     "Finish an open checkout or wait for it to expire before starting another."
                 }
@@ -224,6 +227,7 @@ pub(super) struct TopupReceipt {
     currency: String,
     amount_cents: u32,
     checkout_url: Option<String>,
+    closed_at: Option<String>,
     paid_at: Option<String>,
     expires_at: String,
     refunded_cents: u32,
@@ -561,6 +565,9 @@ mod tests {
             }))
             .route("/topups", post(|| async {
                 (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "wallet_checkout_limit" })))
+            }))
+            .route("/limit", post(|| async {
+                (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "wallet_balance_limit" })))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -585,6 +592,10 @@ mod tests {
         assert!(matches!(
             wallet_response::<TopupReceipt>(wallet.request(Method::POST, "/topups")).await,
             Err(ApiError::Conflict(message)) if message == "Finish an open checkout or wait for it to expire before starting another."
+        ));
+        assert!(matches!(
+            wallet_response::<TopupReceipt>(wallet.request(Method::POST, "/limit")).await,
+            Err(ApiError::Conflict(message)) if message == "This top-up would exceed your wallet balance limit. Choose a smaller amount or check pending payments."
         ));
         server.abort();
     }

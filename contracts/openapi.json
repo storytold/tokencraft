@@ -42912,6 +42912,12 @@
               "null"
             ]
           },
+          "closedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "currency": {
             "type": "string"
           },

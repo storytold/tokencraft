@@ -5,7 +5,7 @@ import { formatWalletUsd, type CraftWalletBalance } from "@/lib/craft-wallet";
 import { errorMessage, gatewayRequest, withProject } from "@/lib/gateway";
 import { WorkspaceHeader } from "./WorkspacePage";
 
-type Topup = { checkoutUrl: string | null; paidAt: string | null; expiresAt: string };
+type Topup = { checkoutUrl: string | null; paidAt: string | null; closedAt?: string | null };
 type FundingOptions = { packs: number[]; providers: { id: string; label: string }[] };
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", currencyDisplay: "code" });
 const path = "/v1/billing/craft-wallet";
@@ -58,7 +58,7 @@ export function CraftWalletBilling({ account }: { account: string }) {
         setOptions(funding);
         setReceipt(topup);
         setError(undefined);
-        if (topup && !topup.paidAt && Date.parse(topup.expiresAt) > Date.now() && tries++ < 30) {
+        if (topup && !topup.paidAt && !topup.closedAt && tries++ < 30) {
           timer = setTimeout(load, 2000);
         }
       } catch (cause) {
@@ -133,7 +133,7 @@ export function CraftWalletBilling({ account }: { account: string }) {
         </Button>)}
       </div>
       {receipt && <p role="status">{receipt.paidAt ? "Top-up confirmed."
-        : Date.parse(receipt.expiresAt) <= Date.now() ? "Checkout expired." : "Waiting for payment confirmation."}</p>}
+        : receipt.closedAt ? "Checkout closed before payment was confirmed." : "Waiting for payment confirmation."}</p>}
       {error && <div className="space-y-2">
         <p role="alert">{error}</p>
         <Button type="button" variant="outline" onClick={() => setRefresh(value => value + 1)}>Refresh wallet</Button>
