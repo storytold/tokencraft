@@ -30,9 +30,13 @@ pub async fn save_flow(pool: &PgPool, state_digest: &[u8], flow: &OidcFlow) -> R
 }
 
 pub async fn take_flow(pool: &PgPool, state_digest: &[u8]) -> Result<Option<OidcFlow>> {
+  // The delete can wait on a row lock past the deadline.
   sqlx::query_as(
-    "DELETE FROM public.artcraft_oidc_flows WHERE state_digest = $1 AND expires_at > NOW()
-     RETURNING verifier, nonce, return_to, initiating_session_id",
+    "WITH consumed AS (
+       DELETE FROM public.artcraft_oidc_flows WHERE state_digest = $1 AND expires_at > statement_timestamp()
+       RETURNING verifier, nonce, return_to, initiating_session_id, expires_at
+     )
+     SELECT verifier, nonce, return_to, initiating_session_id FROM consumed WHERE expires_at > clock_timestamp()",
   )
   .bind(state_digest)
   .fetch_optional(pool)

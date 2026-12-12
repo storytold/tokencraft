@@ -185,9 +185,13 @@ pub async fn consume_provider_flow<'e>(
   state: &[u8],
   binding: &[u8],
 ) -> sqlx::Result<Option<ProviderFlow>> {
-  sqlx::query_as("DELETE FROM craft_identity_provider_proofs
-    WHERE state_digest = $1 AND binding_digest = $2 AND provider = $3 AND expires_at > now()
-    RETURNING verifier, nonce, organization, return_to")
+  // The delete can wait on a row lock past the deadline.
+  sqlx::query_as("WITH consumed AS (
+    DELETE FROM craft_identity_provider_proofs
+    WHERE state_digest = $1 AND binding_digest = $2 AND provider = $3 AND expires_at > statement_timestamp()
+    RETURNING verifier, nonce, organization, return_to, expires_at
+  )
+  SELECT verifier, nonce, organization, return_to FROM consumed WHERE expires_at > clock_timestamp()")
     .bind(state)
     .bind(binding)
     .bind(provider)
@@ -233,9 +237,14 @@ pub async fn consume_browser_flow<'e>(
   binding: &[u8],
 ) -> sqlx::Result<Option<BrowserFlow>> {
   let row = sqlx::query_as::<_, (Option<String>, Option<i32>, Option<i32>, Option<DateTime<Utc>>, Option<String>, Option<String>, Option<String>)>(
-    "DELETE FROM craft_identity_browser_flows WHERE state_digest = $1 AND binding_digest = $2 AND expires_at > now()
-     RETURNING local_user_id, local_session_version, local_password_version, local_authenticated_at,
-       local_sso_connection_id, invitation_code, return_to",
+    "WITH consumed AS (
+       DELETE FROM craft_identity_browser_flows
+       WHERE state_digest = $1 AND binding_digest = $2 AND expires_at > statement_timestamp()
+       RETURNING local_user_id, local_session_version, local_password_version, local_authenticated_at,
+         local_sso_connection_id, invitation_code, return_to, expires_at
+     )
+     SELECT local_user_id, local_session_version, local_password_version, local_authenticated_at,
+       local_sso_connection_id, invitation_code, return_to FROM consumed WHERE expires_at > clock_timestamp()",
   )
     .bind(state)
     .bind(binding)

@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use api_gateway::auth::craft_identity::CraftIdentity;
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
-use common::{body_json, get, post, session_cookie, test_state, unique_email};
+use common::{body_json, callback_after_flow_expiry, get, post, session_cookie, test_state, unique_email};
 
 const APP: &str = "https://token.fixture.test";
 const ISSUER: &str = "https://login.fixture.test/realms/craft";
@@ -41,6 +42,13 @@ const MCP_CHALLENGE: &str = "fixture-s256-challenge";
 
 fn handle(number: u8) -> String {
   URL_SAFE_NO_PAD.encode([number; 32])
+}
+
+fn flow_digest(state: &str) -> hmac::Tag {
+  let root = hmac::Key::new(hmac::HMAC_SHA256, SESSION_SECRET.as_bytes());
+  let lookup = hmac::sign(&root, b"tokencraft/craft-identity/lookup/v1");
+  let key = hmac::Key::new(hmac::HMAC_SHA256, lookup.as_ref());
+  hmac::sign(&key, state.as_bytes())
 }
 
 #[derive(Default)]
@@ -231,10 +239,9 @@ async fn listen(router: Router) -> (String, tokio::task::JoinHandle<()>) {
   (base, task)
 }
 
-async fn start_profile(
+async fn begin_profile(
   app: &Router,
   invitation: Option<&str>,
-  destination: &str,
   return_to: Option<&str>,
 ) -> (String, String) {
   let started = app.clone().oneshot(with_origin(post("/v1/auth/craft/start",
@@ -245,6 +252,16 @@ async fn start_profile(
   let authorize = reqwest::Url::parse(data["authorization_url"].as_str().unwrap()).unwrap();
   let state = authorize.query_pairs().find(|(key, _)| key == "state").unwrap().1;
   assert!(authorize.query_pairs().all(|(key, _)| key != "invitation"));
+  (binding, state.into_owned())
+}
+
+async fn start_profile(
+  app: &Router,
+  invitation: Option<&str>,
+  destination: &str,
+  return_to: Option<&str>,
+) -> (String, String) {
+  let (binding, state) = begin_profile(app, invitation, return_to).await;
   let response = app.clone().oneshot(get(&format!("{CALLBACK}?code=synthetic-code&state={state}"), Some(&binding))).await.unwrap();
   let location = response.headers()[header::LOCATION].to_str().unwrap();
   assert!(location.starts_with(destination), "expected {destination}, got {location}");
@@ -281,6 +298,17 @@ async fn provisions_the_invited_profile_once_and_recovers_a_lost_completion() {
   assert_eq!(invited.status(), 200);
   let data = body_json(invited).await;
   let code = data["code"].as_str().unwrap();
+  let (binding, expired_state) = begin_profile(&app, Some(code), Some("/connect")).await;
+  let expired = callback_after_flow_expiry(
+    &pool,
+    "UPDATE craft_identity_browser_flows SET expires_at = clock_timestamp() + interval '2 seconds' WHERE state_digest = $1",
+    "SELECT expires_at FROM craft_identity_browser_flows WHERE state_digest = $1 FOR UPDATE",
+    flow_digest(&expired_state).as_ref(), &app,
+    get(&format!("{CALLBACK}?code=synthetic-code&state={expired_state}"), Some(&binding)),
+  ).await;
+  assert_eq!(fixture.lock().unwrap().finishes, 0, "expired flow reached Bingo");
+  assert_eq!(expired.headers()[header::LOCATION], "/login?craft=failed");
+
   let (cookie, attempt) = start_profile(&app, Some(code), "/login?craft=join", Some("/connect")).await;
   let provision = |origin, confirm| with_origin(post("/v1/auth/craft/provision",
     json!({ "confirmed": confirm, "attempt": attempt }), Some(&cookie)), origin);
@@ -504,11 +532,14 @@ async fn connects_a_passwordless_github_account_only_with_current_provider_owner
 
   let challenge = Arc::new(Mutex::new(String::new()));
   let expected_challenge = challenge.clone();
+  let exchanges = Arc::new(AtomicUsize::new(0));
+  let token_requests = exchanges.clone();
   let email = unique_email();
   let github_email = email.clone();
   let (github, github_task) = listen(Router::new()
     .route("/login/oauth/access_token", route_post(move |Form(form): Form<HashMap<String, String>>| {
       let expected_challenge = expected_challenge.clone();
+      token_requests.fetch_add(1, Ordering::Relaxed);
       async move {
         assert_eq!(form["client_id"], "fixture-github-client");
         assert_eq!(form["client_secret"], "fixture-github-secret");
@@ -586,16 +617,25 @@ async fn connects_a_passwordless_github_account_only_with_current_provider_owner
   assert_eq!(request(get(&wrong, Some(&binding))).await.headers()[header::LOCATION], "/login?craft=failed");
 
   let (binding, state) = begin_github().await;
-  let root = hmac::Key::new(hmac::HMAC_SHA256, SESSION_SECRET.as_bytes());
-  let lookup = hmac::sign(&root, b"tokencraft/craft-identity/lookup/v1");
-  let key = hmac::Key::new(hmac::HMAC_SHA256, lookup.as_ref());
-  let digest = hmac::sign(&key, state.as_bytes());
+  let digest = flow_digest(&state);
   let expired = sqlx::query(
     "UPDATE craft_identity_provider_proofs SET expires_at = now() WHERE provider = 'github' AND state_digest = $1",
   ).bind(digest.as_ref()).execute(&pool).await.unwrap();
   assert_eq!(expired.rows_affected(), 1);
   let expired = format!("{GITHUB_CALLBACK}?state={state}&code=known-subject");
   assert_eq!(request(get(&expired, Some(&binding))).await.headers()[header::LOCATION], "/login?craft=failed");
+
+  let (binding, state) = begin_github().await;
+  let previous_exchanges = exchanges.load(Ordering::Relaxed);
+  let expired = callback_after_flow_expiry(
+    &pool,
+    "UPDATE craft_identity_provider_proofs SET expires_at = clock_timestamp() + interval '2 seconds' WHERE state_digest = $1",
+    "SELECT expires_at FROM craft_identity_provider_proofs WHERE state_digest = $1 FOR UPDATE",
+    flow_digest(&state).as_ref(), &app,
+    get(&format!("{GITHUB_CALLBACK}?state={state}&code=known-subject"), Some(&binding)),
+  ).await;
+  assert_eq!(exchanges.load(Ordering::Relaxed), previous_exchanges, "expired proof reached GitHub");
+  assert_eq!(expired.headers()[header::LOCATION], "/login?craft=failed");
 
   let make_confirmation = async || {
     let (binding, state) = begin_github().await;

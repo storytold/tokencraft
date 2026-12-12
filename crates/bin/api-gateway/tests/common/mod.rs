@@ -55,6 +55,45 @@ pub async fn wait_for_identity_lock(pool: &db::PgPool, blocker: i32) {
   }).await.expect("request should wait for the identity transaction");
 }
 
+pub async fn callback_after_flow_expiry(
+  pool: &db::PgPool,
+  update_expiry: &'static str,
+  lock_flow: &'static str,
+  state_digest: &[u8],
+  app: &Router,
+  request: Request<Body>,
+) -> Response {
+  use tower::ServiceExt;
+
+  // Set the deadline before taking the lock so the callback sees the committed expiry.
+  let expired = sqlx::query(update_expiry)
+    .bind(state_digest)
+    .execute(pool)
+    .await
+    .unwrap();
+  assert_eq!(expired.rows_affected(), 1);
+  let mut lock = pool.begin().await.unwrap();
+  let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+    .fetch_one(&mut *lock)
+    .await
+    .unwrap();
+  let expires_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(lock_flow)
+    .bind(state_digest)
+    .fetch_one(&mut *lock)
+    .await
+    .unwrap();
+
+  let callback = tokio::spawn(app.clone().oneshot(request));
+  wait_for_identity_lock(pool, blocker).await;
+  sqlx::query("SELECT pg_sleep_until($1::timestamptz + interval '25 milliseconds')")
+    .bind(expires_at)
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+  lock.commit().await.unwrap();
+  timeout(Duration::from_secs(5), callback).await.unwrap().unwrap().unwrap()
+}
+
 pub fn unique_email() -> String {
   format!("user-{}@example.com", id_core::mint("t"))
 }
