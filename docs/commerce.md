@@ -18,6 +18,12 @@ For a sub-nano charge, add the optional `managed_wallet_price_usd_per_image` map
 
 For a hosted rehearsal using `scripts/consumer_byok_fixture.mjs`, set `TOKENCRAFT_FIXTURE_SUPPLIER_PORT`, `TOKENCRAFT_FIXTURE_CONNECTED_PORT`, and `TOKENCRAFT_FIXTURE_MANAGED_PORT` to three available loopback ports. Use the connected and managed ports in the connector binding configuration so restarts preserve the origins. With those variables unset, local smoke tests continue to use ephemeral loopback ports.
 
+Managed admissions start paused on a new TokenCraft database. Once the disposable gateway, linked identity, wallet, and fixture connector pass preflight, run the following as the owner of the disposable TokenCraft database. Funding a wallet and enabling the environment variable alone still leave this database control paused.
+
+```sql
+UPDATE public.gateway_credit_admission_control SET paused = false WHERE singleton;
+```
+
 The console shows exact USD wallet prices and balances. It keeps at least two decimal places and trims trailing zeros after that, for example $10.456 and $0.0000000012. Request details include the signed Craft Wallet quote alongside provider cost evidence.
 
 Craft Wallet applies account-wide checkout and balance limits and can pause creation of new job reservations. TokenCraft shows the applicable limit when a top-up is declined and waits for processor confirmation before displaying a closed checkout receipt. When a spending pause or account closure declines a reservation, the worker ends the queued request before provider dispatch. The worker continues settling holds it already obtained. [Wallet admission controls](https://github.com/storytold/craft-service-infrastructure/blob/codex/craft-wallet-usd/craft-wallet/README.md#admission-controls)
