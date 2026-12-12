@@ -17,10 +17,13 @@ const stagingRelease = { source_revision: revision, image: gatewayImage("d".repe
 function report(mode, browserChecks) {
   return { environment: "staging", result: "passed", mode, issuer,
     origins: { tokencraft: origin, artcraft: artCraftOrigin, "craft-hub": "https://hub-staging.craft.ing" },
-    artCraftGatewayRevision: "e".repeat(40), craftHubSourceRevision: "f".repeat(40),
+    artCraftGatewayRevision: "e".repeat(40), artCraftWorkerSourceRevision: "7".repeat(40),
+    artCraftWorkerVersion: "4430bb72-6bba-4fc1-85da-37b407fdba80", craftHubSourceRevision: "f".repeat(40),
     craftHubWorkerVersion: "cbd57497-5eb8-4eed-8130-83b43886bbb3", tokenCraftSourceRevision: revision,
     startedAt: "2026-12-12T16:10:00.000Z", finishedAt: "2026-12-12T16:15:00.000Z", browserVersion: "135.0.7049.10",
-    checks: ["TokenCraft release and Bingo sign-in", ...browserChecks, "TokenCraft release and Bingo sign-in after browser checks"]
+    checks: ["TokenCraft release and Bingo sign-in", ...browserChecks, "TokenCraft release and Bingo sign-in after browser checks",
+      ...(mode === "invitation" ? [] : ["ArtCraft portal and native API on the approved Worker",
+        "ArtCraft portal and native API on the approved Worker after browser checks"])]
       .map(name => ({ name, result: "passed" })),
   };
 }
@@ -64,6 +67,7 @@ test("the first cutover requires passing browser checks from after the verified 
   for (const adjust of [
     (reports) => reports[1].checks.splice(1, 1), (reports) => { reports[2].checks[1].result = "failed"; },
     (reports) => reports[1].checks.push(reports[1].checks[1]),
+    (reports) => reports[0].checks.pop(),
   ]) {
     const reports = rehearsal();
     adjust(reports);
@@ -74,9 +78,14 @@ test("the first cutover requires passing browser checks from after the verified 
 });
 
 test("the authenticated reports cover the same neighboring app releases", () => {
-  const reports = rehearsal();
-  reports[2].craftHubWorkerVersion = "87d75895-6657-4ea2-a4be-78044212a01b";
-  assert.throws(() => verifyCutoverEvidence(stagingRelease, reports, target), /same ArtCraft and Crafting Hub releases/);
+  for (const field of ["artCraftWorkerVersion", "craftHubWorkerVersion"]) {
+    const reports = rehearsal();
+    reports[2][field] = "87d75895-6657-4ea2-a4be-78044212a01b";
+    assert.throws(() => verifyCutoverEvidence(stagingRelease, reports, target), /same ArtCraft and Crafting Hub releases/);
+  }
+  const missing = rehearsal();
+  for (const report of missing) delete report.artCraftWorkerSourceRevision;
+  assert.throws(() => verifyCutoverEvidence(stagingRelease, missing, target), /same ArtCraft and Crafting Hub releases/);
   assert.throws(() => verifyCutoverEvidence({ ...stagingRelease, artcraft_portal: "https://other-staging.craft.ing/auth/craft" },
     rehearsal(), target), /same ArtCraft and Crafting Hub releases/);
 });

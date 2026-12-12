@@ -6,14 +6,20 @@ const revisionPattern = /^[a-f0-9]{40}$/;
 const imagePattern = /^registry\.cloudflare\.com\/[a-f0-9]{32}\/tokencraft-gateway@(sha256:[a-f0-9]{64})$/;
 const workerVersion = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const gatewayChecks = ["TokenCraft release and Bingo sign-in", "TokenCraft release and Bingo sign-in after browser checks"];
+const artCraftWorkerChecks = [
+  "ArtCraft portal and native API on the approved Worker",
+  "ArtCraft portal and native API on the approved Worker after browser checks",
+];
 const browserChecks = {
   handoff: [
+    ...artCraftWorkerChecks,
     "both account consents",
     "same issuer session, original product IDs, and workspace membership",
     "distinct host-only app session cookies",
   ],
   invitation: ["invited TokenCraft profile and workspace after an interrupted response"],
   revocation: [
+    ...artCraftWorkerChecks,
     "original cookies denied after Keycloak session revocation",
     "fresh sign-in restores profile and project access while old cookies stay revoked",
   ],
@@ -68,9 +74,12 @@ export function verifyCutoverEvidence(staging, reports, { revision, image, origi
 
   const handoff = reports.find(report => report.mode === "handoff");
   const revocation = reports.find(report => report.mode === "revocation");
-  if (!revisionPattern.test(handoff.artCraftGatewayRevision ?? "") || !revisionPattern.test(handoff.craftHubSourceRevision ?? "")
-      || !workerVersion.test(handoff.craftHubWorkerVersion ?? "")
-      || ["artCraftGatewayRevision", "craftHubSourceRevision", "craftHubWorkerVersion"]
+  if (!revisionPattern.test(handoff.artCraftGatewayRevision ?? "")
+      || !revisionPattern.test(handoff.artCraftWorkerSourceRevision ?? "")
+      || !revisionPattern.test(handoff.craftHubSourceRevision ?? "")
+      || !workerVersion.test(handoff.artCraftWorkerVersion ?? "") || !workerVersion.test(handoff.craftHubWorkerVersion ?? "")
+      || ["artCraftGatewayRevision", "artCraftWorkerSourceRevision", "artCraftWorkerVersion",
+        "craftHubSourceRevision", "craftHubWorkerVersion"]
         .some(field => handoff[field] !== revocation[field])
       || handoff.origins.artcraft !== artCraft.origin || revocation.origins.artcraft !== artCraft.origin
       || !stagingOrigin(handoff.origins["craft-hub"]) || handoff.origins["craft-hub"] !== revocation.origins["craft-hub"]) {
