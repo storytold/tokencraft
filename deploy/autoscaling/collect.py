@@ -1,7 +1,6 @@
 """Collect TokenCraft replica and PostgreSQL signals into a controller snapshot."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import ipaddress
 import json
@@ -9,22 +8,19 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import time
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from controller import MAX_SAMPLE_AGE, ROLES, cpu_utilization, integer, read_object, save_state
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from http_probe import fetch_probes
 
 BINDING_KINDS = ("local", "connector", "poll", "lookup")
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
-def scrape(url, token):
+def probe_replica(url, token):
     address = urlsplit(url)
     if address.username is not None or address.password is not None or address.fragment or address.query:
         raise ValueError("capacity probe URL cannot contain credentials, query, or fragment")
@@ -33,13 +29,17 @@ def scrape(url, token):
     if address.scheme != "https":
         if address.scheme != "http" or not ipaddress.ip_address(address.hostname).is_loopback:
             raise ValueError("capacity probes require HTTPS or literal loopback HTTP")
-    opener = build_opener(NoRedirect(), ProxyHandler({}))
-    request = Request(url, headers={"Authorization": f"Bearer {token}"})
-    with opener.open(request, timeout=4) as reply:
-        data = reply.read(65537)
-    if len(data) > 65536:
-        raise ValueError("capacity probe response exceeds 64 KiB")
-    return json.loads(data)
+    return url, {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "TokenCraft-Autoscaling/1",
+        "Accept-Encoding": "identity",
+    }, 65536
+
+
+def scrape_replicas(jobs, token):
+    requests = [probe_replica(url, token) for _, url in jobs]
+    responses = fetch_probes(requests, timeout=8, socket_timeout=4)
+    return [json.loads(body) for _, body in responses]
 
 
 def query_database(psql, reserve, bindings):
@@ -61,11 +61,7 @@ def collect(source, token, psql):
         raise ValueError("supply a distinct direct probe URL for every replica")
     if not 1 <= len(jobs) <= 2000:
         raise ValueError("supply between 1 and 2000 replica probe URLs")
-    pool = ThreadPoolExecutor(max_workers=16)
-    try:
-        probes = list(pool.map(lambda job: scrape(job[1], token), jobs, timeout=8))
-    finally:
-        pool.shutdown(cancel_futures=True)
+    probes = scrape_replicas(jobs, token)
     by_role = {role: [] for role in ROLES}
     seen_instances = set()
     for (role, _), probe in zip(jobs, probes):
@@ -136,9 +132,19 @@ def main():
     parser.add_argument("--psql", default="psql")
     args = parser.parse_args()
     token = os.environ.get("TOKENCRAFT_CAPACITY_TOKEN", "")
-    if len(token) != 64 or any(char not in "0123456789abcdefABCDEF" for char in token):
-        parser.error("TOKENCRAFT_CAPACITY_TOKEN must contain 64 hex characters")
-    save_state(args.output, collect(read_object(args.source), token, args.psql))
+    source = {}
+    try:
+        source = read_object(args.source)
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", token):
+            raise ValueError("TOKENCRAFT_CAPACITY_TOKEN must contain 64 hex characters")
+        snapshot = collect(source, token, args.psql)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+        print(f"Autoscaling collection unavailable ({detail})", file=sys.stderr)
+        snapshot = {"available": False}
+        if isinstance(source.get("cell"), str):
+            snapshot["cell"] = source["cell"]
+    save_state(args.output, snapshot)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,31 @@ class CutoverBaselineTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "byte-identical prefix"):
             select(self.repo)
 
+    def test_a_published_ledger_rejects_an_insert_without_a_new_latest_migration(self):
+        self.commit("Install schema 111", migrations=((111, None),))
+        published = self.commit("Publish schema 113", migrations=((113, 111),))
+        self.commit("Insert an older version", migrations=((112, 111),))
+
+        self.assertEqual(select(self.repo)[1:], (111, True))
+        with self.assertRaisesRegex(ValueError, "published revision must contain a byte-identical prefix"):
+            select(self.repo, published_revision=published)
+
+    def test_a_published_baseline_includes_all_pending_changes_in_the_rehearsal(self):
+        published = self.commit("Install schema 111", migrations=((111, None),))
+        intermediate = self.commit("Add first pending migration", migrations=((112, None),))
+        self.commit("Add second pending migration", migrations=((113, 112),))
+        self.assertEqual(select(self.repo), (intermediate, 112, True))
+        self.assertEqual(select(self.repo, published_revision=published), (published, 111, False))
+
+    def test_a_same_schema_release_rehearses_from_the_published_source(self):
+        older = self.commit("Install schema 111", migrations=((111, None),))
+        self.commit("Update schema 112", migrations=((112, 111),))
+        published = self.commit("Deploy a worker improvement on schema 112")
+        self.commit("Prepare the next code-only release")
+
+        self.assertEqual(select(self.repo), (older, 111, True))
+        self.assertEqual(select(self.repo, published_revision=published), (published, 112, True))
+
     def test_a_pending_migration_can_require_the_prior_processes_to_stop(self):
         baseline = self.commit("Install schema 111", migrations=((111, None),))
         self.commit("Install a breaking change", migrations=((112, 112), (113, 111)))

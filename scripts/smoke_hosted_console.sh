@@ -183,10 +183,13 @@ check_separate_origin() {
 
 check_console_asset() {
   local path=$1 expected=$2 accept content_type observed
-  local body="$probe_work/${path##*/}" headers="$probe_work/${path##*/}.headers"
+  local body="$probe_work/${path//\//_}" headers="$probe_work/${path//\//_}.headers"
   case "$path" in
     *.css) accept=text/css; content_type=text/css ;;
     *.js) accept='text/javascript, application/javascript'; content_type=javascript ;;
+    *.woff2) accept=font/woff2; content_type=font/woff2 ;;
+    *.webp) accept=image/webp; content_type=image/webp ;;
+    *.svg) accept=image/svg+xml; content_type=image/svg+xml ;;
   esac
   if ! request "$accept" --fail --max-filesize 8388608 --output "$body" --dump-header "$headers" -- "$console/$path" ||
     ! check_headers 200 "" "" "$content_type" <"$headers" ||
@@ -221,7 +224,7 @@ check_console_assets() {
   if (( pending )); then
     wait_for_assets "${pids[@]}" || return 1
   fi
-  printf 'PASS console compiled JavaScript and CSS digests\n'
+  printf 'PASS console static asset digests and media types\n'
 }
 
 check_console_release() {
@@ -253,11 +256,11 @@ check_console_release() {
   fi
   if ! jq -er '
     .assets_sha256 | select(type == "object" and length > 0 and length <= 512) | to_entries
-    | select(all(.[]; (.key | test("\\Aassets/[A-Za-z0-9_.-]+\\.(js|css)\\z"))
+    | select(all(.[]; (.key | test("\\A(assets/[A-Za-z0-9_.-]+\\.(js|css|woff2)|brand/tokencraft-[A-Za-z0-9-]+\\.(webp|svg))\\z"))
         and (.value | if type == "string" then test("\\A[0-9a-f]{64}\\z") else false end)))
     | .[] | [.key, .value] | @tsv
   ' <"$probe_body" >"$probe_work/assets.tsv"; then
-    printf 'FAIL console /release.json must list valid JavaScript and CSS asset digests\n' >&2
+    printf 'FAIL console /release.json must list valid static asset digests\n' >&2
     return 1
   fi
   printf 'PASS console /release.json\n'

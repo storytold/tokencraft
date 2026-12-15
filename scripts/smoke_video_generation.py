@@ -6,9 +6,10 @@ from datetime import date, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
-from struct import pack
+from struct import pack, pack_into, unpack_from
 from tempfile import TemporaryDirectory
 
+from smoke_authenticated_gateway import Gateway, origin, run_capped_media
 from smoke_cell_faults import Connector, ConnectorHandler, PIXELS, eventually, serve
 from smoke_workflow_contract import HOST, assert_private_response, call, command, postgres_bin, ready, rehearse, service
 
@@ -17,9 +18,14 @@ def box(kind, body):
     return pack(">I", 8 + len(body)) + kind + body
 
 
-# Synthetic ISO BMFF metadata for the gateway duration, dimension and digest checks.
-# The fixture contains no playable video or downloaded media.
-MP4 = (
+MP4 = (Path(__file__).parent / "fixtures/video_outputs/solid-540p.mp4").read_bytes()
+FRAGMENTED_MP4 = (Path(__file__).parent / "fixtures/video_outputs/fragmented-540p.mp4").read_bytes()
+FRAGMENTED_PROMPT = "Synthetic fragmented video with audio"
+FRAGMENTED_UNKNOWN_DURATION_PROMPT = "Synthetic fragmented video with no movie duration"
+FRAGMENTED_SAMPLE_DURATION_MS = 5064  # The muxer extends the first video frame by 64 ms for AAC priming.
+
+# The old positive fixture supplies plausible metadata but no indexed video samples.
+HEADER_ONLY_MP4 = (
     box(b"ftyp", b"isom" + bytes(4))
     + box(b"moov",
           box(b"mvhd", bytes(12) + pack(">II", 1000, 5000))
@@ -27,6 +33,58 @@ MP4 = (
                 + box(b"mdia", box(b"hdlr", bytes(8) + b"vide"))))
     + box(b"mdat", b"synthetic")
 )
+
+# Keep the container lengths consistent while truncating an indexed sample.
+MDAT_START = MP4.index(b"mdat") - 4
+assert int.from_bytes(MP4[MDAT_START:MDAT_START + 4], "big") == len(MP4) - MDAT_START
+TRUNCATED_MP4 = MP4[:MDAT_START] + box(b"mdat", MP4[MDAT_START + 8:-1])
+
+
+def bad_last_run():
+    # Keep earlier fragments intact and leave only one byte for the last video run.
+    clip = bytearray(FRAGMENTED_MP4)
+    fragment = clip.rindex(b"moof") - 4
+    video_run = clip.index(b"trun", fragment) + 4
+    assert unpack_from(">I", clip, video_run)[0] & 1  # data-offset-present
+    mdat = fragment + unpack_from(">I", clip, fragment)[0]
+    mdat_length, kind = unpack_from(">I4s", clip, mdat)
+    assert kind == b"mdat"
+    pack_into(">i", clip, video_run + 8, mdat - fragment + mdat_length - 1)
+    return bytes(clip)
+
+
+def short_sample_timeline():
+    clip = bytearray(MP4)
+    timestamps = clip.index(b"stts") + 4
+    assert unpack_from(">I", clip, timestamps + 4)[0] == 1
+    sample_delta = unpack_from(">I", clip, timestamps + 12)[0]
+    assert sample_delta >= 5
+    pack_into(">I", clip, timestamps + 12, sample_delta // 5)
+    return bytes(clip)
+
+
+def zero_movie_duration():
+    clip = bytearray(FRAGMENTED_MP4)
+    movie_header = clip.index(b"mvhd") + 4
+    assert clip[movie_header] == 0
+    pack_into(">I", clip, movie_header + 16, 0)
+    return bytes(clip)
+
+
+FRAGMENTED_UNKNOWN_DURATION_MP4 = zero_movie_duration()
+INVALID_OUTPUTS = {
+    "Synthetic invalid artifact": b"invalid clip",
+    "Synthetic video without indexed frames": HEADER_ONLY_MP4,
+    "Synthetic video with a truncated frame": TRUNCATED_MP4,
+    "Synthetic fragmented video with an incomplete last run": bad_last_run(),
+    "Synthetic fragmented video missing its final fragment": FRAGMENTED_MP4[:FRAGMENTED_MP4.rindex(b"moof") - 4],
+    "Synthetic indexed video with a short sample timeline": short_sample_timeline(),
+}
+VIDEO_OUTPUTS = {
+    **INVALID_OUTPUTS,
+    FRAGMENTED_PROMPT: FRAGMENTED_MP4,
+    FRAGMENTED_UNKNOWN_DURATION_PROMPT: FRAGMENTED_UNKNOWN_DURATION_MP4,
+}
 
 
 class VideoConnector(ConnectorHandler):
@@ -48,8 +106,8 @@ class VideoConnector(ConnectorHandler):
     def do_GET(self):
         if self.path.endswith("/artifacts/0") and self.authorized():
             request = self.path.split("/")[3]
-            data = b"invalid clip" if self.server.inputs[request]["prompt"] == "Synthetic invalid artifact" else MP4
-            return self.reply(200, data, "video/mp4")
+            prompt = self.server.inputs[request]["prompt"]
+            return self.reply(200, VIDEO_OUTPUTS.get(prompt, MP4), "video/mp4")
         return super().do_GET()
 
 
@@ -128,7 +186,7 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
                 return call(port, path, expected, method="POST", body=payload,
                             headers={**headers, "Idempotency-Key": key})
 
-            def output(receipt, headers=auth):
+            def output(receipt, headers=auth, expected=MP4, duration_ms=5000):
                 def success():
                     value, _ = call(port, receipt["video_url"], 200, headers=headers)
                     assert value["status"] in ("queued", "running", "succeeded"), value
@@ -138,10 +196,10 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
                 video = value["video"]
                 raw, response = call(port, video["url"], 200, headers=headers)
                 assert_private_response(response)
-                assert video["width"] == 960 and video["height"] == 540 and video["duration_ms"] == 5000
+                assert video["width"] == 960 and video["height"] == 540 and video["duration_ms"] == duration_ms, video
                 assert video["content_type"] == response.get_content_type() == "video/mp4"
-                assert video["artifact"] == {"slot": 0, "sha256": sha256(MP4).hexdigest(), "byte_length": len(MP4)}
-                assert raw == MP4 and response["X-TokenCraft-Content-Sha256"] == video["artifact"]["sha256"]
+                assert video["artifact"] == {"slot": 0, "sha256": sha256(expected).hexdigest(), "byte_length": len(expected)}
+                assert raw == expected and response["X-TokenCraft-Content-Sha256"] == video["artifact"]["sha256"]
                 assert value["content_status"] == "available" and value["expires_at"]
                 assert value["estimated_usd_nanos"] == "500" and "provider_reported_usd_nanos" not in value
                 assert value["provider_charge"]["unit"] == "credit" and value["provider_charge"]["quantity"] == "1.25"
@@ -201,15 +259,22 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             legacy_receipt, _ = submit(dict(legacy, task="text_to_video", operation={"kind": "text_to_video"}),
                                        "single-video-route", path="/v1/video")
             assert output(dict(legacy_receipt, video_url=f"{root}/{legacy_receipt['id']}"))["operation"] == "text_to_video"
-            failed, _ = submit(dict(body, prompt="Synthetic invalid artifact"), "video-invalid-artifact")
+            failed_ids = []
+            for index, prompt in enumerate(INVALID_OUTPUTS):
+                failed, _ = submit(dict(body, prompt=prompt), f"video-invalid-artifact-{index}")
+                failed_ids.insert(0, failed["id"])
 
-            def failed_job():
-                value, _ = call(port, failed["video_url"], 200, headers=auth)
-                return value if value["status"] == "failed" else None
+                def failed_job():
+                    value, _ = call(port, failed["video_url"], 200, headers=auth)
+                    assert value["status"] != "succeeded", (prompt, value)
+                    return value if value["status"] == "failed" else None
 
-            eventually(failed_job, "invalid video failure")
-            invalid, retry = call(port, f"{root}/{failed['id']}/content", 409, headers=auth)
-            assert invalid["error"]["code"] == "video_result_unavailable" and retry["Retry-After"] is None
+                eventually(failed_job, "invalid video failure")
+                record, _ = call(port, f"/v1/requests/{failed['id']}", 200, headers=auth)
+                assert record["upstream"]["error_code"] == "provider_artifact_invalid"
+                assert record["upstream"]["provider_charge"]["quantity"] == "1.25"
+                invalid, retry = call(port, f"{root}/{failed['id']}/content", 409, headers=auth)
+                assert invalid["error"]["code"] == "video_result_unavailable" and retry["Retry-After"] is None
             chat, _ = call(port, "/v1/chat/completions", 200, method="POST", headers={
                 **auth, "Idempotency-Key": "unrelated-chat-video-history",
             }, body={"model": "fixture-chat", "messages": [{"role": "user", "content": "Synthetic other workload"}]})
@@ -218,7 +283,7 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             history, response = call(port, root, 200, headers=auth)
             assert_private_response(response)
             assert [item["id"] for item in history["videos"]] == [
-                failed["id"], legacy_receipt["id"], animated["id"], req_id,
+                *failed_ids, legacy_receipt["id"], animated["id"], req_id,
             ]
             text_job = history["videos"][-1]
             assert text_job["operation"] == "text_to_video" and text_job["duration_seconds"] == 5
@@ -229,7 +294,7 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             filtered, _ = call(port, root + "?model=studio-frame&status=succeeded", 200, headers=auth)
             assert [item["id"] for item in filtered["videos"]] == [animated["id"]]
             errors, _ = call(port, root + "?status=failed", 200, headers=auth)
-            assert [item["id"] for item in errors["videos"]] == [failed["id"]]
+            assert [item["id"] for item in errors["videos"]] == failed_ids
             old = date(2000, 1, 1)
             for query, headers in [
                 (f"?from={old.isoformat()}&to={(old + timedelta(days=1)).isoformat()}", auth),
@@ -272,6 +337,18 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             page2, _ = call(port, root + "?status=canceled&after=" + page1["next_after"], 200, headers=auth)
             assert len(page2["videos"]) == 1 and page2["next_after"] is None
             assert page2["videos"][0]["id"] not in {item["id"] for item in page1["videos"]}
+
+            smoke_scopes = ("requests:submit", "requests:read", "usage:read")
+            smoke_key = credential("video-release-smoke", smoke_scopes)["Authorization"].removeprefix("Bearer ")
+            smoke = Gateway(origin(f"http://{HOST}:{port}"), smoke_key, None, private_api=True)
+            sends_before = sum(connector.jobs.values())
+            smoke_id = run_capped_media(smoke, smoke, "video-release-smoke", "studio-video", 750)
+            assert connector.jobs[smoke_id] == 1 and sum(connector.jobs.values()) == sends_before + 1
+            fragmented, _ = submit(dict(body, prompt=FRAGMENTED_PROMPT), "fragmented-video")
+            output(fragmented, expected=FRAGMENTED_MP4)
+            unknown_duration, _ = submit(dict(body, prompt=FRAGMENTED_UNKNOWN_DURATION_PROMPT), "fragmented-unknown-duration")
+            output(unknown_duration, expected=FRAGMENTED_UNKNOWN_DURATION_MP4, duration_ms=FRAGMENTED_SAMPLE_DURATION_MS)
+            print("PASS incomplete video timelines rejected and full fragmented MP4 downloaded with and without a movie duration")
             print("PASS scoped video discovery, signed quotes, async replay, frame isolation, verified MP4 and expiry")
             print("PASS mixed-source video history, model/status/UTC filters, client/project isolation and native cursor pagination")
 

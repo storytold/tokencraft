@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from urllib.parse import urlencode, urlsplit
 
+from postgres_tools import hold_database_locks
 from smoke_cell_faults import eventually, serve
 from smoke_workflow_contract import HOST, call, command, loopback_port, postgres_bin, ready, rehearse, service
 
@@ -108,7 +109,7 @@ def verify(gateway, directory, settings, session, account, project):
         request = enqueue()
         original, worker_port = worker("preempted-webhook-worker")
         delivery, body, release = receive(request)
-        worker("replacement-webhook-worker")
+        successor, _ = worker("replacement-webhook-worker")
         stop(original, worker_port)
         expire(delivery)
         claimed, received, replacement = receive(request)
@@ -123,6 +124,57 @@ def verify(gateway, directory, settings, session, account, project):
         assert [item["outcome"] for item in detail(delivery)["attempts"]] == ["delivered", "lease_expired"]
         assert receiver.receipts.empty()
         print("PASS webhook shutdown recorded an unreplaced acknowledgement and fenced a superseded attempt")
+        successor.terminate()
+        assert successor.wait(timeout=4) == 0
+
+        psql = [postgres_bin() / "psql", "-XAtqw", "-v", "ON_ERROR_STOP=1"]
+
+        def hold_delivery(delivery):
+            return hold_database_locks(
+                [*psql, "-v", f"delivery={delivery}"], directory, pg_env,
+                "UPDATE gateway_webhook_deliveries SET available_at = available_at WHERE id = :'delivery';",
+            )
+
+        def write_waiting():
+            return command(*psql, "-c", """SELECT EXISTS (
+                SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+                AND query LIKE 'UPDATE gateway_webhook_deliveries%'
+                AND query LIKE '%SET state = CASE WHEN%'
+            )""", cwd=directory, env=pg_env) == "t"
+
+        request = enqueue()
+        blocked, worker_port = worker("webhook-locked-result")
+        delivery, body, release = receive(request)
+        with hold_delivery(delivery):
+            release.set()
+            eventually(write_waiting, "webhook acknowledgement waiting on a delivery row", timeout=3)
+            stop(blocked, worker_port)
+            assert blocked.wait(timeout=4) == 0, "locked webhook acknowledgement held the worker drain"
+        assert detail(delivery)["delivery"]["state"] == "sending"
+        expire(delivery)
+        live, live_port = worker("webhook-retry-locked-result")
+        claimed, received, release = receive(request)
+        assert (claimed, received) == (delivery, body)
+        release.set()
+        eventually(lambda: detail(delivery)["delivery"]["state"] == "delivered", "retry of the locked acknowledgement")
+        assert [item["outcome"] for item in detail(delivery)["attempts"]] == ["delivered", "lease_expired"]
+        print("PASS a locked acknowledgement allowed shutdown and a replacement retried the same event")
+
+        request = enqueue()
+        delivery, body, release = receive(request)
+        with hold_delivery(delivery):
+            release.set()
+            eventually(write_waiting, "live worker waiting on an acknowledgement", timeout=3)
+            eventually(lambda: not write_waiting(), "PostgreSQL to time out the blocked outcome write", timeout=8)
+            assert live.poll() is None and ready(live_port)
+            assert detail(delivery)["delivery"]["state"] == "sending"
+        expire(delivery)
+        claimed, received, release = receive(request)
+        assert (claimed, received) == (delivery, body)
+        release.set()
+        eventually(lambda: detail(delivery)["delivery"]["state"] == "delivered", "retry by the live worker")
+        assert [item["outcome"] for item in detail(delivery)["attempts"]] == ["delivered", "lease_expired"]
+        print("PASS PostgreSQL timed out a held write and the live worker recovered the delivery")
 
 
 if __name__ == "__main__":

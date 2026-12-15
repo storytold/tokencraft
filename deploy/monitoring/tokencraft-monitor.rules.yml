@@ -2,14 +2,25 @@ groups:
   - name: tokencraft-operations
     rules:
       - alert: TokenCraftOperationsCollectorUnavailable
-        expr: up{job="tokencraft-operations"} == 0 or tokencraft_monitor_up{job="tokencraft-operations"} == 0
+        expr: |
+          up{job="tokencraft-operations"} == 0
+          or tokencraft_monitor_up{job="tokencraft-operations"} == 0
+          or (up{job="tokencraft-operations"} == 1 unless tokencraft_monitor_up{job="tokencraft-operations"})
+          or absent(up{job="tokencraft-operations"})
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "TokenCraft Operations is unreachable or its sample is stale"
+          summary: "TokenCraft Operations is unreachable, missing health telemetry, or its sample is stale"
       - alert: TokenCraftOperationsIncident
-        expr: tokencraft_monitor_incident_open{job="tokencraft-operations"} == 1
+        expr: |
+          tokencraft_monitor_incident_open{job="tokencraft-operations"} == 1
+          or (
+            last_over_time(tokencraft_monitor_incident_open{job="tokencraft-operations"}[15m]) == 1
+            unless ignoring (rule, subject) (
+              up{job="tokencraft-operations"} == 1 and tokencraft_monitor_up{job="tokencraft-operations"}
+            )
+          )
         labels:
           severity: warning
         annotations:

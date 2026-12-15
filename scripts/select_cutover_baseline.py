@@ -1,4 +1,4 @@
-"""Select a parent of the latest migration with the candidate's exact ledger prefix."""
+"""Select a release baseline with the candidate's exact migration ledger prefix."""
 
 import argparse
 from dataclasses import dataclass
@@ -56,12 +56,31 @@ def expected_overlap(repo, revision, pending, baseline):
     return compatible
 
 
-def select(repo, *, deepen=False):
+def ledger_prefix(candidate, schema):
+    return {version: migration for version, migration in candidate.items() if version <= schema}
+
+
+def select(repo, *, deepen=False, published_revision=None):
     revision = git(repo, "rev-parse", "HEAD")
     candidate = migrations(repo, revision)
     if not candidate:
         raise ValueError("The candidate has no database migrations")
     latest = max(candidate)
+    if published_revision:
+        if not re.fullmatch(r"[0-9a-f]{40}", published_revision):
+            raise ValueError("The published revision must be a full Git commit SHA")
+        available = subprocess.run(
+            ["git", "cat-file", "-e", published_revision + "^{commit}"], cwd=repo, capture_output=True,
+        ).returncode == 0
+        if not available and deepen:
+            git(repo, "fetch", "--no-tags", "--filter=blob:none", "--depth=1", "origin", published_revision)
+        published = migrations(repo, published_revision)
+        schema = max(published, default=0)
+        if schema == 0 or published != ledger_prefix(candidate, schema):
+            raise ValueError("The published revision must contain a byte-identical prefix of the candidate migrations")
+        pending = {v: p for v, p in candidate.items() if v > schema}
+        return published_revision, schema, expected_overlap(repo, revision, pending, schema)
+
     while True:
         introduced = git(repo, "log", "--first-parent", "--diff-merges=first-parent", "--diff-filter=A", "--no-renames", "--no-patch",
                          "-1", "--format=%H", revision, "--", candidate[latest].path)
@@ -72,8 +91,7 @@ def select(repo, *, deepen=False):
             for baseline_revision in parents:
                 baseline = migrations(repo, baseline_revision)
                 schema = max(baseline, default=0)
-                prefix = {v: migration for v, migration in candidate.items() if v <= schema}
-                if 0 < schema < latest and baseline == prefix:
+                if 0 < schema < latest and baseline == ledger_prefix(candidate, schema):
                     pending = {v: p for v, p in candidate.items() if v > schema}
                     return baseline_revision, schema, expected_overlap(repo, revision, pending, schema)
             if parents:
@@ -93,9 +111,10 @@ def select(repo, *, deepen=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deepen", action="store_true", help="Fetch more of the candidate's history when needed")
+    parser.add_argument("--published-revision", help="Full SHA of the destination branch before the candidate")
     args = parser.parse_args()
     try:
-        revision, schema, overlap = select(Path.cwd(), deepen=args.deepen)
+        revision, schema, overlap = select(Path.cwd(), deepen=args.deepen, published_revision=args.published_revision)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(f"revision={revision}\nschema={schema}\noverlap={str(overlap).lower()}")

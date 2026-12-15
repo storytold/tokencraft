@@ -32,6 +32,20 @@ function storageCraftRuntime(env) {
   };
 }
 
+function managedStorageRuntime(env) {
+  const origin = env.TOKENCRAFT_MANAGED_STORAGE_ORIGIN;
+  if (!origin) return {};
+  const secret = env.TOKENCRAFT_MANAGED_STORAGE_SECRET;
+  if (!secret) throw new Error("StorageCraft managed storage secret is missing");
+  return {
+    TOKENCRAFT_MANAGED_STORAGE_ORIGIN: origin,
+    TOKENCRAFT_MANAGED_STORAGE_SECRET: secret,
+    ...(env.TOKENCRAFT_MANAGED_STORAGE_WRITES && {
+      TOKENCRAFT_MANAGED_STORAGE_WRITES: env.TOKENCRAFT_MANAGED_STORAGE_WRITES,
+    }),
+  };
+}
+
 function stripeRuntime(env) {
   if (!stagesStripeCheckout(env.TOKENCRAFT_STRIPE_CHECKOUT)) return {};
   const secrets = {};
@@ -82,6 +96,7 @@ export function gatewayRuntime(env) {
       }),
       ...stripeRuntime(env),
       ...storageCraftRuntime(env),
+      ...managedStorageRuntime(env),
       ...(env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS === "true" && {
         TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: "true",
       }),
@@ -100,15 +115,23 @@ export function gatewayRuntime(env) {
   };
 }
 
-const names = new WeakMap();
+const deployments = new WeakMap();
 
-export function gatewayName(env) {
+export function gatewayDeployment(env) {
   // Bindings are immutable within a Worker version. Share cold computation within an isolate.
-  if (!names.has(env)) names.set(env, nameForRuntime(env));
-  return names.get(env);
+  if (!deployments.has(env)) deployments.set(env, deploymentForRuntime(env));
+  return deployments.get(env);
 }
 
-async function nameForRuntime(env) {
+export async function gatewayName(env) {
+  return (await gatewayDeployment(env)).name;
+}
+
+function hex(bytes) {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function deploymentForRuntime(env) {
   const runtime = gatewayRuntime(env);
   if (!env.TOKENCRAFT_GATEWAY_IMAGE || !env.SOURCE_REVISION) {
     throw new Error("TokenCraft gateway release identity is missing");
@@ -117,10 +140,14 @@ async function nameForRuntime(env) {
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", encoder.encode(env.SESSION_SECRET),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  if (runtime.usesConnectors || stagesStripeCheckout(env.TOKENCRAFT_STRIPE_CHECKOUT)) {
+    const probe = encoder.encode(JSON.stringify(["tokencraft/cloudflare-capacity/v1", env.CONSOLE_ORIGIN]));
+    const token = await crypto.subtle.sign("HMAC", key, probe);
+    runtime.processEnv.TOKENCRAFT_CAPACITY_TOKEN = hex(new Uint8Array(token));
+  }
   const identity = encoder.encode(JSON.stringify([
     "tokencraft/cloudflare-gateway/v1", env.SOURCE_REVISION, env.TOKENCRAFT_GATEWAY_IMAGE, runtime,
   ]));
   const signature = await crypto.subtle.sign("HMAC", key, identity);
-  const digest = Array.from(new Uint8Array(signature, 0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `gateway-${digest}`;
+  return { ...runtime, name: `gateway-${hex(new Uint8Array(signature, 0, 16))}` };
 }

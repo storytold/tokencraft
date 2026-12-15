@@ -23,6 +23,7 @@
 !SECURITY.md
 !catalog/artcraft-v1.json
 !contracts/openapi.json
+!deploy/http_probe.py
 !deploy/autoscaling/collect.py
 !deploy/autoscaling/controller.py
 !deploy/autoscaling/signals.sql
@@ -225,6 +226,7 @@
 !deploy/container/Dockerfile
 !deploy/container/run-demo.sh
 !deploy/container/provider-pilot.mjs
+!deploy/container/provider-supervisor.mjs
 !deploy/cloudflare/artcraft-inference.json
 !deploy/cloudflare/provider-pilot.json
 !scripts/native_package.py
@@ -235,6 +237,7 @@
 
 # Local metadata, state, dependencies, and credentials
 **/.git
+**/._*
 **/.env*
 **/.tokencraft*
 **/target

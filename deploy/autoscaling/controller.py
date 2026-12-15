@@ -121,8 +121,9 @@ def decide(config, snapshot, previous, now):
     validate_config(config)
     if previous and previous.get("cell") != config["cell"]:
         raise ValueError("controller state belongs to another cell")
+    prior_at = previous.get("last_observed_at")
     state = {
-        "cell": config["cell"], "last_observed_at": None, "last_action_at": previous.get("last_action_at"),
+        "cell": config["cell"], "last_observed_at": prior_at, "last_action_at": previous.get("last_action_at"),
         "last_scaled_role": previous.get("last_scaled_role"), "database_primary": False,
         "admissions_paused": None, "roles": {},
     }
@@ -130,32 +131,39 @@ def decide(config, snapshot, previous, now):
     def hold(reason):
         return {"decision": "hold", "reason": reason}, state
 
-    sampled_at = snapshot["observed_at"]
+    if snapshot.get("available") is False:
+        if snapshot.get("cell", config["cell"]) != config["cell"]:
+            raise ValueError("snapshot belongs to another cell")
+        return hold("autoscaling observations are unavailable")
+    if not isinstance(snapshot.get("cell"), str):
+        return hold("autoscaling observations are incomplete")
     if snapshot["cell"] != config["cell"]:
         raise ValueError("snapshot belongs to another cell")
+    sampled_at = snapshot.get("observed_at")
     if not fresh(sampled_at, now):
         return hold("snapshot is stale or has an invalid timestamp")
-    database = snapshot["database"]
-    prior_at = previous.get("last_observed_at")
+    database = snapshot.get("database")
+    if not isinstance(database, Mapping):
+        return hold("database observation is unavailable")
     if database.get("primary") is not True:
         state["last_observed_at"] = max(sampled_at, prior_at) if prior_at is not None else sampled_at
         return hold("autoscaling requires a sample from the cell's primary database")
+    if prior_at is not None and sampled_at < prior_at:
+        return {"decision": "hold", "reason": "waiting for a fresh snapshot"}, previous
+    repeated = sampled_at == prior_at
     paused = database.get("admissions_paused")
     if type(paused) is not bool:
         paused = None
-    if prior_at is not None and sampled_at <= prior_at:
-        # A newer database read can share the same oldest contributing timestamp.
-        if sampled_at == prior_at and paused is not False:
-            previous = {**previous, "admissions_paused": paused}
-        return {"decision": "hold", "reason": "waiting for a fresh snapshot"}, previous
     state["last_observed_at"] = sampled_at
     state["database_primary"] = True
     state["admissions_paused"] = paused
-    if database["healthy"] is not True:
+    if database.get("healthy") is not True:
         return hold("database health guard is closed")
-    free_connections = integer(database["additional_connections"], "database.additional_connections")
     try:
+        free_connections = integer(database["additional_connections"], "database.additional_connections")
         pressure = signals(snapshot, paused is False)
+    except (KeyError, TypeError):
+        return hold("autoscaling observations are incomplete")
     except ValueError as error:
         return hold(str(error))
     reserved = sum(snapshot[role]["desired"] for role in ROLES) * config["connections_per_replica"]
@@ -172,8 +180,14 @@ def decide(config, snapshot, previous, now):
         history = previous.get("roles", {}).get(role, {}) if continuity else {}
         if history.get("desired") != count or history.get("replica_set") != replica_set:
             history = {}
-        high_since = history.get("high_since", sampled_at) if high else None
+        high_since = history.get("high_since") if high else None
         low_since = history.get("low_since") if low and previous.get("admissions_paused") is False else None
+        if repeated:
+            # A newer probe can share an older input's timestamp. It can
+            # invalidate pressure, but it cannot start a window or act again.
+            if history:
+                state["roles"][role] = {**history, "high_since": high_since, "low_since": low_since}
+            continue
         if high and high_since is None:
             high_since = sampled_at
         if low and low_since is None:
@@ -187,6 +201,8 @@ def decide(config, snapshot, previous, now):
         if low and settings.get("allow_scale_in", False) and role == "api" and count > settings["min"]:
             if sampled_at - low_since >= DOWN_WINDOW and elapsed >= DOWN_COOLDOWN:
                 actions.append((1, low_since, False, role, count - 1, "sustained low API CPU and no active SSE readers"))
+    if repeated:
+        return hold("waiting for a fresh snapshot")
     if not actions:
         if remaining < config["connections_per_replica"]:
             return {"decision": "hold", "reason": "database connection headroom is below one replica"}, state
@@ -252,8 +268,8 @@ def apply_scale(kubectl, config, decision, *, psql="psql"):
     with gate as hold_reason:
         if hold_reason:
             return hold_reason
-        if scale_in and not fresh(decision.get("observed_at"), time.time()):
-            return "API scale-in observation expired before actuation"
+        if not fresh(decision.get("observed_at"), time.time()):
+            return "replica observation expired before actuation"
         subprocess.run([
             kubectl, f"--context={config['context']}", f"--namespace={config['namespace']}",
             "--request-timeout=10s", "scale", f"deployment/{decision['deployment']}",
@@ -295,13 +311,21 @@ def main():
     with args.state.with_suffix(args.state.suffix + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = read_object(args.state) if args.state.exists() else {}
-        decision, state = decide(config, read_object(args.snapshot), previous, time.time())
+        try:
+            snapshot = read_object(args.snapshot)
+        except (OSError, ValueError):
+            snapshot = {"available": False}
+        decision, state = decide(config, snapshot, previous, time.time())
         applied = False
         if args.apply and decision["decision"] == "scale":
             hold_reason = apply_scale(args.kubectl, config, decision, psql=args.psql)
             if hold_reason:
-                state["admissions_paused"] = None
-                state["roles"]["api"]["low_since"] = None
+                role = decision["role"]
+                if decision["replicas"] < decision["expected"]:
+                    state["admissions_paused"] = None
+                    state["roles"][role]["low_since"] = None
+                else:
+                    state["roles"][role]["high_since"] = None
                 decision = {"decision": "hold", "reason": hold_reason}
             else:
                 state["last_action_at"] = time.time()

@@ -4,6 +4,22 @@ use super::cooldowns;
 
 pub(super) const MAX_ATTEMPTS: i32 = 6;
 const CLAIM_LOOKAHEAD: i64 = 8;
+const LOCK_TIMEOUT_MS: i32 = 6_000;
+const STATEMENT_TIMEOUT_MS: i32 = 8_000;
+
+async fn begin_attempt_write(pool: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+    // Keep a tighter server or operator deadline when one is already set.
+    sqlx::query!(
+        "SELECT set_config(name, least(max_ms, coalesce(nullif(setting::int, 0), max_ms))::text, true)
+         FROM pg_settings JOIN (VALUES ('lock_timeout', $1::int), ('statement_timeout', $2::int))
+                AS limits(name, max_ms) USING (name)",
+        LOCK_TIMEOUT_MS, STATEMENT_TIMEOUT_MS,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok(tx)
+}
 
 pub struct Claim {
     pub id: String,
@@ -40,7 +56,7 @@ pub async fn claim(
     excluded_destinations: &[String],
     deferred_receivers: &[String],
 ) -> sqlx::Result<ClaimOutcome> {
-    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+    let mut tx = begin_attempt_write(pool).await?;
     // Use a stable cutoff so the due index can skip future retries. Holding the
     // subscription lock through commit orders new leases with revocation and rotation.
     let ready = sqlx::query_file!(
@@ -203,7 +219,7 @@ pub async fn finish(pool: &PgPool, claim: &Claim, result: DeliveryResult) -> sql
     };
     let signed = matches!(outcome, "delivered" | "http_error" | "network_error" | "timeout");
     let retry_delay = delay.filter(|_| claim.tries_in_cycle < MAX_ATTEMPTS);
-    let mut tx = pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+    let mut tx = begin_attempt_write(pool).await?;
     // Expiry allows another claim. The attempt number fences this result only
     // once a replacement claims the delivery or the row becomes terminal.
     let result = sqlx::query!(

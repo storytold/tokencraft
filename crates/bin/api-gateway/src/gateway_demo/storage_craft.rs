@@ -536,6 +536,7 @@ impl Import<'_> {
             }
             let checksum = digest(&bytes);
             let asset = prepare_upload(
+                &self.state.pool,
                 self.runtime,
                 scope,
                 &file.mime,

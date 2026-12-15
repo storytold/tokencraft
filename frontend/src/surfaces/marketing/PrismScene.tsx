@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef } from "react";
-import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { Environment, Lightformer, MeshTransmissionMaterial } from "@react-three/drei";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Canvas, createPortal, useFrame, useThree } from "@react-three/fiber";
+import { Lightformer, MeshTransmissionMaterial } from "@react-three/drei";
 import * as THREE from "three";
 
 /** The rays leaving the prism: the angle each fans out at, and its colour. */
@@ -70,9 +70,10 @@ function scrollProgress(canvas: HTMLElement) {
 /** Moves `from` toward `to` at a pace that does not depend on the frame rate. */
 const approach = (from: number, to: number, step: number) => from + (to - from) * (1 - Math.exp(-step * 4));
 
-function Beam({ color, phase, inbound = false, shared, meshRef }: {
+function Beam({ color, phase, angle = 0, inbound = false, shared, meshRef }: {
   color: string;
   phase: number;
+  angle?: number;
   inbound?: boolean;
   shared: Shared;
   meshRef: (mesh: THREE.Mesh | null) => void;
@@ -86,7 +87,7 @@ function Beam({ color, phase, inbound = false, shared, meshRef }: {
   }), [color, phase, inbound, shared.time]);
 
   return (
-    <mesh ref={meshRef} position-x={-CORNER} scale={[BEAM_LENGTH, inbound ? 0.5 : 0.7, 1]} rotation-z={inbound ? Math.PI : 0}>
+    <mesh ref={meshRef} position-x={-CORNER} scale={[BEAM_LENGTH, inbound ? 0.5 : 0.7, 1]} rotation-z={inbound ? Math.PI : angle}>
       <planeGeometry args={[1, 1]} />
       <shaderMaterial
         uniforms={uniforms}
@@ -119,10 +120,32 @@ function useSolid(build: () => THREE.BufferGeometry) {
   return { geometry, edges };
 }
 
-/** The studio the glass reflects: baked once, never fetched. */
+/** The glass reflects a procedural studio baked into a cube map when the theme changes. */
 function Studio({ light }: { light: boolean }) {
-  return (
-    <Environment resolution={128} frames={1}>
+  const gl = useThree((state) => state.gl);
+  const scene = useThree((state) => state.scene);
+  const [studio] = useState(() => {
+    const target = new THREE.WebGLCubeRenderTarget(128, { type: THREE.HalfFloatType });
+    return { scene: new THREE.Scene(), target, camera: new THREE.CubeCamera(0.1, 1000, target) };
+  });
+
+  useLayoutEffect(() => {
+    const autoClear = gl.autoClear;
+    gl.autoClear = true;
+    try {
+      studio.camera.update(gl, studio.scene);
+    } finally {
+      gl.autoClear = autoClear;
+    }
+    const previous = scene.environment;
+    scene.environment = studio.target.texture;
+    return () => { scene.environment = previous; };
+  }, [gl, scene, studio, light]);
+
+  useEffect(() => () => studio.target.dispose(), [studio]);
+
+  return createPortal(
+    <>
       <Lightformer form="rect" intensity={light ? 3 : 2} position={[0, 6, 1]} rotation-x={Math.PI / 2} scale={[8, 1.5, 1]} />
       <Lightformer form="rect" intensity={2.5} position={[-6, 0, 2]} rotation-y={Math.PI / 2} scale={[1.4, 6, 1]} />
       <Lightformer form="rect" intensity={1.8} color="#2dd4bf" position={[6, 0, 2]} rotation-y={-Math.PI / 2} scale={[1.4, 6, 1]} />
@@ -130,7 +153,8 @@ function Studio({ light }: { light: boolean }) {
       {/* Two panels behind the camera: the faces turned toward the viewer sweep through them as the glass turns. */}
       <Lightformer form="rect" intensity={light ? 1.6 : 1.3} position={[-4, 2.5, 8]} rotation-y={Math.PI} scale={[2.2, 6, 1]} />
       <Lightformer form="rect" intensity={1.1} color="#5eead4" position={[4.5, -2, 8]} rotation-y={Math.PI} scale={[1.6, 5, 1]} />
-    </Environment>
+    </>,
+    studio.scene,
   );
 }
 
@@ -190,6 +214,7 @@ function Scene({ light, running }: SceneProps) {
   }, [running]);
 
   useFrame((_, delta) => {
+    if (!running) return;
     const step = Math.min(delta, 0.1);
     const p = pointer.current;
     p.x = approach(p.x, p.targetX, step);
@@ -212,7 +237,7 @@ function Scene({ light, running }: SceneProps) {
       <group position-x={x}>
         <Beam color="#e6fffa" phase={0.4} inbound shared={shared} meshRef={(mesh) => { inbound.current = mesh; }} />
         {RAYS.map((ray, index) => (
-          <Beam key={ray.color} color={ray.color} phase={index * 0.23} shared={shared} meshRef={(mesh) => { rays.current[index] = mesh; }} />
+          <Beam key={ray.color} color={ray.color} phase={index * 0.23} angle={ray.angle} shared={shared} meshRef={(mesh) => { rays.current[index] = mesh; }} />
         ))}
         <group ref={tilt}>
           <Glass {...prism} light={light} />

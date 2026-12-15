@@ -24,6 +24,9 @@ pub(super) const SHARED_POOL_LIMIT: usize = 8;
 pub(super) static POOL_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(SHARED_POOL_LIMIT)));
 
+#[cfg(test)]
+pub(super) static POOL_SLOTS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(super) struct Access {
     expected: [u8; 32],
     instance_id: String,

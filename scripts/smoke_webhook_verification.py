@@ -15,8 +15,10 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 from time import sleep
 
+from smoke_account_usage import project_fixture_database
 from smoke_cell_faults import eventually, serve
-from smoke_workflow_contract import HOST, assert_private_response, call, loopback_port, provision, ready, rehearse, service, setup_api
+from smoke_workflow_contract import HOST, MONITOR, assert_private_response, call, command, loopback_port, postgres_bin
+from smoke_workflow_contract import provision, ready, rehearse, service, setup_api
 
 
 class Receiver(BaseHTTPRequestHandler):
@@ -45,7 +47,48 @@ def signature(headers, packet, secret):
     return "v1," + b64encode(hmac.digest(b64decode(secret.removeprefix("whsec_")), signed, sha256)).decode()
 
 
-def verify(gateway, directory, settings, session, account, project):
+def install_delivery_monitor(directory, owner):
+    sql, _, _ = project_fixture_database(directory, owner)
+    sql("CREATE ROLE tokencraft_monitor_verification LOGIN")
+    command(postgres_bin() / "psql", "-Xqw", "-d", owner["DATABASE_URL"],
+            "-v", "monitor_role=tokencraft_monitor_verification", "-f", MONITOR / "install.sql",
+            cwd=directory, env=owner)
+    assert sql("""
+        SELECT NOT has_table_privilege('tokencraft_monitor_verification', 'public.gateway_webhook_deliveries', 'SELECT')
+           AND NOT has_table_privilege('tokencraft_monitor_verification', 'public.gateway_projects', 'SELECT')
+    """) == "t"
+    return sql
+
+
+def verify_delivery_queues(sql, port, session, account, project, sibling, outsider, entries):
+    def counts(rows):
+        return {key: sum(row["count"] for row in rows if row["kind"] == key)
+                for key in ("webhook_pending", "webhook_dead")}
+
+    expected = {"webhook_pending": sum(row["state"] in {"pending", "sending"} for row in entries),
+                "webhook_dead": sum(row["state"] == "dead" for row in entries)}
+    for account_id, project_id, wanted in (
+        ("", "", expected), (account, "", expected), (account, project, expected),
+        (account, sibling, {"webhook_pending": 0, "webhook_dead": 0}),
+        (outsider, project, {"webhook_pending": 0, "webhook_dead": 0}),
+    ):
+        observed = counts(json.loads(sql("""
+            BEGIN READ ONLY;
+            SET LOCAL ROLE tokencraft_monitor_verification;
+            SET LOCAL statement_timeout = '2500ms';
+            SELECT tokencraft_monitor.sample('["self_hosted"]', '[]', '{"local":[],"connector":[]}',
+                0, nullif(:'account', ''), nullif(:'project', '')) -> 'delivery_queues';
+            COMMIT
+        """, account=account_id, project=project_id)))
+        if account_id == account:
+            scope = f"?account_id={account}" + (f"&project_id={project_id}" if project_id else "")
+            legacy, _ = call(port, "/v1/operations/queues" + scope, 200, headers=session)
+            assert (observed, counts(legacy["queues"])) == (wanted, wanted), (observed, legacy["queues"], wanted)
+        else:
+            assert observed == wanted, (observed, wanted)
+
+
+def verify(gateway, directory, settings, session, account, project, *, owner):
     query = f"?account_id={account}"
     project_path = f"/v1/projects/{project}"
     subscriptions = project_path + "/webhooks"
@@ -64,7 +107,8 @@ def verify(gateway, directory, settings, session, account, project):
         }
         config = directory / "webhook-verification.json"
         config.write_text(json.dumps(configuration))
-        env = dict(settings, TOKENCRAFT_DEMO_WEBHOOK_CONFIG=str(config), TOKENCRAFT_DEMO_WEBHOOK_KEY=token_hex(32))
+        env = dict(settings, TOKENCRAFT_DEMO_WEBHOOK_CONFIG=str(config), TOKENCRAFT_DEMO_WEBHOOK_KEY=token_hex(32),
+                   TOKENCRAFT_ENABLE_LEGACY_OPERATIONS="true")
         with setup_api(gateway, directory, env) as (port, _):
             def register(name, kind=None, client=None):
                 body = {"name": name, "destination_id": name, "client_ref": client}
@@ -91,7 +135,7 @@ def verify(gateway, directory, settings, session, account, project):
             trace_current = rotate(trace)
             budget = register("budget", "budget", "private-budget-client")
             revoked, rotated, closed, extra = (register(name) for name in ("revoked", "rotated", "closed", "extra"))
-            outsider, _, _ = provision(port)
+            outsider, outsider_account, _ = provision(port)
             post_test(event, 401, scope={})
             post_test(event, 404, scope=outsider)
             other, _ = call(port, "/v1/projects" + query, 201, method="POST", headers=session, body={"name": "Other receiver project"})
@@ -140,6 +184,9 @@ def verify(gateway, directory, settings, session, account, project):
                        and not {"request_id", "workflow_run_id", "budget_alert_id"}.intersection(row)
                        for row in entries)
             call(port, other_project + f"/webhook-deliveries/{event_id}" + query, 404, headers=session)
+            sql = install_delivery_monitor(directory, owner)
+            assert any(row["state"] == "pending" for row in entries)
+            verify_delivery_queues(sql, port, session, account, project, other["id"], outsider_account, entries)
             assert receiver.packets.empty()
             worker_port = loopback_port()
             worker_env = dict(env, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
@@ -159,6 +206,11 @@ def verify(gateway, directory, settings, session, account, project):
                 for path in ("/redrive", "/redrives"):
                     call(port, deliveries + f"/{budget_id}" + path + query, 409, method="POST",
                          headers={**session, "Idempotency-Key": token_hex(24)}, body={"expected_version": 0})
+
+            settled = call(port, deliveries + query, 200, headers=session)[0]["items"]
+            assert any(row["state"] == "dead" for row in settled)
+            verify_delivery_queues(sql, port, session, account, project, other["id"], outsider_account, settled)
+            print("PASS Operations includes pending and dead synthetic webhooks and preserves project scope")
 
             packets = defaultdict(list)
             while not receiver.packets.empty():
@@ -209,4 +261,5 @@ if __name__ == "__main__":
     parser.add_argument("admin", type=Path)
     args = parser.parse_args()
     with TemporaryDirectory(prefix="tokencraft-webhook-verification-") as directory:
-        rehearse(args.gateway.resolve(strict=True), args.admin.resolve(strict=True), Path(directory), verification=verify)
+        rehearse(args.gateway.resolve(strict=True), args.admin.resolve(strict=True), Path(directory),
+                 verification=verify, with_owner=True)

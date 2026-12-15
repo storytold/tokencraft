@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { gatewayName, gatewayRuntime, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
+import { gatewayDeployment, gatewayName, gatewayRuntime, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
 
 const runtime = {
   CONSOLE_ORIGIN: "https://console.example.test",
@@ -24,6 +24,20 @@ test("a console-only release uses the same gateway name with inference enabled",
   const name = await gatewayName(previous);
   assert.match(name, /^gateway-[\da-f]{32}$/);
   assert.equal(await gatewayName(newer), name);
+});
+
+test("the scheduled probe uses a distinct, deployment-scoped capacity token", async () => {
+  const deployment = await gatewayDeployment(runtime);
+  const token = deployment.processEnv.TOKENCRAFT_CAPACITY_TOKEN;
+  assert.match(token, /^[a-f\d]{64}$/);
+  assert.notEqual(token, runtime.SESSION_SECRET);
+  assert.ok(!token.startsWith(deployment.name.slice("gateway-".length)));
+  assert.equal((await gatewayDeployment({ ...runtime })).processEnv.TOKENCRAFT_CAPACITY_TOKEN, token);
+  const rotated = await gatewayDeployment({ ...runtime, SESSION_SECRET: "rotated" });
+  assert.notEqual(rotated.processEnv.TOKENCRAFT_CAPACITY_TOKEN, token);
+  assert.notEqual(rotated.name, deployment.name);
+  const inactive = { ...runtime, TOKENCRAFT_PROVIDER_CATALOG: undefined, TOKENCRAFT_ARTCRAFT_INFERENCE: undefined };
+  assert.equal((await gatewayDeployment(inactive)).processEnv.TOKENCRAFT_CAPACITY_TOKEN, undefined);
 });
 
 test("changes to shipped runtime inputs select a fresh gateway", async () => {
@@ -86,6 +100,21 @@ test("Storage Craft credentials reach the gateway only when the import origin is
     TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET: "fixture-access-secret" };
   assert.equal(gatewayRuntime(access).processEnv.TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET, "fixture-access-secret");
   assert.notEqual(await gatewayName(access), await gatewayName(enabled));
+});
+
+test("managed storage credentials and rollback settings reach the gateway together", () => {
+  const enabled = {
+    ...runtime,
+    TOKENCRAFT_MANAGED_STORAGE_ORIGIN: "https://storage.example.test",
+    TOKENCRAFT_MANAGED_STORAGE_SECRET: "fixture-managed-secret",
+    TOKENCRAFT_MANAGED_STORAGE_WRITES: "0",
+  };
+  const { processEnv } = gatewayRuntime(enabled);
+  assert.equal(processEnv.TOKENCRAFT_MANAGED_STORAGE_ORIGIN, enabled.TOKENCRAFT_MANAGED_STORAGE_ORIGIN);
+  assert.equal(processEnv.TOKENCRAFT_MANAGED_STORAGE_SECRET, enabled.TOKENCRAFT_MANAGED_STORAGE_SECRET);
+  assert.equal(processEnv.TOKENCRAFT_MANAGED_STORAGE_WRITES, "0");
+  assert.throws(() => gatewayRuntime({ ...enabled, TOKENCRAFT_MANAGED_STORAGE_SECRET: undefined }), /managed storage secret/);
+  assert.equal(gatewayRuntime(runtime).processEnv.TOKENCRAFT_MANAGED_STORAGE_ORIGIN, undefined);
 });
 
 test("staged Stripe reaches the gateway with checkout purchases paused", async () => {

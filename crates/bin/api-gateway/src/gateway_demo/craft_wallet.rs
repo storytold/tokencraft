@@ -12,6 +12,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::{task::JoinSet, time::MissedTickBehavior};
 use utoipa::ToSchema;
 
 use super::{access::ScopeQuery, consumer_funding, requests::valid_idempotency_key};
@@ -22,6 +23,7 @@ use crate::{
 };
 
 const PATH: &str = "/v1/billing/craft-wallet";
+const MAX_IN_FLIGHT: usize = 4;
 
 pub(super) const UNITS_PER_NANO_USD: u128 = 10u128.pow(15);
 const UNITS_PER_USD: u128 = 10u128.pow(24);
@@ -437,21 +439,56 @@ pub(super) fn spawn(
     readiness: Arc<super::readiness::Readiness>,
 ) {
     readiness.tasks().spawn(async move {
+        let mut tasks = JoinSet::new();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while readiness.work_tick(&mut tick).await {
-            if let Err(error) = advance(&pool, &wallet).await {
-                tracing::warn!(failure = ?error.downcast_ref::<sqlx::Error>().and_then(sqlx::Error::as_database_error)
-                    .and_then(|error| error.code()), "Craft Wallet job needs reconciliation");
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        'poll: while readiness.work_tick(&mut tick).await {
+            while let Some(result) = tasks.try_join_next() {
+                report_advance_result(result);
             }
+            while tasks.len() < MAX_IN_FLIGHT && readiness.accepts_work() {
+                let Some(result) = readiness
+                    .run_until_shutdown(db_queries::gateway_craft_wallet::claim(&pool))
+                    .await
+                else {
+                    break 'poll;
+                };
+                match result {
+                    Ok(Some(job)) => {
+                        let pool = pool.clone();
+                        let wallet = Arc::clone(&wallet);
+                        tasks.spawn(async move { advance(&pool, &wallet, job).await });
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::warn!(failure = ?error.as_database_error().and_then(|error| error.code()),
+                            "Craft Wallet job claim will be retried");
+                        break;
+                    }
+                }
+            }
+        }
+        while let Some(result) = tasks.join_next().await {
+            report_advance_result(result);
         }
     });
 }
 
-async fn advance(pool: &db::PgPool, wallet: &Settings) -> anyhow::Result<()> {
-    let Some(job) = db_queries::gateway_craft_wallet::claim(pool).await? else {
-        return Ok(());
-    };
+fn report_advance_result(result: Result<anyhow::Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => tracing::warn!(failure = ?error.downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error).and_then(|error| error.code()),
+            "Craft Wallet job needs reconciliation"),
+        Err(_) => tracing::warn!("Craft Wallet task stopped before writing its outcome"),
+    }
+}
+
+async fn advance(
+    pool: &db::PgPool,
+    wallet: &Settings,
+    job: db_queries::gateway_craft_wallet::Job,
+) -> anyhow::Result<()> {
     let state = match job.action.as_str() {
         "reserve" if reserve(wallet, &job).await? => "held",
         "reserve" | "decline" => {
@@ -553,6 +590,7 @@ mod tests {
     use axum::{extract::State, http::StatusCode, routing::post};
     use db_queries::gateway_requests::{DispatchAuthorization, SubmitBindings, begin_provider_submission, claim_provider_run};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
 
     #[test]
     fn craft_wallet_receipt_segments_preserve_legacy_and_opaque_ids() {
@@ -613,7 +651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn craft_wallet_recovers_a_lost_reservation_and_captures_once() {
+    async fn craft_wallet_replays_a_lost_hold_and_drains_independent_jobs() {
         let pool = db::test_fixtures::create_test_pool().await;
         let account = ids::AccountId::generate();
         let user = ids::UserId::generate();
@@ -721,7 +759,7 @@ mod tests {
             http: Client::new(),
         };
 
-        assert!(advance(&pool, &wallet).await.is_err());
+        assert!(advance_next(&pool, &wallet).await.is_err());
         assert!(
             sqlx::query(dispatch)
                 .bind(request.as_str())
@@ -731,7 +769,7 @@ mod tests {
         );
         sqlx::query("UPDATE gateway_craft_wallet_jobs SET retry_after = statement_timestamp() WHERE request_id = $1")
             .bind(request.as_str()).execute(&pool).await.unwrap();
-        advance(&pool, &wallet).await.unwrap();
+        advance_next(&pool, &wallet).await.unwrap();
         assert_eq!(reservations.load(Ordering::SeqCst), 2);
         let run = claim_provider_run(&pool, SubmitBindings {
             local_chat: &[], connectors: &[binding], connector_recovery: &[],
@@ -749,8 +787,8 @@ mod tests {
         .await
         .unwrap();
 
-        advance(&pool, &wallet).await.unwrap();
-        advance(&pool, &wallet).await.unwrap();
+        advance_next(&pool, &wallet).await.unwrap();
+        assert!(db_queries::gateway_craft_wallet::claim(&pool).await.unwrap().is_none());
         assert_eq!(captures.load(Ordering::SeqCst), 1);
         let state: String =
             sqlx::query_scalar("SELECT state FROM gateway_craft_wallet_jobs WHERE request_id = $1")
@@ -760,5 +798,104 @@ mod tests {
                 .unwrap();
         assert_eq!(state, "captured");
         server.abort();
+
+        let slow = ids::GatewayRequestId::generate();
+        let declined = ids::GatewayRequestId::generate();
+        let release_slow = Arc::new(Notify::new());
+        let slow_started = Arc::new(Notify::new());
+        let app = Router::new()
+            .route("/v2/holds", post({
+                let slow_id = slow.to_string();
+                let release_slow = Arc::clone(&release_slow);
+                let slow_started = Arc::clone(&slow_started);
+                move |Json(body): Json<serde_json::Value>| async move {
+                    if body["operationId"] == slow_id {
+                        slow_started.notify_one();
+                        release_slow.notified().await;
+                    }
+                    (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "wallet_spending_paused" })))
+                }
+            }))
+            .route("/v2/holds/:id/release", post(|Path(id): Path<String>| async move {
+                Json(serde_json::json!({ "operationId": id, "status": "released" }))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let wallet = Arc::new(Settings {
+            console: origin.clone(),
+            origin,
+            key: "fixture".into(),
+            http: Client::builder().timeout(Duration::from_secs(8)).build().unwrap(),
+        });
+        let readiness = Arc::new(super::super::readiness::Readiness::new(
+            super::super::process::ProcessRole::Worker, false, "postgresql",
+        ));
+        Arc::clone(&readiness).observe_database(pool.clone());
+        copy_queued_request(&pool, &request, &slow, &user, &linked).await;
+        spawn(pool.clone(), wallet, Arc::clone(&readiness));
+        tokio::time::timeout(Duration::from_secs(5), slow_started.notified())
+            .await.expect("the worker claimed the slow reservation");
+
+        copy_queued_request(&pool, &request, &declined, &user, &linked).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state: String = sqlx::query_scalar(
+                    "SELECT state FROM gateway_craft_wallet_jobs WHERE request_id = $1",
+                ).bind(declined.as_str()).fetch_one(&pool).await.unwrap();
+                if state == "declined" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("a stalled reservation must not delay another job's decline");
+        let failed: bool = sqlx::query_scalar(
+            "SELECT r.failed_at IS NOT NULL AND r.dispatched_at IS NULL
+                AND p.request_payload IS NULL AND p.error_code = 'craft_wallet_declined'
+             FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id WHERE r.id = $1",
+        ).bind(declined.as_str()).fetch_one(&pool).await.unwrap();
+        assert!(failed, "a wallet decline must fail the request before provider dispatch");
+
+        let shutdown = readiness.shutdown();
+        shutdown.begin();
+        assert!(tokio::time::timeout(Duration::from_millis(100), shutdown.wait()).await.is_err());
+        release_slow.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), shutdown.wait())
+            .await.expect("the worker drained its in-flight wallet request");
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM gateway_craft_wallet_jobs WHERE request_id = $1",
+        ).bind(slow.as_str()).fetch_one(&pool).await.unwrap();
+        assert_eq!(state, "declined");
+        server.abort();
+    }
+
+    async fn advance_next(pool: &db::PgPool, wallet: &Settings) -> anyhow::Result<()> {
+        let job = db_queries::gateway_craft_wallet::claim(pool).await?.expect("a due wallet job");
+        advance(pool, wallet, job).await
+    }
+
+    async fn copy_queued_request(
+        pool: &db::PgPool,
+        original: &ids::GatewayRequestId,
+        request: &ids::GatewayRequestId,
+        user: &ids::UserId,
+        linked: &str,
+    ) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO gateway_requests (id, account_id, project_id, actor_id, idempotency_digest,
+               intent_digest, model, offer_id, provider, quote, adapter, estimated_usd_nanos)
+             SELECT $2, account_id, project_id, actor_id, $3, intent_digest, model, offer_id,
+               provider, quote, adapter, estimated_usd_nanos FROM gateway_requests WHERE id = $1",
+        ).bind(original.as_str()).bind(request.as_str()).bind(crate::auth::service::sha256_hex(request.as_str()))
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO gateway_provider_runs (request_id, binding_digest, upstream_model, request_payload)
+             SELECT $2, binding_digest, upstream_model, $3 FROM gateway_provider_runs WHERE request_id = $1",
+        ).bind(original.as_str()).bind(request.as_str()).bind(b"fixture".as_slice())
+            .execute(&mut *tx).await.unwrap();
+        db_queries::gateway_craft_wallet::enqueue(&mut tx, request.as_str(), user.as_str(), linked)
+            .await.unwrap();
+        tx.commit().await.unwrap();
     }
 }

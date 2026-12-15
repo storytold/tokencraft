@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use ids::GatewayAssetId;
 use sqlx::{PgConnection, PgExecutor, Postgres, Transaction};
 
-use super::RequestScope;
+use super::{managed_files, RequestScope};
 
 #[derive(sqlx::FromRow)]
 pub struct Asset {
@@ -14,13 +14,16 @@ pub struct Asset {
     pub expires_at: DateTime<Utc>,
     pub retained_at: Option<DateTime<Utc>>,
     pub payload: Option<Vec<u8>>,
+    pub managed_key: Option<String>,
+    pub managed_target: Option<String>,
 }
 
 pub async fn read<'e>(
     exec: impl PgExecutor<'e>, scope: RequestScope<'_>, id: &GatewayAssetId, with_payload: bool,
 ) -> sqlx::Result<Option<Asset>> {
     sqlx::query_as(
-        "SELECT content_type, byte_length, sha256, expires_at, retained_at, image_width, image_height, CASE WHEN $5 THEN payload END AS payload
+        "SELECT content_type, byte_length, sha256, expires_at, retained_at, image_width, image_height, CASE WHEN $5 THEN payload END AS payload,
+                managed_key, (SELECT target FROM gateway_managed_files WHERE object_key = managed_key) AS managed_target
          FROM gateway_assets
          WHERE id = $1 AND account_id = $2 AND project_id = $3
            AND client_ref IS NOT DISTINCT FROM $4 AND retired_at IS NULL AND expires_at > statement_timestamp()",
@@ -36,7 +39,8 @@ pub struct NewAsset<'a> {
     pub byte_length: i32,
     pub sha256: &'a str,
     pub image_dimensions: Option<(i32, i32)>,
-    pub payload: &'a [u8],
+    pub payload: Option<&'a [u8]>,
+    pub managed_key: Option<&'a str>,
 }
 
 pub struct SavedAsset {
@@ -52,10 +56,10 @@ async fn lock_storage(conn: &mut PgConnection, scope: RequestScope<'_>) -> sqlx:
     Ok(())
 }
 
-pub async fn save(
-    conn: &mut PgConnection, new: NewAsset<'_>,
+pub async fn reuse(
+    conn: &mut PgConnection, scope: RequestScope<'_>, sha256: &str, byte_length: i32,
+    content_type: &str, image_dimensions: Option<(i32, i32)>,
 ) -> sqlx::Result<Option<SavedAsset>> {
-    let scope = new.scope;
     lock_storage(conn, scope).await?;
     let existing: Option<(String, DateTime<Utc>, Option<DateTime<Utc>>, bool)> = sqlx::query_as(
         "SELECT id, expires_at, retained_at, image_width IS NULL FROM gateway_assets
@@ -65,18 +69,29 @@ pub async fn save(
          ORDER BY expires_at DESC, id LIMIT 1 FOR SHARE",
     )
     .bind(scope.account.as_str()).bind(scope.project.as_str()).bind(scope.client_ref)
-    .bind(new.sha256).bind(new.byte_length).bind(new.content_type).fetch_optional(&mut *conn).await?;
+    .bind(sha256).bind(byte_length).bind(content_type).fetch_optional(&mut *conn).await?;
     if let Some((id, expires_at, retained_at, unknown_dimensions)) = existing {
         let id: GatewayAssetId = id.parse().map_err(|_| sqlx::Error::Protocol("invalid stored asset ID".into()))?;
-        if let (true, Some((width, height))) = (unknown_dimensions, new.image_dimensions) {
+        if let (true, Some((width, height))) = (unknown_dimensions, image_dimensions) {
             sqlx::query("UPDATE gateway_assets SET image_width = $2, image_height = $3 WHERE id = $1")
                 .bind(id.as_str()).bind(width).bind(height).execute(&mut *conn).await?;
         }
         return Ok(Some(SavedAsset { id, expires_at, retained_at }));
     }
+    Ok(None)
+}
+
+pub async fn save(
+    conn: &mut PgConnection, new: NewAsset<'_>,
+) -> sqlx::Result<Option<SavedAsset>> {
+    let scope = new.scope;
+    // Reuse locks the project's storage budgets until this transaction finishes.
+    if let Some(saved) = reuse(conn, scope, new.sha256, new.byte_length, new.content_type, new.image_dimensions).await? {
+        return Ok(Some(saved));
+    }
     let expires_at = sqlx::query_scalar(
-        "INSERT INTO gateway_assets (id, account_id, project_id, client_ref, content_type, byte_length, sha256, payload, image_width, image_height, expires_at)
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, statement_timestamp() + interval '1 hour'
+        "INSERT INTO gateway_assets (id, account_id, project_id, client_ref, content_type, byte_length, sha256, payload, image_width, image_height, managed_key, expires_at)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, statement_timestamp() + interval '1 hour'
          FROM gateway_assets WHERE account_id = $2 AND project_id = $3 AND expires_at > statement_timestamp()
            AND retained_at IS NULL
          HAVING count(*) < 32 AND coalesce(sum(byte_length), 0) + $6 <= 134217728
@@ -85,7 +100,10 @@ pub async fn save(
     .bind(new.id.as_str()).bind(scope.account.as_str()).bind(scope.project.as_str()).bind(scope.client_ref)
     .bind(new.content_type).bind(new.byte_length).bind(new.sha256).bind(new.payload)
     .bind(new.image_dimensions.map(|value| value.0)).bind(new.image_dimensions.map(|value| value.1))
-    .fetch_optional(conn).await?;
+    .bind(new.managed_key).fetch_optional(&mut *conn).await?;
+    if let (Some(_), Some(key)) = (&expires_at, new.managed_key) {
+        managed_files::publish(conn, key).await?;
+    }
     Ok(expires_at.map(|expires_at| SavedAsset { id: new.id.clone(), expires_at, retained_at: None }))
 }
 
@@ -139,7 +157,7 @@ pub async fn retain(
 ) -> sqlx::Result<RetainAsset> {
     lock_storage(conn, scope).await?;
     let asset: Option<Asset> = sqlx::query_as(
-        "SELECT content_type, byte_length, sha256, expires_at, retained_at, image_width, image_height, NULL::bytea AS payload
+        "SELECT content_type, byte_length, sha256, expires_at, retained_at, image_width, image_height, NULL::bytea AS payload, NULL::text AS managed_key, NULL::text AS managed_target
          FROM gateway_assets
          WHERE id = $1 AND account_id = $2 AND project_id = $3
            AND client_ref IS NOT DISTINCT FROM $4 AND retired_at IS NULL AND expires_at > clock_timestamp()

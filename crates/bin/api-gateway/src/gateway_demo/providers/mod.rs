@@ -1194,7 +1194,7 @@ async fn observe_queue(
                 pool, runtime.artifact_storage.as_deref(), &runtime.payloads.media, &request, media,
             );
             tokio::pin!(prepare);
-            let staged = if runtime.artifact_storage.as_ref().is_some_and(|store| store.backend() == "s3") {
+            let staged = if runtime.artifact_storage.as_ref().is_some_and(|store| matches!(store.backend(), "s3" | "storagecraft")) {
                 // Keep the short recovery lease while network publication makes progress.
                 let mut renewals = tokio::time::interval(Duration::from_secs(8));
                 renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

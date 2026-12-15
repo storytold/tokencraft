@@ -185,7 +185,7 @@ enum Work {
     Lookup(connector_completions::Lookup),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Lane {
     Poll,
     Submit,
@@ -211,28 +211,48 @@ async fn claim_work(
     preferred: Lane,
 ) -> sqlx::Result<Option<Work>> {
     let mut lane = preferred;
+    let mut healthy_lane = false;
+    let mut last_timeout = None;
     for _ in 0..3 {
         if !readiness.accepts_work() {
             return Ok(None);
         }
+        // A database claim can block across shutdown. Check readiness again in the transaction before committing any lease.
+        let accepts_work = || readiness.accepts_work();
         let task = match lane {
             Lane::Poll if !poll_connectors.is_empty() => {
-                queued_runs::claim_queue_poll(pool, PollBindings { connectors: poll_connectors })
-                    .await?.map(Work::Poll)
+                queued_runs::claim_queue_poll(pool, PollBindings { connectors: poll_connectors }, accepts_work)
+                    .await.map(|work| work.map(Work::Poll))
             }
             Lane::Submit if !submit.local_chat.is_empty() || !submit.connectors.is_empty() => {
-                gateway_requests::claim_provider_run(pool, submit, || readiness.accepts_work())
-                    .await?.map(Work::Submit)
+                gateway_requests::claim_provider_run(pool, submit, accepts_work)
+                    .await.map(|work| work.map(Work::Submit))
             }
             Lane::Lookup if !lookup_connectors.is_empty() => {
-                connector_completions::claim_lookup(pool, lookup_connectors).await?.map(Work::Lookup)
+                connector_completions::claim_lookup(pool, lookup_connectors, accepts_work)
+                    .await.map(|work| work.map(Work::Lookup))
             }
-            _ => None,
+            _ => {
+                lane = lane.next();
+                continue;
+            }
         };
-        if task.is_some() {
-            return Ok(task);
+        match task {
+            Ok(Some(work)) => return Ok(Some(work)),
+            Ok(None) => healthy_lane = true,
+            Err(error) => {
+                let sqlstate = error.as_database_error().and_then(|error| error.code());
+                if !matches!(sqlstate.as_deref(), Some("55P03" | "57014")) {
+                    return Err(error);
+                }
+                tracing::debug!(?lane, ?sqlstate, "provider queue claim deferred");
+                last_timeout = Some(error);
+            }
         }
         lane = lane.next();
+    }
+    if let Some(error) = last_timeout.filter(|_| !healthy_lane) {
+        return Err(error);
     }
     Ok(None)
 }

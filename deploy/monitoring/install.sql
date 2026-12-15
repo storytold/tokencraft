@@ -167,15 +167,13 @@ WITH parameters AS MATERIALIZED (
     FROM scoped WHERE result_observed_at IS NOT NULL
     GROUP BY provider, workload
 ), active_requests AS MATERIALIZED (
-    SELECT r.id, r.provider,
-           CASE WHEN quote#>>'{input,workload,kind}' IN ('text','image','video','audio','mesh')
-                THEN quote#>>'{input,workload,kind}' ELSE 'other' END AS workload,
+    SELECT r.provider, r.workload,
            CASE WHEN r.uncertain_at IS NOT NULL THEN 'reconciling'
                             WHEN r.dispatched_at IS NULL THEN 'queued' ELSE 'running' END AS state,
            coalesce(r.uncertain_at, r.dispatched_at, r.created_at) AS entered_at,
            (r.uncertain_at IS NULL AND r.dispatched_at IS NULL
                 AND coalesce(d.pause_all OR r.provider = ANY(d.paused_providers), false)) AS paused
-    FROM public.gateway_requests r
+    FROM tokencraft_monitor.request_send_evidence r
     CROSS JOIN parameters n
     LEFT JOIN public.gateway_dispatch_controls d ON d.account_id = r.account_id
     WHERE r.provider = ANY(n.providers)
@@ -187,12 +185,21 @@ WITH parameters AS MATERIALIZED (
     SELECT provider, workload, state, count(*) AS count, count(*) FILTER (WHERE paused) AS paused,
            greatest(0, extract(epoch FROM now() - min(entered_at))) AS oldest_seconds
     FROM active_requests GROUP BY provider, workload, state
+), pending_publication_sample AS MATERIALIZED (
+    SELECT r.provider, r.workload, p.result_observed_at
+    FROM tokencraft_monitor.request_send_evidence r
+    JOIN public.gateway_provider_runs p ON p.request_id = r.id
+    CROSS JOIN parameters n
+    WHERE r.provider = ANY(n.providers)
+      AND (scope_account IS NULL OR r.account_id = scope_account)
+      AND (scope_project IS NULL OR r.project_id = scope_project)
+      AND num_nonnulls(r.succeeded_at, r.failed_at, r.canceled_at) = 0
+      AND r.uncertain_at IS NULL AND p.result_observed_at IS NOT NULL
+    ORDER BY p.result_observed_at, r.sid LIMIT 5001
 ), pending_publications AS (
-    SELECT r.provider, r.workload, count(*) AS pending,
-           greatest(0, extract(epoch FROM now() - min(p.result_observed_at))) AS oldest_pending_seconds
-    FROM active_requests r JOIN public.gateway_provider_runs p ON p.request_id = r.id
-    WHERE r.state <> 'reconciling' AND p.result_observed_at IS NOT NULL
-    GROUP BY r.provider, r.workload
+    SELECT provider, workload, count(*) AS pending,
+           greatest(0, extract(epoch FROM now() - min(result_observed_at))) AS oldest_pending_seconds
+    FROM pending_publication_sample GROUP BY provider, workload
 ), publication AS (
     SELECT provider, workload, coalesce(recent.observed, 0) AS observed,
            coalesce(recent.published, 0) AS published, coalesce(recent.unconfirmed, 0) AS unconfirmed,
@@ -204,7 +211,7 @@ WITH parameters AS MATERIALIZED (
     WHERE status IN ('queued', 'running', 'reconciling')
       AND (scope_account IS NULL OR account_id = scope_account)
       AND (scope_project IS NULL OR project_id = scope_project)
-    LIMIT 5001
+    ORDER BY deadline, id LIMIT 5001
 ), workflow_queues AS (
     SELECT status, count(*) AS count, greatest(0, extract(epoch FROM now() - min(created_at))) AS oldest_seconds,
            count(*) FILTER (WHERE status = 'queued' AND next_at <= now() AND deadline > now()) AS due,
@@ -229,17 +236,16 @@ WITH parameters AS MATERIALIZED (
             FILTER (WHERE status = 'succeeded' AND updated_at >= created_at)
     ) AS metrics FROM ended_workflows
 ), scoped_deliveries AS NOT MATERIALIZED (
-    SELECT state, occurred_at, finished_at FROM public.gateway_webhook_deliveries w
-    WHERE scope_account IS NULL
-       OR EXISTS (SELECT 1 FROM public.gateway_requests r WHERE r.id = w.request_id AND r.account_id = scope_account
-                    AND (scope_project IS NULL OR r.project_id = scope_project))
-       OR EXISTS (SELECT 1 FROM public.workflow_runs r WHERE r.id = w.workflow_run_id AND r.account_id = scope_account
-                    AND (scope_project IS NULL OR r.project_id = scope_project))
+    SELECT w.id, w.state, w.occurred_at, w.finished_at FROM public.gateway_webhook_deliveries w
+    WHERE (scope_project IS NULL OR w.project_id = scope_project)
+      AND (scope_account IS NULL OR w.project_id IN (
+          SELECT p.id FROM public.gateway_projects p WHERE p.account_id = scope_account
+      ))
 ), delivery_queues AS (
     SELECT 'webhook_pending' AS kind, count(*) AS count,
            greatest(0, extract(epoch FROM now() - min(occurred_at))) AS oldest_seconds
     FROM (SELECT occurred_at FROM scoped_deliveries
-          WHERE state IN ('pending', 'sending') LIMIT 5001) pending
+          WHERE state IN ('pending', 'sending') ORDER BY occurred_at, id LIMIT 5001) pending
     UNION ALL
     SELECT 'webhook_dead', count(*), greatest(0, extract(epoch FROM now() - min(finished_at)))
     FROM (SELECT finished_at FROM scoped_deliveries
@@ -298,8 +304,9 @@ SELECT jsonb_build_object(
     'provider_work', (SELECT jsonb_object_agg(lane, jsonb_build_object(
         'eligible', eligible, 'oldest_seconds', oldest_seconds)) FROM provider_work),
     'database_connections_available', (SELECT free FROM connections),
+    'ordered_alert_samples', true,
     'publication', coalesce((SELECT jsonb_agg(to_jsonb(p) ORDER BY provider, workload) FROM publication p), '[]'::jsonb),
-    'publication_pending_capped', (SELECT count(*) = 5001 FROM active_requests),
+    'publication_pending_capped', (SELECT count(*) = 5001 FROM pending_publication_sample),
     'request_queues', coalesce((SELECT jsonb_agg(to_jsonb(q) ORDER BY provider, workload, state) FROM request_queues q), '[]'::jsonb),
     'request_queues_capped', (SELECT count(*) = 5001 FROM active_requests),
     'workflow_queues', coalesce((SELECT jsonb_agg(to_jsonb(q) ORDER BY status) FROM workflow_queues q), '[]'::jsonb),
@@ -410,7 +417,8 @@ BEGIN
                        'public.gateway_provider_attempts'::regclass, 'tokencraft_monitor.request_send_evidence'::regclass,
                        'public.gateway_dispatch_controls'::regclass, 'public.gateway_queue_cooldowns'::regclass,
                        'public.gateway_connector_completions'::regclass,
-                       'public.workflow_runs'::regclass, 'public.gateway_webhook_deliveries'::regclass,
+                       'public.workflow_runs'::regclass, 'public.gateway_projects'::regclass,
+                       'public.gateway_webhook_deliveries'::regclass,
                        'public.gateway_export_events'::regclass, to_regclass('public.gateway_admission_control')
                    ]) AS relation(ref)
                    WHERE has_any_column_privilege(oid, relation.ref, 'SELECT,INSERT,UPDATE')

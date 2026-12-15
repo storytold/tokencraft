@@ -9,6 +9,7 @@ from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 
+from smoke_authenticated_gateway import Gateway, origin, verify_saved_result
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
 from smoke_workflow_contract import HOST, ROOT, assert_private_response, call, loopback_port, ready, rehearse, service
@@ -100,6 +101,8 @@ def verify(gateway, directory, settings, session, account, project):
             return {"Authorization": "Bearer " + key["token"]}
 
         auth, sibling = credential("image-formats"), credential("image-formats-neighbor")
+        verifier = Gateway(origin(f"http://{HOST}:{port}"), auth["Authorization"].removeprefix("Bearer "),
+                           None, private_api=True)
 
         def submit(body, key, status):
             return call(port, "/v1/images", status, method="POST", body=body,
@@ -155,6 +158,8 @@ def verify(gateway, directory, settings, session, account, project):
             assert headers["X-Content-Type-Options"] == "nosniff"
             assert headers["X-TokenCraft-Content-Sha256"] == sha256(data).hexdigest()
             call(port, item["url"], 404, headers=sibling)
+            path = f"/v1/requests/{receipt['id']}"
+            assert verify_saved_result(verifier, path)[1] == [f"{path}/artifacts/0"]
         assert vendor.prompts == list(PROMPTS)
         print("PASS explicit JPEG/WebP compression, decoded WebP alpha, exact scoped artifacts, replay and provider usage")
         print("PASS malformed or mislabeled bytes fail without retention despite upstream completion metadata")

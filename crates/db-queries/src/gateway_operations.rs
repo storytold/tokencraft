@@ -39,27 +39,24 @@ pub async fn queue_snapshot<'e>(
             LEFT JOIN gateway_dispatch_controls control ON control.account_id = r.account_id
             WHERE r.account_id = $1 AND ($2::text IS NULL OR r.project_id = $2)
               AND num_nonnulls(succeeded_at, failed_at, canceled_at) = 0
-        ), deliveries AS NOT MATERIALIZED (
-            SELECT 'webhook_pending' AS kind, w.request_id, w.workflow_run_id, w.occurred_at AS entered_at
-            FROM gateway_webhook_deliveries w WHERE state IN ('pending', 'sending')
-            UNION ALL
-            SELECT 'webhook_dead' AS kind, w.request_id, w.workflow_run_id, w.finished_at AS entered_at
+        ), scoped_deliveries AS NOT MATERIALIZED (
+            SELECT w.state, w.occurred_at, w.finished_at
             FROM gateway_webhook_deliveries w
-            WHERE state = 'dead' AND finished_at >= transaction_timestamp() - interval '24 hours'
-        ), scoped_deliveries AS (
-            SELECT w.kind, w.entered_at
-            FROM deliveries w JOIN gateway_requests r ON r.id = w.request_id
-            WHERE r.account_id = $1 AND ($2::text IS NULL OR r.project_id = $2)
+            JOIN gateway_projects p ON p.id = w.project_id AND p.account_id = $1
+            WHERE ($2::text IS NULL OR w.project_id = $2)
+        ), deliveries AS (
+            SELECT 'webhook_pending' AS kind, occurred_at AS entered_at
+            FROM scoped_deliveries WHERE state IN ('pending', 'sending')
             UNION ALL
-            SELECT w.kind, w.entered_at
-            FROM deliveries w JOIN workflow_runs r ON r.id = w.workflow_run_id
-            WHERE r.account_id = $1 AND ($2::text IS NULL OR r.project_id = $2)
+            SELECT 'webhook_dead' AS kind, finished_at AS entered_at
+            FROM scoped_deliveries
+            WHERE state = 'dead' AND finished_at >= transaction_timestamp() - interval '24 hours'
         ), queues AS (
             SELECT kind, provider, workload, count(*) AS count, min(entered_at) AS oldest_at, dispatch_paused
             FROM open_requests GROUP BY kind, provider, workload, dispatch_paused
             UNION ALL
             SELECT w.kind, NULL, NULL, count(*), min(w.entered_at), false
-            FROM scoped_deliveries w
+            FROM deliveries w
             GROUP BY w.kind
             UNION ALL
             SELECT 'export_pending', NULL, NULL, count(*), min(occurred_at), false

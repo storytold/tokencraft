@@ -82,7 +82,7 @@ pub(super) async fn get(
     let fetched = match (connector, route.handle.as_deref(), route.aspect_ratio.as_deref()) {
         (Some(connector), Some(handle), Some(aspect)) if after < 2 => {
             let permit = read_capacity::reserve_result_buffer()?;
-            connector.image_preview(handle, aspect, after).await.map(|(sequence, bytes)| (sequence, bytes, permit))
+            connector.image_preview(handle, aspect, after, permit).await
         }
         _ => None,
     };

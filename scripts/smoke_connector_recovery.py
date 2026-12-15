@@ -66,6 +66,9 @@ class Connector(BaseHTTPRequestHandler):
             if not self.server.release_submission.wait(timeout=4):
                 self.close_connection = True
                 return
+            if self.server.drop_submission_ack:
+                self.close_connection = True
+                return
             self.reply(200, {"version": 1, "request_id": request,
                              "outcome": {"status": "accepted", "handle": job["input"]["prompt"]}})
             return
@@ -123,7 +126,7 @@ class Connector(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def connector_server(token, *, stall_lookups=False, stall_submission=False):
+def connector_server(token, *, stall_lookups=False, stall_submission=False, drop_submission_ack=False):
     with ThreadingHTTPServer((HOST, 0), Connector) as server:
         server.authorization = f"Bearer {token}"
         server.lock = Lock()
@@ -132,6 +135,7 @@ def connector_server(token, *, stall_lookups=False, stall_submission=False):
         server.lookup_started, server.corrected, server.hold_second = Event(), Event(), Event()
         server.release_lookups = Event() if stall_lookups else None
         server.release_submission = Event() if stall_submission else None
+        server.drop_submission_ack = drop_submission_ack
         server.submission_started = Event()
         server.stalled_lookups = []
         server.images = {"first": square_png((220, 50, 20)), "second": square_png((20, 50, 220))}
@@ -515,6 +519,149 @@ def verify_worker_shutdown(gateway, directory, settings, session, account, proje
         print("PASS SIGTERM drained the held provider receipt and left new submissions for the next worker")
 
 
+def verify_read_claim_shutdown(gateway, directory, settings, session, account, project, *, lookup=False):
+    from smoke_cell_faults import eventually
+    from smoke_provider_credentials import credential_fixture_database
+
+    token, port, worker_port = token_hex(32), int(settings["API_GATEWAY_PORT"]), loopback_port()
+    with ExitStack() as stack:
+        connector = stack.enter_context(connector_server(token, stall_submission=True, drop_submission_ack=lookup))
+        connector.corrected.set()
+        bindings = directory / "read-drain-bindings.json"
+        bindings.write_text(json.dumps({"version": 1, "bindings": [{
+            "name": "example", "revision": "read-drain-fixture", "origin": f"http://{HOST}:{connector.server_port}/",
+            "token_env": "TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE", "receipt_lookup": lookup,
+        }]}))
+        settings = dict(settings, TOKENCRAFT_CORE_CATALOG=str(ROOT / "examples/connector/catalog.json"),
+                        TOKENCRAFT_CONNECTORS=str(bindings), TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE=token)
+        settings.pop("TOKENCRAFT_LOCAL_CHAT_BINDINGS", None)
+        sql, hold = credential_fixture_database(directory, settings)
+        stack.enter_context(service("read-drain-api", [gateway], directory, settings, lambda: ready(port)))
+        worker_settings = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
+        worker = stack.enter_context(service("read-drain-worker", [gateway], directory, worker_settings, lambda: ready(worker_port)))
+        principal, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}", 201, method="POST",
+                            headers=session, body={"name": "Read drain fixture", "scopes": ["requests:submit", "requests:read"]})
+        auth = {"Authorization": "Bearer " + principal["token"]}
+        receipt, _ = call(port, "/v1/image", 202, method="POST", headers={**auth, "Idempotency-Key": token_hex(16)},
+                          body={"model": "example_image", "task": "text_to_image", "prompt": "second",
+                                "count": 1, "aspect_ratio": "1:1"})
+        assert connector.submission_started.wait(6), "Expected an in-flight connector submission"
+        request = receipt["id"]
+        if lookup:
+            sql("INSERT INTO gateway_connector_completions (request_id, received_at) VALUES (:'request', NULL)", request=request)
+            lock = hold("SELECT request_id FROM gateway_connector_completions WHERE request_id = :'request' "
+                        "FOR UPDATE \\g /dev/null", request=request)
+            query = "WITH eligible AS (%"
+            operation = "lookup"
+        else:
+            sql("INSERT INTO gateway_queue_turns (project_id, lane) VALUES (:'project', 'provider_poll')", project=project)
+            poll_turn = sql("SELECT turn FROM gateway_queue_turns WHERE project_id = :'project' AND lane = 'provider_poll'",
+                            project=project)
+            lock = hold("SELECT turn FROM gateway_queue_turns WHERE project_id = :'project' "
+                        "AND lane = 'provider_poll' FOR UPDATE \\g /dev/null", project=project)
+            query = "WITH prefix AS MATERIALIZED (%"
+            operation = "status"
+
+        def listener_closed():
+            try:
+                call(worker_port, "/ready", (200, 503), timeout=0.15)
+            except ConnectionRefusedError:
+                return True
+            except OSError:
+                pass
+            return False
+
+        with lock:
+            connector.release_submission.set()
+            eventually(lambda: sql("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                                   "AND query LIKE :'query')", query=query) == "t",
+                       f"the {operation} claim to wait before committing", timeout=3)
+            worker.terminate()
+            eventually(listener_closed, "worker readiness listener to close", timeout=1)
+        assert worker.wait(timeout=5) == 0
+        with connector.lock:
+            reads = [trace for trace in connector.traces if trace[0] != "submit"]
+        assert not reads, f"Draining started a new connector {operation} call: {reads}"
+        if lookup:
+            assert sql("SELECT next_lookup_at IS NULL FROM gateway_connector_completions WHERE request_id = :'request'",
+                       request=request) == "t"
+        else:
+            assert sql("SELECT lease_until IS NULL FROM gateway_provider_runs WHERE request_id = :'request'",
+                       request=request) == "t"
+            assert sql("SELECT turn FROM gateway_queue_turns WHERE project_id = :'project' AND lane = 'provider_poll'",
+                       project=project) == poll_turn
+
+        stack.enter_context(service("read-drain-next-worker", [gateway], directory, worker_settings, lambda: ready(worker_port)))
+        wait_for_status(port, receipt, auth, "succeeded", 8)
+        assert read_image(port, receipt, auth) == connector.images["second"]
+        assert connector.submissions == {request: 1}
+        print(f"PASS SIGTERM rolled back a blocked {operation} claim and a replacement completed the original receipt")
+
+
+def verify_claim_lane_isolation(gateway, directory, settings, session, account, project):
+    from smoke_cell_faults import eventually
+    from smoke_provider_credentials import credential_fixture_database
+
+    token = token_hex(32)
+    port, worker_port = int(settings["API_GATEWAY_PORT"]), loopback_port()
+    with ExitStack() as stack:
+        connector = stack.enter_context(connector_server(token, stall_submission=True))
+        connector.release_submission.set()
+        connector.hold_second.set()
+        bindings = directory / "claim-isolation-connectors.json"
+        bindings.write_text(json.dumps({"version": 1, "bindings": [{
+            "name": "example", "revision": "claim-isolation", "origin": f"http://{HOST}:{connector.server_port}/",
+            "token_env": "TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE",
+        }]}))
+        settings = dict(settings, TOKENCRAFT_CORE_CATALOG=str(ROOT / "examples/connector/catalog.json"),
+                        TOKENCRAFT_CONNECTORS=str(bindings), TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE=token)
+        settings.pop("TOKENCRAFT_LOCAL_CHAT_BINDINGS", None)
+        stack.enter_context(service("claim-api", [gateway], directory, settings, lambda: ready(port)))
+        worker = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
+        stack.enter_context(service("claim-worker", [gateway], directory, worker, lambda: ready(worker_port)))
+        principal, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}",
+                            201, method="POST", headers=session,
+                            body={"name": "Claim isolation", "scopes": ["requests:submit", "requests:read"]})
+        auth = {"Authorization": "Bearer " + principal["token"]}
+        sql, hold = credential_fixture_database(directory, settings)
+        probe = {"Authorization": "Bearer " + settings["TOKENCRAFT_CAPACITY_TOKEN"]}
+
+        def provider_check():
+            signals, _ = call(worker_port, "/internal/capacity", 200, headers=probe)
+            return signals["checks"]["provider_worker"]
+
+        def submit(label):
+            return call(port, "/v1/image", 202, method="POST", headers={**auth, "Idempotency-Key": token_hex(16)},
+                        body={"model": "example_image", "task": "text_to_image", "prompt": label,
+                              "count": 1, "aspect_ratio": "1:1"})[0]
+
+        accepted = submit("second")
+        eventually(lambda: sql("SELECT accepted_at IS NOT NULL FROM gateway_provider_runs WHERE request_id = :'id'",
+                               id=accepted["id"]) == "t", "the worker to store a provider receipt", timeout=5)
+        with hold("SELECT turn FROM gateway_queue_turns WHERE project_id = :'project' "
+                  "AND lane = 'provider_submit' FOR UPDATE \\g /dev/null", project=project):
+            queued = submit("first")
+            eventually(lambda: sql("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                                   "AND query LIKE 'WITH started AS (%')") == "t",
+                       "a submission claim to wait on its queue turn", timeout=2)
+            started = monotonic()
+            connector.hold_second.clear()
+            wait_for_status(port, accepted, auth, "succeeded", 4)
+            poll_seconds = monotonic() - started
+            assert provider_check() == "ready"
+            assert sql("SELECT dispatched_at IS NULL FROM gateway_requests WHERE id = :'id'", id=queued["id"]) == "t"
+            assert read_image(port, accepted, auth) == connector.images["second"]
+
+        wait_for_status(port, queued, auth, "succeeded", 8)
+        assert read_image(port, queued, auth) == connector.images["first"]
+        assert connector.submissions == {accepted["id"]: 1, queued["id"]: 1}
+        print(f"PASS polling completed in {poll_seconds:.2f}s during a blocked submission claim, without a duplicate send")
+        with hold("LOCK TABLE gateway_provider_runs IN ACCESS EXCLUSIVE MODE;"):
+            eventually(lambda: provider_check() == "unavailable", "unavailable provider claims to reach readiness", timeout=5)
+        eventually(lambda: provider_check() == "ready", "provider readiness to recover after lock release", timeout=5)
+        print("PASS provider readiness reported all blocked claims and recovered after PostgreSQL released the lock")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gateway", type=Path)
@@ -523,7 +670,8 @@ def main():
     gateway = args.gateway.resolve(strict=True)
     admin = args.admin.resolve(strict=True)
     polling = partial(verify_recovery, webhooks=False, receipt_lookup=True)
-    for verify in (verify_worker_shutdown, verify_recovery, polling, verify_lookup_isolation):
+    for verify in (verify_worker_shutdown, verify_read_claim_shutdown, partial(verify_read_claim_shutdown, lookup=True),
+                   verify_recovery, polling, verify_lookup_isolation, verify_claim_lane_isolation):
         with TemporaryDirectory(prefix="tokencraft-connector-recovery-") as directory:
             rehearse(gateway, admin, Path(directory), verification=verify)
 

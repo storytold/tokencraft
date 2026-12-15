@@ -3471,26 +3471,100 @@ def verify_pending_publication_sample(directory, psql, pg_env, account, project)
             now() - interval '12 minutes', now() - interval '5 minutes', 'completed',
             now() + interval '1 minute', now() + interval '3 minutes'
         );
+        INSERT INTO gateway_requests (
+            account_id, project_id, actor_id, idempotency_digest, intent_digest, model, offer_id, provider,
+            quote, adapter, estimated_usd_nanos, created_at, dispatched_at
+        ) SELECT :'account', :'project', 'ops-fixture-queue', encode(sha256(i::text::bytea), 'hex'), repeat('8', 64),
+            'newer_publication_fixture', 'publication_fixture', 'publication_fixture',
+            '{"input":{"workload":{"kind":"image"}}}', 'connector_queue', 0,
+            now() - interval '20 minutes', now() - interval '4 minutes'
+          FROM generate_series(1, 5001) i;
         SET LOCAL ROLE tokencraft_monitor_smoke;
+        SET LOCAL statement_timeout = '2500ms';
         SELECT jsonb_build_object(
             'scoped', tokencraft_monitor.sample(
                 '["publication_fixture"]', '[]', '{"local":[],"connector":[]}', 0, :'account', :'project'),
             'sibling', tokencraft_monitor.sample(
                 '["publication_fixture"]', '[]', '{"local":[],"connector":[]}', 0, :'account', 'gprj_publication_sibling')
         );
+        RESET ROLE;
+        SET LOCAL statement_timeout = 0;
+        INSERT INTO gateway_provider_runs (
+            request_id, binding_digest, upstream_model, upstream_handle, accepted_at, result_observed_at,
+            queue_state, poll_after, poll_deadline
+        ) SELECT id, repeat('9', 64), 'fixture-model', id, now() - interval '2 minutes',
+            now() - interval '1 minute', 'completed', now() + interval '1 minute', now() + interval '3 minutes'
+          FROM gateway_requests WHERE actor_id = 'ops-fixture-queue' AND project_id = :'project';
+        SET LOCAL ROLE tokencraft_monitor_smoke;
+        SET LOCAL statement_timeout = '2500ms';
+        SELECT tokencraft_monitor.sample(
+            '["publication_fixture"]', '[]', '{"local":[],"connector":[]}', 0, :'account', :'project');
         ROLLBACK;
     """, encoding="utf-8")
-    evidence = json.loads(command(*psql, "-q", "-v", "ON_ERROR_STOP=1", "-v", f"account={account}",
-                                  "-v", f"project={project}", "-f", script, cwd=directory, env=pg_env))
+    evidence, capped = map(json.loads, command(*psql, "-q", "-v", "ON_ERROR_STOP=1", "-v", f"account={account}",
+                                               "-v", f"project={project}", "-f", script, cwd=directory, env=pg_env).splitlines())
     scoped = evidence["scoped"]
     assert "publication_fixture" not in scoped["provider"]
-    assert scoped["publication_pending_capped"] is False
-    assert scoped["publication"] == [{
+    pending = {
         "provider": "publication_fixture", "workload": "image", "observed": 0, "published": 0,
         "unconfirmed": 0, "p95_seconds": None, "pending": 1, "oldest_pending_seconds": 300,
-    }]
+    }
+    assert scoped["publication"] == [pending], scoped["publication"]
+    assert scoped["request_queues_capped"] is True and scoped["publication_pending_capped"] is False
+    assert capped["publication_pending_capped"] is True
+    assert capped["publication"] == [{**pending, "pending": 5001}], capped["publication"]
     assert evidence["sibling"]["publication"] == []
-    print("PASS Operations sampled a pending publication after its admission aged out of the traffic cohort")
+    print("PASS Operations surfaced the oldest pending publication beyond both active queue and publication sample limits")
+
+
+def verify_overdue_queue_sample(directory, psql, pg_env, account):
+    script = directory / "monitor-overdue-queues.sql"
+    script.write_text("""
+        BEGIN;
+        INSERT INTO gateway_projects (account_id, name)
+        VALUES (:'account', 'Operations capped queues') RETURNING id AS queue_project \\gset
+        INSERT INTO gateway_projects (account_id, name)
+        VALUES (:'account', 'Operations empty neighbor') RETURNING id AS empty_project \\gset
+        INSERT INTO workflows (account_id, project_id, title, draft, created_by)
+        VALUES (:'account', :'queue_project', 'Synthetic queue fixture', '{}', 'ops-fixture')
+        RETURNING id AS queue_workflow \\gset
+        INSERT INTO workflow_runs (
+            account_id, project_id, workflow_id, actor_id, draft_revision, idempotency_digest, intent_digest,
+            graph, created_at, deadline
+        ) SELECT :'account', :'queue_project', :'queue_workflow', 'ops-fixture', 1,
+            encode(sha256(i::text::bytea), 'hex'), repeat('a', 64), '{}', now() - interval '20 minutes',
+            now() + CASE WHEN i = 5002 THEN interval '-10 minutes' ELSE interval '10 minutes' END
+          FROM generate_series(1, 5002) i ORDER BY i;
+        INSERT INTO gateway_webhook_subscriptions (
+            account_id, project_id, name, destination_id, destination_url, signing_version
+        ) VALUES (:'account', :'queue_project', 'Operations queue fixture', 'fixture', 'http://127.0.0.1:9/', 1)
+        RETURNING id AS queue_subscription \\gset
+        INSERT INTO gateway_webhook_deliveries (
+            subscription_id, format, event_type, occurred_at, payload, is_test, test_receipt_digest, test_signing_version
+        ) SELECT :'queue_subscription', 'event', 'webhook.test',
+            CASE WHEN i = 5002 THEN now() - interval '10 minutes' ELSE now() END,
+            '{}', true, sha256(i::text::bytea), 1
+          FROM generate_series(1, 5002) i ORDER BY i;
+        SET LOCAL ROLE tokencraft_monitor_smoke;
+        SET LOCAL statement_timeout = '2500ms';
+        SELECT jsonb_build_object(
+            'scoped', tokencraft_monitor.sample(
+                '["self_hosted"]', '[]', '{"local":[],"connector":[]}', 0, :'account', :'queue_project'),
+            'sibling', tokencraft_monitor.sample(
+                '["self_hosted"]', '[]', '{"local":[],"connector":[]}', 0, :'account', :'empty_project')
+        );
+        ROLLBACK;
+    """, encoding="utf-8")
+    evidence = json.loads(command(*psql, "-q", "-v", f"account={account}", "-f", script, cwd=directory, env=pg_env))
+    scoped = evidence["scoped"]
+    queued, = scoped["workflow_queues"]
+    webhook, = [row for row in scoped["delivery_queues"] if row["kind"] == "webhook_pending"]
+    assert scoped["workflow_queues_capped"] and queued["count"] == webhook["count"] == 5001
+    assert (queued["overdue"], webhook["oldest_seconds"]) == (1, 600), (queued, webhook)
+    assert scoped["ordered_alert_samples"] is True
+    assert evidence["sibling"]["workflow_queues"] == []
+    assert all(row["count"] == 0 for row in evidence["sibling"]["delivery_queues"])
+    print("PASS capped Operations samples included the overdue workflow and oldest webhook in their project scope")
 
 
 def verify_fallback_rejection_sample(directory, psql, pg_env, account, project):
@@ -3697,6 +3771,7 @@ def verify_operations(directory, env, psql, pg_env, api_port, worker_port, accou
     """, cwd=directory, env=pg_env)
     assert rights == "t"
     verify_pending_publication_sample(directory, psql, pg_env, account, project)
+    verify_overdue_queue_sample(directory, psql, pg_env, account)
     verify_fallback_rejection_sample(directory, psql, pg_env, account, project)
     verify_dispatch_evidence_sample(directory, psql, pg_env, account, project)
     config = directory / "monitor.json"

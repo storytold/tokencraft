@@ -6,12 +6,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from secrets import token_hex
-from struct import pack
 from tempfile import TemporaryDirectory
 
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
-from smoke_video_generation import box
 from smoke_workflow_contract import HOST, ROOT, assert_private_response, call, loopback_port, ready, rehearse, service
 
 
@@ -24,12 +22,7 @@ RANDOM = "Synthetic provider-selected seed."
 MISMATCH = "Synthetic provider reports a different seed."
 MALFORMED = "Synthetic provider reports a string in the seed field."
 CASES = {ZERO: (0, 0), RANDOM: (None, 175932751), MISMATCH: (MAX_SEED, 7), MALFORMED: (12, "12")}
-# Synthetic ISO BMFF metadata with exact 720p dimensions and five-second duration.
-MP4 = (box(b"ftyp", b"isom" + bytes(4))
-       + box(b"moov", box(b"mvhd", bytes(12) + pack(">II", 1000, 5000))
-             + box(b"trak", box(b"tkhd", bytes(76) + pack(">II", 1280 << 16, 720 << 16))
-                   + box(b"mdia", box(b"hdlr", bytes(8) + b"vide"))))
-       + box(b"mdat", b"synthetic-wan-video"))
+MP4 = (Path(__file__).parent / "fixtures/video_outputs/solid-720p.mp4").read_bytes()
 
 
 class Vendor(BaseHTTPRequestHandler):

@@ -1,4 +1,4 @@
-"""Verify a saved TokenCraft receipt or run one smoke image request."""
+"""Verify a saved TokenCraft receipt or submit one cost-capped media request."""
 
 import argparse
 from dataclasses import dataclass
@@ -11,23 +11,32 @@ import re
 from secrets import token_hex
 import ssl
 from time import monotonic, sleep
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote as encode_segment, urlencode, urlsplit
 
 
 @dataclass(frozen=True)
-class ImageOffer:
+class ConnectorOffer:
     id: str
     provider: str
     model: str
-    upstream_model: str
-    aspect_ratio: str
+    upstream_model: str | None
     estimated_usd_nanos: int
 
 
-FIXTURE = ImageOffer("example_image", "self_hosted", "example_image", "example-image", "4:3", 0)
-FAL_PILOT = ImageOffer("fal_flux_schnell", "fal", "flux_schnell", "fal-ai/flux/schnell", "1:1", 3_000_000)
+@dataclass(frozen=True)
+class ImageOffer(ConnectorOffer):
+    aspect_ratio: str
+
+
+FIXTURE = ImageOffer("example_image", "self_hosted", "example_image", "example-image", 0, "4:3")
+FAL_PILOT = ImageOffer("fal_flux_schnell", "fal", "flux_schnell", "fal-ai/flux/schnell", 3_000_000, "1:1")
 MAX_RESPONSE = 2 * 1024 * 1024
-MEDIA_TYPES = {"images": "image/png", "video": "video/mp4", "audio": "audio/wav", "mesh": "model/gltf-binary"}
+MEDIA_TYPES = {
+    "images": {"image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"},
+    "video": {"video/mp4"},
+    "audio": {"audio/wav"},
+    "mesh": {"model/gltf-binary"},
+}
 
 
 def origin(value):
@@ -51,7 +60,7 @@ class Gateway:
         self.private_api = private_api
         self.revision = revision
 
-    def request(self, path, expected=200, *, body=None, idempotency_key=None, max_bytes=MAX_RESPONSE):
+    def request(self, path, expected=200, *, body=None, idempotency_key=None, app_ref=None, max_bytes=MAX_RESPONSE):
         host, port = self.address.hostname, self.address.port
         if self.address.scheme == "https":
             connection = HTTPSConnection(host, port, timeout=8, context=self.tls)
@@ -65,6 +74,8 @@ class Gateway:
             body = json.dumps(body).encode()
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
+        if app_ref:
+            headers["X-TokenCraft-App-Ref"] = app_ref
         try:
             connection.request("GET" if body is None else "POST", path, body, headers)
             response = connection.getresponse()
@@ -119,10 +130,14 @@ def verify_revision(address, tls, revision):
     )
 
 
-def admit(first, peer, run_id, offer=FIXTURE, *, replay=True):
+def verify_unused_run(gateway, run_id):
     query = f"?app_ref={run_id}"
-    usage, _ = peer.json("/v1/usage" + query)
+    usage, _ = gateway.json("/v1/usage" + query)
     require(usage["totals"]["requests"] == 0, "The usage filter did not isolate the new smoke run")
+
+
+def admit(first, peer, run_id, offer=FIXTURE, *, replay=True):
+    verify_unused_run(peer, run_id)
     catalog, _ = first.json("/v1/catalog/offers")
     require(any((entry["id"], entry["provider"], entry["adapter"], entry.get("upstream_model"))
                 == (offer.id, offer.provider, "connector_queue", offer.upstream_model)
@@ -142,14 +157,7 @@ def admit(first, peer, run_id, offer=FIXTURE, *, replay=True):
         "quote_id": quote["id"], "pinned_offer_id": offer.id, "input": quote["input"],
         "app_ref": run_id, "image_prompt": "Synthetic TokenCraft release check",
     }
-    receipt, headers = first.json("/v1/requests", 202, body=submission, idempotency_key=run_id)
-    request_id = receipt["id"]
-    require(re.fullmatch(r"req_[A-Za-z0-9]+", request_id), "Unexpected request ID")
-    path = f"/v1/requests/{request_id}"
-    require(receipt["status_url"] == path, "Unexpected receipt path")
-    print(f"Accepted {request_id}", flush=True)
-    trace = headers.get("TokenCraft-Trace-Id")
-    require(trace, "The accepted receipt is missing a trace ID")
+    receipt, request_id, path, trace = submit_once(first, "/v1/requests", submission, run_id)
     if replay:
         repeated, replay_headers = peer.json("/v1/requests", 200, body=submission, idempotency_key=run_id)
         require(trace == replay_headers.get("TokenCraft-Trace-Id") and repeated == receipt,
@@ -157,16 +165,78 @@ def admit(first, peer, run_id, offer=FIXTURE, *, replay=True):
     return request_id, path, trace
 
 
-def wait_for_result(gateway, path):
-    deadline = monotonic() + 40
+def submit_once(gateway, endpoint, submission, run_id, **options):
+    receipt, headers = gateway.json(endpoint, 202, body=submission, idempotency_key=run_id, **options)
+    request_id = receipt["id"]
+    require(re.fullmatch(r"req_[A-Za-z0-9]+", request_id), "Unexpected request ID")
+    path = f"/v1/requests/{request_id}"
+    require(receipt["status_url"] == path, "Unexpected receipt path")
+    print(f"Accepted {request_id}", flush=True)
+    trace = headers.get("TokenCraft-Trace-Id")
+    require(trace, "The accepted receipt is missing a trace ID")
+    return receipt, request_id, path, trace
+
+
+def wait_for_result(gateway, path, *, timeout=40, poll_seconds=0.3):
+    deadline = monotonic() + timeout
     while monotonic() < deadline:
         state, _ = gateway.json(path)
         if state["status"] == "succeeded":
             return
         require(state["status"] in {"queued", "running", "awaiting_reconciliation"},
                 "The smoke request reached an unsuccessful terminal state")
-        sleep(0.3)
+        sleep(poll_seconds)
     raise RuntimeError("The smoke request did not complete before the deadline")
+
+
+def admit_capped_media(gateway, run_id, offer_id, cap, *, speech_model=None, voice=None):
+    verify_unused_run(gateway, run_id)
+    prompt = "TokenCraft release check."
+    cap_input = {"max_total_usd_nanos": cap}
+    options = {}
+    if speech_model:
+        model = speech_model
+        discovery, _ = gateway.json("/v1/audio/speech/models/" + encode_segment(model, safe=""))
+        entry = next((row for row in discovery["offers"] if row["id"] == offer_id), None)
+        require(entry is not None and "wav" in entry["response_formats"]
+                and ("voices" not in entry or voice in entry["voices"]), "The speech offer cannot produce WAV with that voice")
+        quote_input = {**cap_input, "model": model,
+                       "workload": {"kind": "inference", "operation": "speech_synthesis", "units": len(prompt)},
+                       "operation": {"kind": "speech_synthesis", "output": {"format": "wav"}, "speech_voice": voice}}
+        submission = {**cap_input, "model": model, "input": {"type": "speech_synthesis", "text": prompt, "voice": voice}}
+        options = {"app_ref": run_id}
+        endpoint = "/v1/inference"
+    else:
+        catalog, _ = gateway.json("/v1/catalog/offers")
+        entry = next((row for row in catalog["offers"] if row["id"] == offer_id), None)
+        require(entry is not None and entry["adapter"] == "connector_queue" and entry["pricing"]["kind"] == "video"
+                and any(row["kind"] == "text_to_video" and "mp4" in row["output"]["formats"]
+                        for row in entry.get("capabilities", [])), "The gateway does not expose that text-to-video offer")
+        model = entry["model"]
+        pricing = entry["pricing"]
+        quote_input = {**cap_input, "model": model, "provider": entry["provider"],
+                       "workload": {"kind": "video", "duration_seconds": min(pricing["durations_seconds"]),
+                                    "aspect_ratio": pricing["aspect_ratios"][0], "resolution": pricing["resolution"]},
+                       "operation": {"kind": "text_to_video", "output": {"format": "mp4"}}}
+        submission = {"video_prompt": "A slow turntable view of a blue ceramic cube.", "app_ref": run_id}
+        endpoint = "/v1/requests"
+
+    quote, _ = gateway.json("/v1/quotes/scoped?" + urlencode({"pinned_offer_id": offer_id}), body=quote_input)
+    terms = quote["input"]
+    require(quote["selected_offer_id"] == quote["pinned_offer_id"] == offer_id
+            and terms["max_total_usd_nanos"] == cap and not terms.get("fallback_offer_ids"),
+            "The signed quote did not pin the reviewed offer and cap")
+    chosen = next((row for row in quote["candidates"]
+                   if row["offer_id"] == offer_id and row["provider"] == entry["provider"]), None)
+    estimate = chosen.get("estimated_usd_nanos") if chosen else None
+    require(type(estimate) is int and 0 <= estimate <= cap, "The pinned estimate is unavailable or exceeds the cap")
+    offer = ConnectorOffer(offer_id, entry["provider"], model, entry.get("upstream_model"), estimate)
+    if not speech_model:
+        submission["input"] = terms
+    submission.update(quote_id=quote["id"], pinned_offer_id=offer_id)
+    print(f"Submitting {run_id} on {offer_id}, estimate {estimate} USD nanos (cap {cap})", flush=True)
+    _, request_id, path, trace = submit_once(gateway, endpoint, submission, run_id, **options)
+    return request_id, path, trace, offer
 
 
 def read_artifact(gateway, path, output, slot, media_type):
@@ -174,9 +244,9 @@ def read_artifact(gateway, path, output, slot, media_type):
     require(output["url"] == artifact_path and output["content_type"] == media_type,
             "Unexpected artifact path or media type")
     artifact = output["artifact"]
-    limit = MAX_RESPONSE if media_type == "image/png" else 8 * 1024 * 1024
+    limit = MAX_RESPONSE if media_type in MEDIA_TYPES["images"] else 8 * 1024 * 1024
     size = artifact["byte_length"]
-    require(artifact["slot"] == slot and isinstance(size, int) and 0 < size <= limit,
+    require(artifact["slot"] == slot and type(size) is int and 0 < size <= limit,
             "Invalid artifact slot or size")
     data, headers = gateway.request(artifact_path, max_bytes=size)
     require(headers.get_content_type() == media_type and len(data) == size,
@@ -191,8 +261,24 @@ def read_artifact(gateway, path, output, slot, media_type):
 def verify_artifact(gateway, path):
     result, _ = gateway.json(path + "/result")
     (image,) = result["result"]["images"]
-    data = read_artifact(gateway, path, image, 0, MEDIA_TYPES["images"])
+    data = read_artifact(gateway, path, image, 0, "image/png")
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), "The result is not a PNG")
+
+
+def verify_media_artifact(gateway, request_id, path, kind):
+    result, _ = gateway.json(path + "/result")
+    media_type = "video/mp4" if kind == "video" else "audio/wav"
+    output = result["result"][kind]
+    data = read_artifact(gateway, path, output, 0, media_type)
+    require(output["duration_ms"] > 0, "The media receipt did not report a positive duration")
+    if kind == "video":
+        download = f"/v1/videos/{request_id}/content"
+        raw, headers = gateway.request(download, max_bytes=len(data))
+        require(raw == data and headers.get_content_type() == media_type
+                and headers.get_all("X-TokenCraft-Content-Sha256") == [output["artifact"]["sha256"]],
+                "The video playback download differed from the native artifact")
+    else:
+        require(data[:4] == b"RIFF" and data[8:12] == b"WAVE", "The speech artifact is not a WAV")
 
 
 def verify_evidence(gateway, request_id, path, run_id, trace_id, offer=FIXTURE):
@@ -203,8 +289,9 @@ def verify_evidence(gateway, request_id, path, run_id, trace_id, offer=FIXTURE):
         (row["offer_id"], row["provider"], row["state"], row["adapter"], row["requested_model"])
         for row in route["attempts"]
     ]
-    require(route["admitted_offer_id"] == offer.id
-            and attempts == [(offer.id, offer.provider, "succeeded", "connector_queue", offer.upstream_model)],
+    require(route["admitted_offer_id"] == offer.id and len(attempts) == 1
+            and attempts[0][:4] == (offer.id, offer.provider, "succeeded", "connector_queue")
+            and (offer.upstream_model is None or attempts[0][4] == offer.upstream_model),
             "The trace did not record one successful attempt on the pinned connector")
     query = f"?app_ref={run_id}"
     history, _ = gateway.json("/v1/requests" + query)
@@ -214,6 +301,23 @@ def verify_evidence(gateway, request_id, path, run_id, trace_id, offer=FIXTURE):
     require(usage["app_ref"] == run_id and totals["estimated_usd_nanos"] == str(offer.estimated_usd_nanos)
             and all(totals[name] == 1 for name in ("requests", "succeeded", "completed_outputs", "provider_requests")),
             "Usage did not record one successful request and one output at the expected cost")
+    return totals
+
+
+def run_capped_media(first, peer, run_id, offer_id, cap, *, speech_model=None, voice=None):
+    request_id, path, trace, offer = admit_capped_media(first, run_id, offer_id, cap,
+                                                        speech_model=speech_model, voice=voice)
+    kind = "audio" if speech_model else "video"
+    wait_for_result(peer, path, timeout=120 if speech_model else 600, poll_seconds=2)
+    verify_media_artifact(peer, request_id, path, kind)
+    totals = verify_evidence(peer, request_id, path, run_id, trace, offer)
+    reported = {field: int(totals[field]) for field in ("provider_reported_usd_nanos", "supplier_settled_usd_nanos")
+                if totals.get(field) is not None}
+    require(all(0 <= amount <= cap for amount in reported.values()), "Recorded supplier cost exceeded the smoke cap")
+    print(f"{kind.title()} receipt, artifact, connector trace, scoped history, and usage passed.")
+    print("Recorded cost (USD nanos): " + (", ".join(f"{key}={value}" for key, value in reported.items())
+                                           if reported else "supplier USD amount unavailable"))
+    return request_id
 
 
 def verify_saved_result(gateway, path):
@@ -229,7 +333,9 @@ def verify_saved_result(gateway, path):
         outputs = result[kind] if kind == "images" else [result[kind]]
         require(isinstance(outputs, list) and 1 <= len(outputs) <= 8, "The saved result has an invalid output count")
         for slot, output in enumerate(outputs):
-            read_artifact(gateway, path, output, slot, MEDIA_TYPES[kind])
+            media_type = output["content_type"]
+            require(media_type in MEDIA_TYPES[kind], "The saved result has an unexpected media type")
+            read_artifact(gateway, path, output, slot, media_type)
             artifacts.append(f"{path}/artifacts/{slot}")
     fingerprint = sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
     return fingerprint, artifacts
@@ -280,14 +386,32 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--request-id", help="Verify an existing successful receipt using only GET requests")
     mode.add_argument("--fal-pilot", action="store_true", help="Submit one pinned fal pilot image with a $0.003 estimate")
+    mode.add_argument("--video-offer", help="Submit the shortest text-to-video clip on this public connector offer")
+    mode.add_argument("--speech-offer", help="Submit one short WAV speech request on this scoped connector offer")
+    parser.add_argument("--speech-model", help="Scoped model or release alias for --speech-offer")
+    parser.add_argument("--voice", help="Reviewed voice for --speech-offer")
+    parser.add_argument("--max-cost-usd-nanos", type=int, help="Required estimate cap for --video-offer or --speech-offer")
     parser.add_argument("--ca", help="PEM certificate bundle for a private HTTPS ingress")
     parser.add_argument("--revision", help="Verify this Git SHA before sending a scoped key and on every response")
     args = parser.parse_args()
     if args.revision is not None and not re.fullmatch(r"[0-9a-f]{40}", args.revision):
         parser.error("--revision must be a full lowercase Git SHA")
-    if args.fal_pilot and (args.revision is None or args.api.scheme != "https"
-                          or (args.peer is not None and args.peer.scheme != "https")):
-        parser.error("--fal-pilot requires HTTPS origins and an expected gateway --revision")
+    media_offer = args.video_offer if args.video_offer is not None else args.speech_offer
+    if (args.fal_pilot or media_offer is not None) and (args.revision is None or args.api.scheme != "https"
+                                                      or (args.peer is not None and args.peer.scheme != "https")):
+        parser.error("Paid media verification requires HTTPS origins and an expected gateway --revision")
+    if media_offer is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", media_offer):
+            parser.error("Use an exact catalog offer ID")
+        if args.max_cost_usd_nanos is None or not 0 <= args.max_cost_usd_nanos <= 1_000_000_000_000:
+            parser.error("Specify a valid --max-cost-usd-nanos for the selected offer")
+    elif args.max_cost_usd_nanos is not None:
+        parser.error("--max-cost-usd-nanos applies to --video-offer and --speech-offer")
+    if args.speech_offer is not None:
+        if not args.speech_model or not args.voice:
+            parser.error("--speech-offer requires --speech-model and --voice")
+    elif args.speech_model is not None or args.voice is not None:
+        parser.error("--speech-model and --voice apply to --speech-offer")
     if args.request_id is not None and not re.fullmatch(r"req_[A-Za-z0-9]{1,124}", args.request_id):
         parser.error("--request-id must be a native TokenCraft request ID")
     key = os.environ.get("TOKENCRAFT_SMOKE_API_KEY", "")
@@ -312,6 +436,10 @@ def main():
             print("Saved receipt, result, trace, scoped history, usage, and anonymous denials passed.")
             return
         run_id = "release-smoke-" + token_hex(12)
+        if media_offer is not None:
+            run_capped_media(first, peer, run_id, media_offer, args.max_cost_usd_nanos,
+                             speech_model=args.speech_model, voice=args.voice)
+            return
         offer = FAL_PILOT if args.fal_pilot else FIXTURE
         request_id, path, trace_id = admit(first, peer, run_id, offer, replay=not args.fal_pilot)
         wait_for_result(peer, path)

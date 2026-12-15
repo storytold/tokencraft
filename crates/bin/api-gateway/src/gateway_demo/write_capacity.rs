@@ -21,6 +21,7 @@ const CONNECTION_WAIT: Duration = Duration::from_secs(1);
 static ADMISSIONS: LazyLock<Lane> = LazyLock::new(|| Lane::new(6, 3));
 static CANCELLATIONS: LazyLock<Lane> = LazyLock::new(|| Lane::new(3, 2));
 static CONTENT_MUTATIONS: LazyLock<Lane> = LazyLock::new(|| Lane::new(2, 1));
+static EXPORT_SNAPSHOTS: LazyLock<Lane> = LazyLock::new(|| Lane::new(2, 1));
 static DEFAULT_PROJECTS: LazyLock<Lane> = LazyLock::new(|| Lane::new(2, 1));
 static CANCELLATION_RESERVE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(1)));
@@ -63,6 +64,10 @@ pub(super) struct Signals {
     content_mutation_capacity: usize,
     content_mutation_account_capacity: usize,
     content_mutation_rejected_total: u64,
+    export_snapshot_write_active: usize,
+    export_snapshot_write_capacity: usize,
+    export_snapshot_write_account_capacity: usize,
+    export_snapshot_write_rejected_total: u64,
     default_project_active: usize,
     default_project_capacity: usize,
     default_project_rejected_total: u64,
@@ -82,6 +87,10 @@ pub(super) fn signals() -> Signals {
         content_mutation_capacity: CONTENT_MUTATIONS.process_limit,
         content_mutation_account_capacity: CONTENT_MUTATIONS.account_limit,
         content_mutation_rejected_total: CONTENT_MUTATIONS.rejected.load(Ordering::Relaxed),
+        export_snapshot_write_active: EXPORT_SNAPSHOTS.active(),
+        export_snapshot_write_capacity: EXPORT_SNAPSHOTS.process_limit,
+        export_snapshot_write_account_capacity: EXPORT_SNAPSHOTS.account_limit,
+        export_snapshot_write_rejected_total: EXPORT_SNAPSHOTS.rejected.load(Ordering::Relaxed),
         default_project_active: DEFAULT_PROJECTS.active(),
         default_project_capacity: DEFAULT_PROJECTS.process_limit,
         default_project_rejected_total: DEFAULT_PROJECTS.rejected.load(Ordering::Relaxed),
@@ -152,6 +161,7 @@ pub(super) enum WriteKind {
     Admission,
     Cancellation,
     ContentMutation,
+    ExportSnapshot,
     DefaultProject,
 }
 
@@ -161,6 +171,7 @@ impl WriteKind {
             Self::Admission => &ADMISSIONS,
             Self::Cancellation => &CANCELLATIONS,
             Self::ContentMutation => &CONTENT_MUTATIONS,
+            Self::ExportSnapshot => &EXPORT_SNAPSHOTS,
             Self::DefaultProject => &DEFAULT_PROJECTS,
         }
     }
@@ -182,6 +193,7 @@ impl WriteKind {
             Self::Admission | Self::DefaultProject => ApiError::DatabaseBusy,
             Self::Cancellation => ApiError::CancellationBusy,
             Self::ContentMutation => ApiError::ContentMutationBusy,
+            Self::ExportSnapshot => ApiError::ExportCapacity,
         }
     }
 
@@ -200,7 +212,7 @@ impl WriteKind {
         let permits = Permits::acquire(self, account).await?;
         let (lock_timeout, statement_timeout) = match self {
             Self::Admission => (20_000, 24_000),
-            Self::Cancellation | Self::ContentMutation => (3_500, 5_000),
+            Self::Cancellation | Self::ContentMutation | Self::ExportSnapshot => (3_500, 5_000),
             Self::DefaultProject => (1_500, 2_000),
         };
         let begin = async {
@@ -267,10 +279,11 @@ impl Drop for WriteTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway_demo::capacity::SHARED_POOL_LIMIT;
+    use crate::gateway_demo::capacity::{POOL_SLOTS_TEST_LOCK, SHARED_POOL_LIMIT};
 
     #[tokio::test]
     async fn cancellation_can_use_its_reserve_while_shared_slots_are_full() {
+        let _shared_pool = POOL_SLOTS_TEST_LOCK.lock().await;
         let shared = Arc::clone(&POOL_SLOTS)
             .acquire_many_owned(SHARED_POOL_LIMIT as u32)
             .await

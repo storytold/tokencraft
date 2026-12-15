@@ -133,6 +133,7 @@ def verify(gateway, directory, settings, session, account, project):
 
             quote, _ = call(port, root, 200, method="POST", headers=auth, body=dict(body, dry_run=True))
             chosen, = [row for row in quote["candidates"] if row["selected"]]
+            assert chosen["live"] is True
             assert chosen["estimated_usd_nanos"] == 100 and quote["expires_at"] and not connector.jobs
             dispatch(dict(body, n=2), "image-count-limit", 400)
             dispatch(dict(body, max_total_usd_nanos=99), "image-cost-limit", 400)

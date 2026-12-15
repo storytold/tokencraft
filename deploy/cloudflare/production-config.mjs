@@ -2,15 +2,13 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gatewayRoutes } from "./production-routes.mjs";
 import { stagesStripeCheckout } from "./gateway-runtime.mjs";
-import { compareRelease } from "./production-release.mjs";
+import { compareRelease, isGatewayImageReference } from "./production-release.mjs";
 
 const [image, revision, gatewayRevision = revision] = process.argv.slice(2);
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
-if (!/^[a-f0-9]{32}$/.test(accountId ?? "") ||
-    !/^[a-f0-9]{40}$/.test(revision ?? "") ||
+if (!/^[a-f0-9]{40}$/.test(revision ?? "") ||
     !/^[a-f0-9]{40}$/.test(gatewayRevision ?? "") ||
-    !image?.startsWith(`registry.cloudflare.com/${accountId}/tokencraft-gateway@sha256:`) ||
-    !/@sha256:[a-f0-9]{64}$/.test(image)) {
+    !isGatewayImageReference(image, accountId)) {
   throw new Error("Set CLOUDFLARE_ACCOUNT_ID and pass the pinned gateway image and full source revision");
 }
 
@@ -28,6 +26,11 @@ if (release.source_revision !== revision || release.static_preview === true || r
 const providerPilot = process.env.TOKENCRAFT_PROVIDER_PILOT === "true";
 const artcraft = process.env.TOKENCRAFT_ARTCRAFT_INFERENCE === "true";
 const connectors = providerPilot || artcraft;
+const storageImportOrigin = process.env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN || undefined;
+const managedStorageOrigin = process.env.TOKENCRAFT_MANAGED_STORAGE_ORIGIN || undefined;
+if (!connectors && (storageImportOrigin || managedStorageOrigin)) {
+  throw new Error("Enable fal or ArtCraft inference before configuring Storage Craft import or managed storage");
+}
 const stripe = stagesStripeCheckout(process.env.TOKENCRAFT_STRIPE_CHECKOUT);
 const busyGateway = connectors || stripe;
 const disableByokAndWorkflows = process.env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS !== "false";
@@ -59,7 +62,9 @@ console.log(JSON.stringify({
     TOKENCRAFT_MCP_CLIENTS: JSON.stringify(mcpClients),
     TOKENCRAFT_ARTCRAFT_ISSUER: "https://auth.craft.ing/realms/artcraft",
     TOKENCRAFT_ARTCRAFT_CLIENT_ID: "craft-tokencraft",
-    TOKENCRAFT_STORAGE_CRAFT_ORIGIN: process.env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN || undefined,
+    TOKENCRAFT_STORAGE_CRAFT_ORIGIN: storageImportOrigin,
+    TOKENCRAFT_MANAGED_STORAGE_ORIGIN: managedStorageOrigin,
+    TOKENCRAFT_MANAGED_STORAGE_WRITES: process.env.TOKENCRAFT_MANAGED_STORAGE_WRITES || undefined,
   },
   triggers: { crons: busyGateway ? ["* * * * *"] : [] },
   ...(busyGateway && { observability: { enabled: true, logs: { invocation_logs: false } } }),

@@ -25,7 +25,8 @@ jobs:
       - name: Verify the console and gateway release check
         run: |
           python3 -B -m unittest discover -s scripts -p test_smoke_hosted_console.py
-          node --test deploy/cloudflare/{gateway-runtime,production-profile,production-release}.test.mjs
+          python3 -B -m unittest discover -s scripts -p test_cloudflare_release_gates.py
+          node --experimental-vm-modules --test deploy/cloudflare/*.test.mjs
       - name: Install Rust and verify PostgreSQL tools
         run: |
           rustup show
@@ -39,6 +40,14 @@ jobs:
         run: |
           python3 -B -m unittest discover -s deploy/monitoring
           node --check deploy/monitoring/web/console.js
+      - name: Verify operations alert timing and recovery
+        working-directory: deploy/monitoring
+        run: |
+          docker run --rm --network none \
+            --mount "type=bind,source=$PWD,target=/rules,readonly" \
+            --workdir /rules --entrypoint /bin/promtool \
+            quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438 \
+            test rules tokencraft-monitor.rules.test.yml
       - name: Test the launcher, provider mappings, shared enums, and Rust SDK
         run: cargo test --locked -p tokencraft -p provider_mapping -p payment_providers -p enums -p tokencraft_sdk
       - name: Check gateway contracts and run the bundled connector
@@ -274,10 +283,20 @@ jobs:
           python3 -B scripts/smoke_chat_tool_results.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify queued provider credential rotation and revocation
         run: python3 -B scripts/smoke_provider_credentials.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify personal provider credentials and sandbox checkout
-        run: python3 -B scripts/smoke_consumer_byok.py target/debug/api-gateway target/debug/admin-cli --checkout
-      - name: Verify production billing off and staged Stripe
-        run: python3 -B scripts/smoke_commerce_off.py target/debug/api-gateway target/debug/admin-cli
+      - name: Build the console for gateway browser rehearsals
+        working-directory: frontend
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npx playwright install --with-deps --only-shell chromium
+      - name: Verify personal provider credentials and sandbox checkout through the console
+        env:
+          PLAYWRIGHT_MODULE: ${{ github.workspace }}/frontend/node_modules/playwright
+        run: python3 -B scripts/smoke_consumer_byok.py target/debug/api-gateway target/debug/admin-cli --console frontend/dist --checkout
+      - name: Verify commerce off and staged Stripe through the console
+        env:
+          PLAYWRIGHT_MODULE: ${{ github.workspace }}/frontend/node_modules/playwright
+        run: python3 -B scripts/smoke_commerce_off.py target/debug/api-gateway target/debug/admin-cli --console frontend/dist
       - name: Verify supplier reconciliation and cost review authorization
         run: |
           python3 -B scripts/smoke_cost_reconciliation.py target/debug/api-gateway target/debug/admin-cli
@@ -288,7 +307,7 @@ jobs:
         run: python3 -B scripts/smoke_rate_admission.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify automatic event retirement and cold retrieval
         run: python3 -B scripts/smoke_event_archives.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify artifact publication and download backpressure
+      - name: Verify artifact publication, download backpressure, and storage recovery
         run: python3 -B scripts/smoke_artifact_downloads.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify retained content restore and removal
         run: python3 -B scripts/smoke_content_restore.py target/debug/api-gateway target/debug/admin-cli
@@ -476,8 +495,11 @@ jobs:
           expected_assets = {
               path.relative_to(dist).as_posix(): sha256(path.read_bytes()).hexdigest()
               for path in (dist / "assets").iterdir()
-              if path.is_file() and path.suffix in {".js", ".css"}
+              if path.is_file() and path.suffix in {".js", ".css", ".woff2"}
           }
+          for name in ("brand/tokencraft-hero-centered-prism-light.webp",
+                       "brand/tokencraft-hero-centered-prism.webp", "brand/tokencraft-mark.svg"):
+              expected_assets[name] = sha256((dist / name).read_bytes()).hexdigest()
           manifest = json.loads((dist / "release.json").read_bytes())
           assert expected_assets and manifest["assets_sha256"] == expected_assets
           PY

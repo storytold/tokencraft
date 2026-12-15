@@ -1,15 +1,15 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    io::{Cursor, Read},
+    io::Read,
     time::{Duration, SystemTime},
 };
 
 use anyhow::{ensure, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use image::codecs::png::PngDecoder;
 use reqwest::{header, Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedSemaphorePermit;
 
 use db_queries::gateway_requests::workflow_frames;
 
@@ -26,6 +26,7 @@ use super::{
     completion::{CompletionGrant, CompletionTokens},
     payloads::Payloads,
     queue::{read_body, Observation, RateLimit, ResponseError, Submission},
+    raster_image,
     video,
 };
 use db_queries::gateway_requests::{queued_runs::{ClaimedQueuePoll, ProviderCharge}, ClaimedProviderRun};
@@ -737,8 +738,8 @@ impl Connector {
     }
 
     pub(in crate::gateway_demo) async fn image_preview(
-        &self, handle: &str, aspect_ratio: &str, after: u8,
-    ) -> Option<(u8, Vec<u8>)> {
+        &self, handle: &str, aspect_ratio: &str, after: u8, permit: OwnedSemaphorePermit,
+    ) -> Option<(u8, Vec<u8>, OwnedSemaphorePermit)> {
         use super::super::image_previews::{MAX_PREVIEW_BYTES, PREVIEW_SEQUENCE};
 
         if !valid_handle(handle) {
@@ -755,8 +756,11 @@ impl Connector {
             return None;
         }
         let bytes = read_body(response, MAX_PREVIEW_BYTES).await.ok()?;
-        let frame = tokio::task::spawn_blocking(move || png(bytes, 0, ratio, None)).await.ok()??;
-        Some((sequence, frame.bytes))
+        // A disconnected client can drop the wait while the decoder is still running.
+        tokio::task::spawn_blocking(move || {
+            let frame = raster_image::png(bytes, 0, ratio, None)?;
+            Some((sequence, frame.bytes, permit))
+        }).await.ok()?
     }
 
     fn authorize(&self, request: reqwest::RequestBuilder, key: Option<&header::HeaderValue>)
@@ -981,9 +985,9 @@ impl Connector {
                     }
                     let image = tokio::task::spawn_blocking(move || match spec {
                         ArtifactSpec::Svg => svg(bytes, slot, ratio),
-                        ArtifactSpec::Png => png(bytes, slot, ratio, background),
-                        ArtifactSpec::Jpeg => super::raster_image::jpeg(bytes, slot, ratio, background),
-                        ArtifactSpec::Webp => super::raster_image::webp(bytes, slot, ratio, background),
+                        ArtifactSpec::Png => raster_image::png(bytes, slot, ratio, background),
+                        ArtifactSpec::Jpeg => raster_image::jpeg(bytes, slot, ratio, background),
+                        ArtifactSpec::Webp => raster_image::webp(bytes, slot, ratio, background),
                         ArtifactSpec::Gif => animation.and_then(|(size, animation)| super::animated_gif::verify(bytes, size, animation)),
                         _ => None,
                     })
@@ -1006,12 +1010,10 @@ impl Connector {
                     .and_then(|ratio| video_dimensions(ratio, &resolution))
                     .ok_or(Unavailable)?;
                 let (bytes, reported) = self.artifact(task, 0, ArtifactSpec::Mp4, fresh_key).await?;
-                video::parse(bytes, duration_seconds, expected_size)
-                    .map(|mut video| {
-                        video.provider_reported_seed = reported.video_seed;
-                        FetchedMedia::Video(video)
-                    })
-                    .ok_or(InvalidArtifact)
+                let mut video = tokio::task::spawn_blocking(move || video::parse(bytes, duration_seconds, expected_size))
+                    .await.map_err(|_| Unavailable)?.ok_or(InvalidArtifact)?;
+                video.provider_reported_seed = reported.video_seed;
+                Ok(FetchedMedia::Video(video))
             }
             Workload::Audio {
                 duration_seconds,
@@ -1214,19 +1216,6 @@ fn video_size((width, height): (u32, u32), label: &str) -> Option<(u32, u32)> {
         (long, short)
     } else {
         (short, long)
-    })
-}
-
-fn png(bytes: Vec<u8>, slot: i16, ratio: (u32, u32), background: Option<ImageBackground>) -> Option<FetchedImage> {
-    let decoder = PngDecoder::with_limits(Cursor::new(&bytes), super::raster_image::limits()).ok()?;
-    let (width, height) = super::raster_image::decoded_dimensions(decoder, ratio, background)?;
-    Some(FetchedImage {
-        slot,
-        content_type: artifacts::PNG,
-        animation: None,
-        width,
-        height,
-        bytes,
     })
 }
 

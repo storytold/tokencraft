@@ -8,13 +8,16 @@ import math
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from plugin_traffic import parse_sample as plugin_sample
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from http_probe import fetch_probe
 
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 REQUEST_ID = re.compile(r"req_[a-zA-Z0-9]{26}")
@@ -22,15 +25,19 @@ SECRET = re.compile(r"[A-Za-z0-9_-]{32,128}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 INSTANCE_ID = re.compile(r"[0-9a-f]{32}")
 BINDING_KINDS = ("local", "connector", "poll", "lookup")
-KINDS = {"gateway", "worker", "combined", "plugin", "compute", "upstream", "gpu"}
+KINDS = {"ingress", "gateway", "worker", "combined", "plugin", "compute", "upstream", "gpu"}
 REPLICA_ROLES = {"gateway": "api", "worker": "worker", "combined": "combined"}
 READ_CAPACITY_PREFIXES = ("usage_reports", "request_history")
 READ_CAPACITY_GAUGES = ("active", "capacity")
 READ_CAPACITY_COUNTERS = ("rejected_total", "timed_out_total")
+SNAPSHOT_WRITE_GAUGES = ("export_snapshot_write_active", "export_snapshot_write_capacity",
+                         "export_snapshot_write_account_capacity")
+SNAPSHOT_WRITE_COUNTER = "export_snapshot_write_rejected_total"
 CHECKS = {"database", "migrations", "worker", "provider_worker", "artifact_storage"}
 CHECK_STATES = {"checking", "ready", "unavailable", "not_configured", "external"}
 DRAIN_COUNTS = ("unresolved_requests", "active_workflows", "pending_webhooks")
 QUEUE_SAMPLE_LIMIT = 5001
+PROBE_TIMEOUT = 3
 GPU_FIELDS = {
     "DCGM_FI_DEV_GPU_UTIL": ("gpu_utilization_percent", max, 0, 100),
     "DCGM_FI_DEV_GPU_TEMP": ("gpu_temperature_celsius", max, 0, 150),
@@ -286,6 +293,8 @@ def load_config(path):
             raise ValueError("plugin health uses /internal/monitoring")
         if kind in REPLICA_ROLES and destination.path != "/internal/capacity":
             raise ValueError("replica health uses /internal/capacity")
+        if kind == "ingress" and destination.path != "/ready":
+            raise ValueError("ingress health uses /ready")
         if kind == "gpu" and destination.path != "/metrics":
             raise ValueError("GPU exporter uses /metrics")
         if kind in {"plugin", *REPLICA_ROLES} and not target.get("token_env"):
@@ -303,34 +312,13 @@ def load_config(path):
             "alerts": policy, "preflight": data.get("preflight"), "logs": data.get("logs", [])}
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
 def read_probe(url, token, max_bytes):
     headers = {"User-Agent": "TokenCraft-Operations/1", "Accept-Encoding": "identity"}
     if token:
         headers["Authorization"] = "Bearer " + token
     if urlsplit(url).path == "/internal/monitoring":
         headers["Accept"] = "application/json"
-    # Honor no ambient proxy settings. Never send the token to a redirect.
-    opener = build_opener(ProxyHandler({}), NoRedirect())
-    with opener.open(Request(url, headers=headers), timeout=3) as response:
-        if not max_bytes:
-            return response.status, b""
-        body = bytearray()
-        deadline = time.monotonic() + 3
-        while len(body) <= max_bytes:
-            if time.monotonic() >= deadline:
-                raise TimeoutError()
-            chunk = response.read1(min(8192, max_bytes + 1 - len(body)))
-            if not chunk:
-                break
-            body.extend(chunk)
-        if len(body) > max_bytes:
-            raise ValueError("probe response too large")
-        return response.status, body
+    return fetch_probe(url, headers, max_bytes, PROBE_TIMEOUT)
 
 
 def replica_sample(payload, kind):
@@ -351,6 +339,13 @@ def replica_sample(payload, kind):
         result[active] = require_int(value.get(active), active, 0, result[capacity])
         for key in counters:
             result[key] = require_int(value.get(key), key, 0, 2**53 - 1)
+    if kind != "worker" and any(key in value for key in (*SNAPSHOT_WRITE_GAUGES, SNAPSHOT_WRITE_COUNTER)):
+        active, capacity, account_capacity = SNAPSHOT_WRITE_GAUGES
+        result[capacity] = require_int(value.get(capacity), capacity, 1, 65536)
+        result[active] = require_int(value.get(active), active, 0, result[capacity])
+        result[account_capacity] = require_int(value.get(account_capacity), account_capacity, 1, result[capacity])
+        counter = SNAPSHOT_WRITE_COUNTER
+        result[counter] = require_int(value.get(counter), counter, 0, 2**53 - 1)
     instance_id = value.get("instance_id")
     if instance_id is not None:
         if not isinstance(instance_id, str) or not INSTANCE_ID.fullmatch(instance_id):
@@ -409,12 +404,20 @@ def observe_target(target, read=read_probe):
         max_bytes = 262144 if kind == "gpu" else 65536 if kind in REPLICA_ROLES or expected else 0
         if kind == "plugin":
             max_bytes = 8192
+        if kind == "ingress":
+            max_bytes = 1024
         status, payload = read(target["url"], target["token"], max_bytes)
         if kind == "plugin":
             if status == 200:
                 result["plugin"] = plugin_sample(payload)
             elif status != 204:
                 state, reason = "unknown", "plugin_contract"
+        elif kind == "ingress":
+            readiness = json.loads(payload)
+            if status != 200 or not isinstance(readiness, dict) or type(readiness.get("ready")) is not bool:
+                raise ValueError("invalid ingress readiness")
+            if not readiness["ready"]:
+                state, reason = "down", "not_ready"
         elif kind in REPLICA_ROLES:
             ready, signals, bindings = replica_sample(payload, kind)
             if not ready:

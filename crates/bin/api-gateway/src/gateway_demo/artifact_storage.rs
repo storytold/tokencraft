@@ -6,27 +6,42 @@ use db_queries::gateway_requests::artifacts::ArtifactData;
 use ids::GatewayRequestId;
 use ring::rand::{SecureRandom, SystemRandom};
 
-use super::{archive_blobs::{BAD_OBJECT, IO_ERROR}, artifact_files::FileStore, readiness::Readiness};
+use super::{archive_blobs::{BAD_OBJECT, IO_ERROR}, artifact_files::FileStore, managed_storage::ManagedStorage, readiness::Readiness};
 use bucket::BucketStore;
+
+const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(super) struct ArtifactStorage {
     files: Option<Arc<FileStore>>,
     bucket: Option<Arc<BucketStore>>,
+    managed: Option<Arc<BucketStore>>,
+    pub(super) managed_client: Option<Arc<ManagedStorage>>,
 }
 
 impl ArtifactStorage {
     pub(super) fn load() -> anyhow::Result<Option<Self>> {
         let files = FileStore::load()?.map(Arc::new);
         let bucket = BucketStore::load()?.map(Arc::new);
-        Ok((files.is_some() || bucket.is_some()).then_some(Self { files, bucket }))
+        let managed_client = ManagedStorage::load()?.map(Arc::new);
+        let managed = managed_client.as_ref().map(|client| Arc::new(BucketStore::managed(Arc::clone(client))));
+        Ok((files.is_some() || bucket.is_some() || managed.is_some())
+            .then_some(Self { files, bucket, managed, managed_client }))
     }
 
     pub(super) fn backend(&self) -> &'static str {
-        if self.bucket.is_some() {
+        if self.managed.is_some() {
+            "storagecraft"
+        } else if self.bucket.is_some() {
             "s3"
         } else {
             "filesystem"
         }
+    }
+
+    fn managed_writer(&self) -> Option<&BucketStore> {
+        self.managed_client.as_ref().filter(|client| client.writes)?;
+        self.managed.as_deref()
     }
 
     pub(super) async fn write(
@@ -35,11 +50,13 @@ impl ArtifactStorage {
         request: &GatewayRequestId,
         payload: Vec<u8>,
     ) -> anyhow::Result<ArtifactData> {
-        if let Some(bucket) = &self.bucket {
+        if let Some(bucket) = self.managed_writer().or(self.bucket.as_deref()) {
             return bucket.write(pool, request, payload).await.map(ArtifactData::Bucket);
         }
-        let files = self.files.as_ref().ok_or_else(|| anyhow::anyhow!(IO_ERROR))?;
-        files.write(pool, request, payload).await.map(ArtifactData::File)
+        if let Some(files) = &self.files {
+            return files.write(pool, request, payload).await.map(ArtifactData::File);
+        }
+        Ok(ArtifactData::Inline(payload))
     }
 
     pub(super) async fn read_file(
@@ -61,7 +78,8 @@ impl ArtifactStorage {
         target: &str,
         size: usize,
     ) -> Result<Vec<u8>, &'static str> {
-        self.bucket.as_ref().filter(|bucket| bucket.target() == target).ok_or(IO_ERROR)?
+        [self.managed.as_ref(), self.bucket.as_ref()].into_iter().flatten()
+            .find(|bucket| bucket.target() == target).ok_or(IO_ERROR)?
             .read(pool, request, key, size).await
     }
 
@@ -71,22 +89,31 @@ impl ArtifactStorage {
                 let (files, pool, readiness) = (Arc::clone(files), pool.clone(), Arc::clone(&readiness));
                 readiness.tasks().spawn(async move { files.sweep_forever(&pool, &readiness).await });
             }
-            if let Some(bucket) = &self.bucket {
+            for bucket in [&self.bucket, &self.managed].into_iter().flatten() {
                 Arc::clone(bucket).spawn_cleanup(pool.clone(), Arc::clone(&readiness));
+            }
+            if let Some(storage) = &self.managed_client {
+                Arc::clone(storage).spawn_cleanup(pool.clone(), Arc::clone(&readiness));
             }
         }
         readiness.tasks().spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_secs(5));
+            let mut timer = tokio::time::interval(PROBE_INTERVAL);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             while readiness.work_tick(&mut timer).await {
-                let mut available = true;
-                if let Some(files) = &self.files {
-                    available = files.probe(&pool).await.is_ok();
-                }
-                if let Some(bucket) = &self.bucket {
-                    available &= bucket.probe(&pool).await;
-                }
-                readiness.artifact_observed(available);
+                let files_available = match &self.files {
+                    Some(files) => files.probe(&pool).await.is_ok(),
+                    None => true,
+                };
+                let check = async |store: &Option<Arc<BucketStore>>| match store {
+                    Some(store) => tokio::time::timeout(REMOTE_PROBE_TIMEOUT, store.probe(&pool)).await.unwrap_or(false),
+                    None => true,
+                };
+                let remote = async {
+                    let (bucket, managed) = tokio::join!(check(&self.bucket), check(&self.managed));
+                    bucket && managed
+                };
+                let Some(remote_available) = readiness.run_until_shutdown(remote).await else { break };
+                readiness.artifact_observed(files_available && remote_available);
             }
         });
     }

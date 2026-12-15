@@ -145,15 +145,24 @@ pub(super) async fn read_artifact(
 async fn verified_artifact(
     pool: &sqlx::PgPool, security: &Security, row: &db::Run, run: &WorkflowRunId, node: &str,
 ) -> ApiResult<(Vec<u8>, String, String)> {
-    decode_artifact(security, row, run, node, db::read_tool_artifact(pool, run, node).await?)
+    decode_artifact(pool, security, row, run, node, db::read_tool_artifact(pool, run, node).await?).await
 }
 
-fn decode_artifact(
-    security: &Security, row: &db::Run, run: &WorkflowRunId, node: &str, artifact: Option<db::ToolArtifact>,
+async fn decode_artifact(
+    pool: &sqlx::PgPool, security: &Security, row: &db::Run, run: &WorkflowRunId, node: &str, artifact: Option<db::StoredToolArtifact>,
 ) -> ApiResult<(Vec<u8>, String, String)> {
     let artifact = artifact.ok_or_else(|| ApiError::NotFound("workflow tool artifact is unavailable".into()))?;
     let tag = artifact_binding(row, run, node, &artifact.content_type, &artifact.sha256);
-    let bytes = security.payloads.open(&tag, &artifact.ciphertext).ok_or_else(runner::unavailable)?;
+    let ciphertext = match (artifact.ciphertext, artifact.managed_key, artifact.managed_size, artifact.managed_target) {
+        (Some(payload), None, None, None) => payload,
+        (None, Some(key), Some(size), Some(target)) => {
+            let busy = || ApiError::ServiceUnavailable("workflow file storage is unavailable".into());
+            let storage = security.storage.as_ref().filter(|storage| storage.target() == target).ok_or_else(busy)?;
+            storage.read(pool, &key, size as usize).await.map_err(|_| busy())?
+        }
+        _ => return Err(runner::unavailable()),
+    };
+    let bytes = security.payloads.open(&tag, &ciphertext).ok_or_else(runner::unavailable)?;
     if sha(&bytes) != artifact.sha256 {
         return Err(runner::unavailable());
     }
@@ -183,7 +192,7 @@ pub(super) async fn download(
     let artifact = content_read(pool, async |connection| {
         Ok(db::read_tool_artifact(connection, &row.id, node).await?)
     }).await?;
-    let (bytes, content_type, sha256) = decode_artifact(security, row, &row.id, node, artifact)?;
+    let (bytes, content_type, sha256) = decode_artifact(pool, security, row, &row.id, node, artifact).await?;
     let extension = match content_type.as_str() {
         "image/png" => "png",
         "image/jpeg" => "jpg",

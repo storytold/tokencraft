@@ -30,6 +30,8 @@ The console shows exact USD wallet prices and balances. It keeps at least two de
 
 Craft Wallet applies account-wide checkout and balance limits and can pause creation of new job reservations. TokenCraft shows the applicable limit when a top-up is declined and waits for processor confirmation before displaying a closed checkout receipt. When a spending pause or account closure declines a reservation, the worker ends the queued request before provider dispatch. The worker continues settling holds it already obtained. [Wallet admission controls](https://github.com/storytold/craft-service-infrastructure/blob/main/craft-wallet/README.md#admission-controls)
 
+Each sandbox worker can advance up to four wallet jobs at a time. On shutdown it stops claiming new jobs and gives active jobs time to record their results. If the worker exits before recording a result, a later claim retries the wallet operation with the same request ID.
+
 The wallet integration leaves existing hosted checkout and TokenCraft credit balances intact in their normal deployments. Keep the wallet credential and worker running while reconciling sandbox operations. Use a fresh database before changing a sandbox gateway to ordinary or hosted mode. Production wallet funding requires the separate merchant, policy, and operations gates in the linked design.
 
 ## Stage Stripe infrastructure on Cloudflare

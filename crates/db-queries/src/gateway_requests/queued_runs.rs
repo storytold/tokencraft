@@ -33,6 +33,7 @@ pub struct PollBindings<'a> {
 pub async fn claim_queue_poll(
     pool: &PgPool,
     bindings: PollBindings<'_>,
+    accepts_work: impl Fn() -> bool,
 ) -> sqlx::Result<Option<ClaimedQueuePoll>> {
     let lane = QueueLane::ProviderPoll;
     let Some(mut tx) = lane.begin(pool).await? else {
@@ -136,6 +137,10 @@ pub async fn claim_queue_poll(
     )
     .fetch_optional(&mut *tx)
     .await?;
+    if !accepts_work() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
     tx.commit().await?;
     Ok(poll)
 }

@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use ids::GatewayRequestId;
 use sqlx::{PgConnection, PgPool};
 
+use super::queue_turns::begin_claim;
+
 pub(super) async fn lock_request(conn: &mut PgConnection, request: &str) -> sqlx::Result<bool> {
     let row = sqlx::query_scalar::<_, String>(
         "SELECT id FROM gateway_requests WHERE id = $1 AND adapter = 'connector_queue' FOR UPDATE",
@@ -99,8 +101,13 @@ pub struct Lookup {
     pub admission_span_id: Option<String>,
 }
 
-pub async fn claim_lookup(pool: &PgPool, bindings: &[String]) -> sqlx::Result<Option<Lookup>> {
-    sqlx::query_as(
+pub async fn claim_lookup(
+    pool: &PgPool,
+    bindings: &[String],
+    accepts_work: impl Fn() -> bool,
+) -> sqlx::Result<Option<Lookup>> {
+    let mut tx = begin_claim(pool).await?;
+    let lookup = sqlx::query_as(
         "WITH eligible AS (
              SELECT r.id, p.binding_digest, r.trace_id, r.admission_span_id
              FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id
@@ -127,8 +134,14 @@ pub async fn claim_lookup(pool: &PgPool, bindings: &[String]) -> sqlx::Result<Op
          FROM leased JOIN eligible ON eligible.id = leased.request_id",
     )
     .bind(bindings)
-    .fetch_optional(pool)
-    .await
+    .fetch_optional(&mut *tx)
+    .await?;
+    if !accepts_work() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(lookup)
 }
 
 /// Preserve the original receipt lookup window and fence the delay by its current lease.

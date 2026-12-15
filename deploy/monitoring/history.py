@@ -30,6 +30,10 @@ class History:
                     observed_at INTEGER PRIMARY KEY,
                     data TEXT NOT NULL CHECK (json_valid(data))
                 );
+                CREATE TABLE IF NOT EXISTS sample_target_states (
+                    observed_at INTEGER PRIMARY KEY,
+                    states TEXT NOT NULL CHECK (json_valid(states))
+                );
                 CREATE TABLE IF NOT EXISTS alert_state (
                     key TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
@@ -46,6 +50,7 @@ class History:
                     PRIMARY KEY (key, opened_at)
                 );
                 CREATE INDEX IF NOT EXISTS incidents_history ON incidents (opened_at DESC);
+                CREATE INDEX IF NOT EXISTS incidents_resolved ON incidents (resolved_at);
             """)
             with db:
                 db.execute("BEGIN IMMEDIATE")
@@ -94,6 +99,8 @@ class History:
             if latest is not None and at <= latest:
                 raise ValueError("collector clock must advance")
             db.execute("INSERT INTO samples VALUES (?, ?)", (at, json.dumps(snapshot, allow_nan=False)))
+            states = {name: target["status"] for name, target in snapshot["targets"].items()}
+            db.execute("INSERT INTO sample_target_states VALUES (?, ?)", (at, json.dumps(states, separators=(",", ":"))))
             previous = {row["key"]: row for row in db.execute("SELECT * FROM alert_state")}
             for key, (title, unhealthy) in evaluations.items():
                 last = previous.pop(key, None)
@@ -119,6 +126,7 @@ class History:
                 db.execute("DELETE FROM alert_state WHERE key = ?", (key,))
             cutoff = at - self.retention_seconds
             db.execute("DELETE FROM samples WHERE observed_at < ?", (cutoff,))
+            db.execute("DELETE FROM sample_target_states WHERE observed_at < ?", (cutoff,))
             db.execute("DELETE FROM incidents WHERE resolved_at < ?", (cutoff,))
             db.execute("DELETE FROM request_investigations WHERE observed_at < ?", (cutoff,))
 
@@ -137,19 +145,41 @@ class History:
                 ORDER BY sequence DESC LIMIT 200
             """, (cell, scope, now - self.retention_seconds))]
 
+    def latest_sample_time(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT max(observed_at) FROM samples").fetchone()[0]
+
     def overview(self):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN")
             row = db.execute("SELECT data FROM samples ORDER BY observed_at DESC LIMIT 1").fetchone()
-            incidents = db.execute("""
+            active = db.execute("""
                 SELECT key, title, opened_at, resolved_at FROM incidents
-                ORDER BY resolved_at IS NOT NULL, opened_at DESC LIMIT 200
+                WHERE resolved_at IS NULL
+                ORDER BY opened_at DESC, key
             """).fetchall()
-        return json.loads(row["data"]) if row else None, [dict(item) for item in incidents]
+            recovered = db.execute("""
+                SELECT key, title, opened_at, resolved_at FROM incidents
+                WHERE resolved_at IS NOT NULL
+                ORDER BY resolved_at DESC, opened_at DESC, key LIMIT 200
+            """).fetchall()
+        return json.loads(row["data"]) if row else None, [dict(item) for item in active + recovered]
 
     def active_incidents(self):
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute("SELECT * FROM incidents WHERE resolved_at IS NULL")]
+
+    def metric_state(self, resolved_since):
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT data FROM samples ORDER BY observed_at DESC LIMIT 1").fetchone()
+            incidents = db.execute("""
+                -- A reopened incident takes precedence over its earlier recoveries.
+                SELECT key, CASE WHEN max(resolved_at IS NULL) = 0 THEN max(resolved_at) END AS resolved_at
+                FROM incidents WHERE resolved_at IS NULL OR resolved_at >= ?
+                GROUP BY key
+            """, (resolved_since,)).fetchall()
+        return json.loads(row["data"]) if row else None, [dict(item) for item in incidents]
 
     def series(self, metric, since, bucket_seconds, identifier, subject=None, scope=None):
         root, *parts = HISTORY_FIELDS[metric]
@@ -157,8 +187,10 @@ class History:
             parts.insert(2, subject)
         scope_parts = ("scopes", scope) if scope else ()
         path = "$." + ".".join(json.dumps(part) for part in (root, identifier, *scope_parts, *parts))
-        state_path = "$.targets." + json.dumps(identifier) + ".status"
-        with closing(self.connect()) as db:
+        target_key = json.dumps(identifier)
+        state_path = f"$.targets.{target_key}.status"
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN")
             rows = db.execute("""
                 WITH selected AS (
                     SELECT max(observed_at) AS observed_at FROM samples
@@ -171,14 +203,18 @@ class History:
             """, (since, since, bucket_seconds, path, state_path)).fetchall()
             summary = None
             if root == "targets":
+                # Read full snapshots only for samples written by an older collector.
                 summary = dict(db.execute("""
                     WITH states AS (
-                        SELECT json_extract(data, ?) AS status FROM samples WHERE observed_at >= ?
+                        SELECT coalesce(CASE WHEN p.observed_at IS NOT NULL THEN json_extract(p.states, ?)
+                                             ELSE json_extract(s.data, ?) END, 'unknown') AS status
+                        FROM samples s LEFT JOIN sample_target_states p USING (observed_at)
+                        WHERE s.observed_at >= ?
                     )
                     SELECT count(*) FILTER (WHERE status = 'up') AS up,
                            count(*) FILTER (WHERE status = 'degraded') AS degraded,
                            count(*) FILTER (WHERE status = 'down') AS down,
-                           count(*) FILTER (WHERE status IS NULL OR status = 'unknown') AS unknown
+                           count(*) FILTER (WHERE status = 'unknown') AS unknown
                     FROM states
-                """, (state_path, since)).fetchone())
+                """, (f"$.{target_key}", state_path, since)).fetchone())
         return {"points": [dict(row) for row in rows], "availability": summary}

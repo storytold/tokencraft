@@ -1,5 +1,6 @@
 use std::{convert::Infallible, future::Future, sync::Arc, time::Duration};
 
+use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{
     sse::{Event, KeepAlive, Sse},
@@ -8,7 +9,7 @@ use axum::response::{
 use db_queries::gateway_requests::chat_streams;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 use super::{
     anthropic, read_completion, request_headers, requests, responses, result_removed, routing_metadata,
@@ -18,7 +19,7 @@ use super::{
 use crate::error::ApiError;
 use crate::gateway_demo::chat_input::{ChatDelta, ChatResult};
 use crate::gateway_demo::providers::{stream_chunk_purpose, ProviderRuntime};
-use crate::gateway_demo::read_capacity;
+use crate::gateway_demo::{read_capacity, response_bytes};
 use crate::state::AppState;
 
 const WAIT: Duration = Duration::from_secs(45);
@@ -52,12 +53,24 @@ pub(super) fn response(
         include_routing,
     };
     let (send, receive) = mpsc::channel(8);
-    tokio::spawn(reader.run(send, permit));
-    (
-        response,
-        Sse::new(ReceiverStream::new(receive)).keep_alive(KeepAlive::default()),
-    )
+    let permit = Arc::new(permit);
+    tokio::spawn(reader.run(send, Arc::clone(&permit)));
+    (response, streaming_response(receive, permit)).into_response()
+}
+
+fn streaming_response(
+    receive: mpsc::Receiver<Result<Event, Infallible>>,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> Response {
+    Sse::new(ReceiverStream::new(receive))
+        .keep_alive(KeepAlive::default())
         .into_response()
+        .map(|body| {
+            // The producer can finish while a slow transport still owns the body or a frame.
+            Body::from_stream(body.into_data_stream().map(move |frame| {
+                frame.map(|bytes| response_bytes::from_bytes(bytes, Arc::clone(&permit)))
+            }))
+        })
 }
 
 struct Reader {
@@ -72,7 +85,7 @@ struct Reader {
 }
 
 impl Reader {
-    async fn run(self, send: Sender, permit: OwnedSemaphorePermit) {
+    async fn run(self, send: Sender, permit: Arc<OwnedSemaphorePermit>) {
         let mut responses_stream = responses::Stream::default();
         let mut anthropic_stream = anthropic::Stream::default();
         let mut delivery = Delivery::new(&send, DELIVERY_WAIT);
@@ -482,6 +495,29 @@ fn stream_unavailable() -> ChatError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_completed_stream_keeps_its_slot_until_transport_releases_the_last_frame() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let producer = Arc::new(slots.clone().try_acquire_owned().unwrap());
+        let (send, receive) = mpsc::channel(1);
+        let response = streaming_response(receive, Arc::clone(&producer));
+        send.try_send(Ok(Event::default().data("[DONE]"))).unwrap();
+        drop(send);
+        drop(producer);
+        assert_eq!(slots.available_permits(), 0);
+
+        let mut body = response.into_body().into_data_stream();
+        let bytes = body.next().await.unwrap().unwrap();
+        assert_eq!(bytes.as_ref(), b"data: [DONE]\n\n");
+        let pending = bytes.slice(..);
+        drop(bytes);
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(slots.available_permits(), 0);
+        drop(pending);
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn a_full_delivery_queue_times_out_without_dropping_queued_events() {

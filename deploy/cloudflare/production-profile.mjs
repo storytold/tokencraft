@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { stagesStripeCheckout } from "./gateway-runtime.mjs";
+import { stagesStripeCheckout, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
+import { isGatewayImageReference } from "./production-release.mjs";
 
 export function activeVersion(deployments) {
   const active = [...deployments].sort((a, b) => Date.parse(b.created_on) - Date.parse(a.created_on))[0];
@@ -27,9 +28,7 @@ export function activeGateway(version, accountId) {
   const revision = plainBinding(version, "SOURCE_REVISION");
   const image = plainBinding(version, "TOKENCRAFT_GATEWAY_IMAGE");
   const disabled = plainBinding(version, "TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS");
-  const prefix = `registry.cloudflare.com/${accountId}/tokencraft-gateway@sha256:`;
-  if (!/^[a-f0-9]{32}$/.test(accountId ?? "") || !/^[a-f0-9]{40}$/.test(revision ?? "") ||
-      !image?.startsWith(prefix) || !/^[a-f0-9]{64}$/.test(image.slice(prefix.length))) {
+  if (!/^[a-f0-9]{40}$/.test(revision ?? "") || !isGatewayImageReference(image, accountId)) {
     throw new Error("The active Worker does not identify a verified gateway image and revision");
   }
   if (disabled !== undefined && disabled !== "true" && disabled !== "false") {
@@ -88,14 +87,49 @@ export function stripeProfile(mode, version) {
   return stripe[0].text;
 }
 
+export function verifyProductionSecrets(vars, inventory, retainedVersion) {
+  if (!Array.isArray(inventory)) throw new Error("Cloudflare did not return a Worker secret inventory");
+  const activeBindings = retainedVersion?.resources?.bindings ?? [];
+  const configured = (name) => vars[name] ?? (retainedVersion && plainBinding(retainedVersion, name));
+  const encrypted = new Set(inventory.filter((binding) => binding.type === "secret_text").map((binding) => binding.name));
+  const required = ["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_ARTCRAFT_CLIENT_SECRET"];
+  const fal = configured("TOKENCRAFT_PROVIDER_CATALOG");
+  const artcraft = configured("TOKENCRAFT_ARTCRAFT_INFERENCE");
+  if (fal) required.push("FAL_KEY");
+  if (artcraft) required.push("TOKENCRAFT_PROVIDER_CREDENTIAL_KEY");
+  if (stagesStripeCheckout(configured("TOKENCRAFT_STRIPE_CHECKOUT"))) required.push(...stripeCheckoutSecrets);
+
+  const imports = configured("TOKENCRAFT_STORAGE_CRAFT_ORIGIN");
+  const managed = configured("TOKENCRAFT_MANAGED_STORAGE_ORIGIN");
+  if ((imports || managed) && !(fal || artcraft)) {
+    throw new Error("Enable fal or ArtCraft inference before configuring Storage Craft import or managed storage");
+  }
+  if (imports) {
+    required.push("TOKENCRAFT_STORAGE_CRAFT_APP_SECRET");
+    const access = ["TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID", "TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET"];
+    const present = new Set([...Object.keys(vars), ...activeBindings.map(({ name }) => name), ...inventory.map(({ name }) => name)]);
+    if (access.some((name) => present.has(name))) required.push(...access);
+  }
+  if (managed) required.push("TOKENCRAFT_MANAGED_STORAGE_SECRET");
+
+  const missing = required.filter((name) => !encrypted.has(name));
+  if (missing.length) throw new Error(`Missing encrypted Worker secrets: ${missing.join(", ")}`);
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const [, , mode, stripeMode = "off"] = process.argv;
+  const [, , mode, parameter, retainedFile] = process.argv;
   try {
     if (mode === "active-version") {
       console.log(activeVersion(JSON.parse(readFileSync(0, "utf8"))));
     } else if (mode === "active-gateway") {
       console.log(JSON.stringify(activeGateway(JSON.parse(readFileSync(0, "utf8")), process.env.CLOUDFLARE_ACCOUNT_ID)));
+    } else if (mode === "verify-secrets") {
+      const { vars } = JSON.parse(readFileSync(parameter, "utf8"));
+      const inventory = JSON.parse(readFileSync(0, "utf8"));
+      const retained = retainedFile ? JSON.parse(readFileSync(retainedFile, "utf8")) : undefined;
+      verifyProductionSecrets(vars, inventory, retained);
     } else {
+      const stripeMode = parameter ?? "off";
       const version = mode === "preserve" || stripeMode === "preserve"
         ? JSON.parse(readFileSync(0, "utf8"))
         : undefined;

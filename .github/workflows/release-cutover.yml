@@ -2,6 +2,11 @@ name: Release cutover
 
 "on":
   workflow_dispatch:
+    inputs:
+      published_revision:
+        description: "Git SHA of the deployed gateway to rehearse from"
+        required: false
+        type: string
   push:
     branches: [main]
   pull_request:
@@ -41,14 +46,21 @@ jobs:
           python-version: "3.12"
       - name: Test cutover baseline selection
         run: python3 -B -m unittest discover -s scripts -p test_select_cutover_baseline.py
-      - name: Find the source revision before the latest migration
+      - name: Select the cutover baseline and check the published ledger
         id: rolling
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLISHED_REVISION: ${{ inputs.published_revision || github.event.pull_request.base.sha || github.event.before }}
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: credential.helper
           GIT_CONFIG_VALUE_0: '!gh auth git-credential'
-        run: python3 -B scripts/select_cutover_baseline.py --deepen >> "$GITHUB_OUTPUT"
+        shell: bash
+        run: |
+          args=(--deepen)
+          if [[ -n "$PUBLISHED_REVISION" && ! "$PUBLISHED_REVISION" =~ ^0+$ ]]; then
+            args+=(--published-revision "$PUBLISHED_REVISION")
+          fi
+          python3 -B scripts/select_cutover_baseline.py "${args[@]}" >> "$GITHUB_OUTPUT"
       - name: Check out the source revision for rolling cutover
         uses: actions/checkout@v4
         with:

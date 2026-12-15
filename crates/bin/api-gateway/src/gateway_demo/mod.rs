@@ -18,6 +18,7 @@ mod archive_retirement;
 mod archives;
 mod artifact_files;
 mod artifact_storage;
+mod managed_storage;
 pub(crate) mod artifacts;
 mod availability;
 mod budget_alerts;
@@ -501,6 +502,7 @@ pub(crate) fn startup_config(
         anyhow::ensure!(std::env::var_os("TOKENCRAFT_CRAFT_WALLET_ORIGIN").is_none()
             && std::env::var_os("TOKENCRAFT_CRAFT_WALLET_KEY").is_none(),
             "Craft Wallet requires the scoped gateway profile");
+        anyhow::ensure!(!managed_storage::configured(), "managed storage requires the scoped gateway profile");
         return Ok(None);
     };
     let hosted = environment.is_hosted();
@@ -538,6 +540,10 @@ pub(crate) fn startup_config(
         runtime.shared_wallet = craft_wallet.is_some();
     }
     let providers = providers.map(Arc::new);
+    let managed_storage = providers.as_ref().and_then(|runtime| runtime.artifact_storage.as_ref())
+        .and_then(|store| store.managed_client.clone());
+    anyhow::ensure!(managed_storage.is_some() || !managed_storage::configured(),
+        "managed storage requires a provider-backed scoped gateway");
     let storage_craft = if role.serves_api() { storage_craft::Settings::load(console_origin, session_secret, hosted)? } else { None };
     anyhow::ensure!(storage_craft.is_none() || providers.is_some(), "Storage Craft import requires encrypted input asset storage");
     if let Some(runtime) = &providers {
@@ -576,7 +582,7 @@ pub(crate) fn startup_config(
         mcp: if role.serves_api() { mcp::Settings::from_env(session_secret)? } else { None },
         inference_apps: if role.serves_api() { inference_apps::Settings::from_env(session_secret, hosted)? } else { None },
         workload_trust: if role.serves_api() { workload_identity::Trust::load(session_secret)?.map(Arc::new) } else { None },
-        workflows: workflows::Security::load()?,
+        workflows: workflows::Security::load(managed_storage)?,
     }))
 }
 

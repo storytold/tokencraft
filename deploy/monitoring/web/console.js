@@ -7,11 +7,13 @@ const time = (seconds) => seconds == null ? "—" : clock.format(seconds * 1000)
 const value = (number, suffix = "") => number == null ? "—" : format.format(number) + suffix;
 const seconds = (number) => value(number, " s");
 const text = (input) => String(input).replaceAll("_", " ");
+const incidentsPerPage = 50;
 let snapshot;
 let incidentList = [];
+let incidentPage = 0;
 let timer;
-let maintenanceTimer;
-let maintenanceFresh = false;
+let freshnessTimer;
+let sampleFresh = false;
 let historyReload;
 let historyData;
 let lastView;
@@ -150,6 +152,10 @@ function displayTargets() {
           "history rejections " + value(signals.request_history_rejected_total),
           "history timeouts " + value(signals.request_history_timed_out_total));
       }
+      if (signals.export_snapshot_write_capacity != null) {
+        parts.push("snapshot writes " + signals.export_snapshot_write_active + " / " + signals.export_snapshot_write_capacity,
+          "snapshot write rejections " + value(signals.export_snapshot_write_rejected_total));
+      }
       if (signals.expected_models != null)
         parts.push((signals.expected_models - signals.missing_models) + " / " + signals.expected_models + " models");
       if (signals.gpu_count != null) {
@@ -170,7 +176,17 @@ function displayTargets() {
 function displayIncidents() {
   const filter = el("incident-filter").value;
   const entries = incidentList.filter(row => !filter || filter === (row.resolved_at == null ? "open" : "resolved"));
-  displayTable("incident-table", ["Alert", "Status", "Opened", "Resolved"], entries.map(row => [
+  const lastPage = Math.max(0, Math.ceil(entries.length / incidentsPerPage) - 1);
+  incidentPage = Math.min(incidentPage, lastPage);
+  const start = incidentPage * incidentsPerPage;
+  const end = Math.min(start + incidentsPerPage, entries.length);
+  el("incident-pages").hidden = lastPage === 0;
+  el("incident-previous").disabled = incidentPage === 0;
+  el("incident-next").disabled = incidentPage === lastPage;
+  const range = el("incident-range");
+  const label = lastPage === 0 ? "" : `${value(start + 1)}–${value(end)} of ${value(entries.length)}`;
+  if (range.textContent !== label) range.textContent = label;
+  displayTable("incident-table", ["Alert", "Status", "Opened", "Resolved"], entries.slice(start, end).map(row => [
     row.title, status(row.resolved_at == null ? "open" : "resolved"), time(row.opened_at), time(row.resolved_at),
   ]), filter ? "No " + filter + " incidents." : "No incidents in this monitor's history.");
 }
@@ -202,7 +218,7 @@ function displayAttention(targets) {
 
 function displayMaintenance() {
   const cell = snapshot?.cells[el("cell").value];
-  const maintenance = maintenanceFresh ? cell?.sample?.maintenance : null;
+  const maintenance = sampleFresh ? cell?.sample?.maintenance : null;
   const badge = el("admission-status");
   const paused = maintenance?.paused;
   const label = paused === true ? "Admissions paused" : paused === false ? "Admissions open" : "Admissions unknown";
@@ -220,12 +236,13 @@ function displayMaintenance() {
   ]);
 }
 
-function trackMaintenanceFreshness(seconds) {
-  clearTimeout(maintenanceTimer);
-  maintenanceFresh = Number.isFinite(seconds) && seconds > 0;
-  if (maintenanceFresh) {
-    maintenanceTimer = setTimeout(() => {
-      maintenanceFresh = false;
+function trackSampleFreshness(observedAt, seconds) {
+  clearTimeout(freshnessTimer);
+  sampleFresh = observedAt != null && Number.isFinite(seconds) && seconds > 0;
+  if (sampleFresh) {
+    freshnessTimer = setTimeout(() => {
+      sampleFresh = false;
+      collectorStatus("stale", "Stale sample", observedAt);
       displayMaintenance();
     }, seconds * 1000);
   }
@@ -290,11 +307,18 @@ function display() {
   el("queue-coverage").textContent = state.queue_coverage === "fresh" ? "Eligibility uses current worker bindings"
     : state.queue_coverage === "cached" ? "Eligibility uses last observed worker bindings"
       : "Worker bindings unavailable for queue eligibility";
+  const providerLanes = [
+    ["submit", "Submissions"], ["poll", "Provider polls"], ["lookup", "Receipt lookups"],
+  ];
+  displayTable("provider-work", ["Work", "Eligible sample", "Oldest eligible"],
+    sample?.provider_work ? providerLanes.map(([lane, label]) => {
+      const work = sample.provider_work[lane];
+      return [label, value(work?.eligible), seconds(work?.oldest_seconds)];
+    }) : [], sample ? "Provider work eligibility is unavailable." : missing);
   const labels = [];
   if (sample?.truncated) labels.push("Traffic sample capped at 10,001 recent gateway records.");
-  if (sample?.request_queues_capped) labels.push(sample.publication_pending_capped
-    ? "Active requests and pending publications use a sample capped at 5,001."
-    : "Active request sample capped at 5,001.");
+  if (sample?.request_queues_capped) labels.push("Active request sample capped at 5,001.");
+  if (sample?.publication_pending_capped) labels.push("Pending publication counts are limited by the 5,001-record sample.");
   if (sample?.workflow_queues_capped) labels.push("Active workflow sample capped at 5,001.");
   if (sample?.workflow_outcomes?.sampled >= 5001) labels.push("Recent workflow outcome sample capped at 5,001.");
   if (sample?.delivery_queues.some((row) => row.count >= 5001)) labels.push("Delivery counts at 5,001 reached the sample cap.");
@@ -535,12 +559,12 @@ async function refresh() {
   el("refresh").disabled = true;
   void loadPreflight();
   try {
-    const latest = await api("/api/overview");
+    const latest = await api("/api/overview", { signal: AbortSignal.timeout(10_000) });
     currentInterval = latest.interval_seconds;
-    trackMaintenanceFreshness(latest.stale ? 0 : latest.fresh_for_seconds);
     const observedAt = latest.snapshot?.observed_at;
-    collectorStatus(observedAt == null ? "waiting" : latest.stale ? "stale" : "live",
-      observedAt == null ? "Waiting for first sample" : latest.stale ? "Stale sample" : "Collector live",
+    trackSampleFreshness(observedAt, latest.stale ? 0 : latest.fresh_for_seconds);
+    collectorStatus(observedAt == null ? "waiting" : sampleFresh ? "live" : "stale",
+      observedAt == null ? "Waiting for first sample" : sampleFresh ? "Collector live" : "Stale sample",
       observedAt ?? snapshot?.observed_at);
     if (latest.snapshot && observedAt !== snapshot?.observed_at) {
       snapshot = latest.snapshot;
@@ -554,7 +578,7 @@ async function refresh() {
       displayMaintenance();
     }
   } catch (failure) {
-    trackMaintenanceFreshness(0);
+    trackSampleFreshness(null, 0);
     displayMaintenance();
     collectorStatus("error", "Refresh failed", snapshot?.observed_at);
     el("freshness").title = failure.message;
@@ -760,7 +784,18 @@ el("investigation-export").addEventListener("click", () => {
 el("series").addEventListener("change", loadHistory);
 el("target-search").addEventListener("input", displayTargets);
 el("target-status").addEventListener("change", displayTargets);
-el("incident-filter").addEventListener("change", displayIncidents);
+el("incident-filter").addEventListener("change", () => {
+  incidentPage = 0;
+  displayIncidents();
+});
+el("incident-previous").addEventListener("click", () => {
+  incidentPage--;
+  displayIncidents();
+});
+el("incident-next").addEventListener("click", () => {
+  incidentPage++;
+  displayIncidents();
+});
 el("refresh").addEventListener("click", refresh);
 el("preflight-job").addEventListener("change", displayPreflight);
 el("preflight-run").addEventListener("click", runPreflight);

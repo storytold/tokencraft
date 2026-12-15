@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activeGateway, activeVersion, productionProfile, stripeProfile } from "./production-profile.mjs";
+import { activeGateway, activeVersion, productionProfile, stripeProfile, verifyProductionSecrets } from "./production-profile.mjs";
 
 const fal = { type: "plain_text", name: "TOKENCRAFT_PROVIDER_CATALOG",
   text: JSON.stringify({ version: 1, offers: [{ id: "fal_flux_schnell" }] }) };
@@ -74,4 +74,51 @@ test("the latest deployment must send all traffic to exactly one version", () =>
   const split = { ...newer, versions: newer.versions.concat(older.versions) };
   assert.throws(() => activeVersion([older, split]), /single active Worker version/);
   assert.throws(() => activeVersion([]), /single active Worker version/);
+});
+
+const secret = (name) => ({ name, type: "secret_text" });
+const coreSecrets = ["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_ARTCRAFT_CLIENT_SECRET"].map(secret);
+const providerSecrets = [...coreSecrets, secret("FAL_KEY")];
+const falVars = { [fal.name]: fal.text };
+const storageOrigin = "https://storage.example.test";
+
+test("release preflight requires encrypted secrets for each enabled production integration", () => {
+  verifyProductionSecrets({}, coreSecrets);
+  assert.throws(() => verifyProductionSecrets(falVars, coreSecrets), /missing encrypted Worker secrets: FAL_KEY/i);
+  assert.throws(() => verifyProductionSecrets({ [artcraft.name]: artcraft.text }, coreSecrets), /TOKENCRAFT_PROVIDER_CREDENTIAL_KEY/);
+  assert.throws(() => verifyProductionSecrets({ TOKENCRAFT_STRIPE_CHECKOUT: "paused" }, coreSecrets), /TOKENCRAFT_STRIPE_WEBHOOK_SECRET/);
+
+  const imports = { ...falVars, TOKENCRAFT_STORAGE_CRAFT_ORIGIN: storageOrigin };
+  const managed = { ...falVars, TOKENCRAFT_MANAGED_STORAGE_ORIGIN: storageOrigin, TOKENCRAFT_MANAGED_STORAGE_WRITES: "0" };
+  assert.throws(() => verifyProductionSecrets(imports, providerSecrets), /TOKENCRAFT_STORAGE_CRAFT_APP_SECRET/);
+  assert.throws(() => verifyProductionSecrets(managed, providerSecrets), /TOKENCRAFT_MANAGED_STORAGE_SECRET/);
+  verifyProductionSecrets({ ...imports, ...managed }, [
+    ...providerSecrets, secret("TOKENCRAFT_STORAGE_CRAFT_APP_SECRET"), secret("TOKENCRAFT_MANAGED_STORAGE_SECRET"),
+  ]);
+});
+
+test("Storage Craft import accepts an optional encrypted Access pair and rejects incomplete or plaintext bindings", () => {
+  const imports = { ...falVars, TOKENCRAFT_STORAGE_CRAFT_ORIGIN: storageOrigin };
+  const inventory = [...providerSecrets, secret("TOKENCRAFT_STORAGE_CRAFT_APP_SECRET")];
+  const clientId = "TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID";
+  const clientSecret = "TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET";
+  verifyProductionSecrets(imports, inventory);
+  assert.throws(() => verifyProductionSecrets(imports, [...inventory, secret(clientId)]), new RegExp(clientSecret));
+  assert.throws(() => verifyProductionSecrets(imports, [...inventory, secret(clientSecret)]), new RegExp(clientId));
+  assert.throws(() => verifyProductionSecrets(imports, [...inventory, plain(clientId, "fixture-plaintext"), secret(clientSecret)]),
+    new RegExp(clientId));
+  verifyProductionSecrets(imports, [...inventory, secret(clientId), secret(clientSecret)]);
+});
+
+test("automatic releases check retained Storage Craft origins and Access bindings", () => {
+  const retained = worker([
+    fal, plain("TOKENCRAFT_STORAGE_CRAFT_ORIGIN", storageOrigin),
+    plain("TOKENCRAFT_MANAGED_STORAGE_ORIGIN", storageOrigin),
+    plain("TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID", "fixture-plaintext"),
+  ]);
+  assert.throws(() => verifyProductionSecrets(falVars, providerSecrets, retained),
+    /TOKENCRAFT_STORAGE_CRAFT_APP_SECRET.*TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET.*TOKENCRAFT_MANAGED_STORAGE_SECRET/);
+  assert.throws(() => verifyProductionSecrets({}, coreSecrets, worker([plain("TOKENCRAFT_MANAGED_STORAGE_ORIGIN", storageOrigin)])),
+    /Enable fal or ArtCraft inference/);
+  verifyProductionSecrets(falVars, providerSecrets);
 });

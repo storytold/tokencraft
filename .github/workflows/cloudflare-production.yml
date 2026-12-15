@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       gateway_image:
-        description: Digest-pinned TokenCraft gateway image in the Storyteller registry
+        description: Digest published by Container smoke, or the active verified digest when reusing the gateway
         required: true
         type: string
       gateway_revision:
@@ -54,53 +54,23 @@ jobs:
     timeout-minutes: 50
     outputs:
       current: ${{ steps.checks.outputs.current }}
+      container_run_id: ${{ steps.checks.outputs.container_run_id }}
+      container_run_attempt: ${{ steps.checks.outputs.container_run_attempt }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          # Keep the gate script on the revision that defines this workflow.
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts/check-cloudflare-release-gates.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Verify release prerequisites
         id: checks
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_REVISION" =~ ^[a-f0-9]{40}$ ]]
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            echo 'current=true' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          while true; do
-            remote_main=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main)
-            read -r revision _ <<< "$remote_main"
-            if [[ "$revision" != "$RELEASE_REVISION" ]]; then
-              echo 'A newer commit is already on main. Skipping this release.'
-              exit 0
-            fi
-            ready=true
-            for workflow in ci.yml release-cutover.yml; do
-              result=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
-                -f branch=main -f event=push -f head_sha="$RELEASE_REVISION" -f per_page=1 |
-                jq -er --arg revision "$RELEASE_REVISION" --arg repository "$GITHUB_REPOSITORY" '
-                  .workflow_runs[0] as $run |
-                  if $run == null then "waiting"
-                  elif $run.head_sha != $revision or $run.head_branch != "main" or $run.event != "push" or
-                    $run.head_repository.full_name != $repository then error("Unexpected release check run")
-                  elif $run.status != "completed" then "waiting"
-                  else $run.conclusion end')
-              case "$result" in
-                success) ;;
-                waiting) ready=false ;;
-                *)
-                  echo "::error::$workflow concluded $result for $RELEASE_REVISION. Production release stopped."
-                  exit 1
-                  ;;
-              esac
-            done
-            if [[ "$ready" == true ]]; then
-              echo 'current=true' >> "$GITHUB_OUTPUT"
-              break
-            fi
-            sleep 60
-          done
+        run: bash .github/scripts/check-cloudflare-release-gates.sh
 
   deploy:
     needs: verify
@@ -157,12 +127,17 @@ jobs:
           test -n "$CLOUDFLARE_API_TOKEN"
           gateway_revision=${MANUAL_GATEWAY_REVISION:-$RELEASE_REVISION}
           gateway_image=$MANUAL_GATEWAY_IMAGE
+          [[ "$gateway_revision" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            node deploy/cloudflare/production-release.mjs image-reference "$gateway_image"
+          fi
           disabled=$MANUAL_DISABLE_BYOK_AND_WORKFLOWS
           rollout=gradual
+          version_file=''
           if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$INFERENCE_PROFILE" == preserve ||
                 "$STRIPE_CHECKOUT" == preserve || "$gateway_revision" != "$RELEASE_REVISION" ]]; then
-            version_file=$(mktemp)
-            trap 'rm -f "$version_file"' EXIT
+            umask 077
+            version_file="$RUNNER_TEMP/active-worker.json"
             version=$(npx --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
               node deploy/cloudflare/production-profile.mjs active-version)
             npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$version" --name tokencraft-console --json > "$version_file"
@@ -171,7 +146,9 @@ jobs:
           else
             node deploy/cloudflare/production-profile.mjs "$INFERENCE_PROFILE" "$STRIPE_CHECKOUT" >> "$GITHUB_ENV"
           fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$gateway_revision" != "$RELEASE_REVISION" ]]; then
+          live_revision=''
+          live_image=''
+          if [[ -n "$version_file" ]]; then
             active_gateway=$(node deploy/cloudflare/production-profile.mjs active-gateway < "$version_file")
             live_revision=$(jq -er '.revision' <<< "$active_gateway")
             live_image=$(jq -er '.image' <<< "$active_gateway")
@@ -199,16 +176,18 @@ jobs:
             test "$gateway_revision" = "$live_revision"
             test "$gateway_image" = "$live_image"
             rollout=none
+          elif [[ "$gateway_revision" != "$live_revision" || "$gateway_image" != "$live_image" ]]; then
+            echo 'needs_image=true' >> "$GITHUB_OUTPUT"
           fi
           printf 'GATEWAY_IMAGE=%s\nTOKENCRAFT_GATEWAY_SOURCE_REVISION=%s\nTOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS=%s\nCONTAINERS_ROLLOUT=%s\n' \
             "$gateway_image" "$gateway_revision" "$disabled" "$rollout" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         if: steps.plan.outputs.needs_image == 'true'
         with:
-          name: tokencraft-published-gateway-${{ github.event.workflow_run.run_attempt }}
+          name: tokencraft-published-gateway-${{ github.event.workflow_run.run_attempt || needs.verify.outputs.container_run_attempt }}
           path: ${{ runner.temp }}/gateway-release
           repository: ${{ github.repository }}
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ github.event.workflow_run.id || needs.verify.outputs.container_run_id }}
           github-token: ${{ github.token }}
       - name: Build and validate the production package
         if: steps.release.outputs.current == 'true'
@@ -218,12 +197,14 @@ jobs:
           VITE_API_BASE_URL: ""
           VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
           TOKENCRAFT_STORAGE_CRAFT_ORIGIN: ${{ vars.TOKENCRAFT_STORAGE_CRAFT_ORIGIN }}
+          TOKENCRAFT_MANAGED_STORAGE_ORIGIN: ${{ vars.TOKENCRAFT_MANAGED_STORAGE_ORIGIN }}
+          TOKENCRAFT_MANAGED_STORAGE_WRITES: ${{ vars.TOKENCRAFT_MANAGED_STORAGE_WRITES }}
           NEEDS_IMAGE: ${{ steps.plan.outputs.needs_image }}
         run: |
           set -euo pipefail
           if [[ "$NEEDS_IMAGE" == true ]]; then
-            GATEWAY_IMAGE=$(jq -er --arg revision "$RELEASE_REVISION" '
-              select(.source_revision == $revision) | .image' "$RUNNER_TEMP/gateway-release/published-gateway.json")
+            GATEWAY_IMAGE=$(node deploy/cloudflare/production-release.mjs published-image \
+              "$RUNNER_TEMP/gateway-release/published-gateway.json" "$RELEASE_REVISION" "$GATEWAY_IMAGE")
           fi
           [[ "$TOKENCRAFT_GATEWAY_SOURCE_REVISION" =~ ^[a-f0-9]{40}$ ]]
           if [[ "$TOKENCRAFT_GATEWAY_SOURCE_REVISION" != "$RELEASE_REVISION" ]]; then
@@ -243,6 +224,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP/active-worker.json"' EXIT
           test -n "$CLOUDFLARE_API_TOKEN"
           remote_main=$(git ls-remote --exit-code origin refs/heads/main)
           read -r revision _ <<< "$remote_main"
@@ -250,18 +232,14 @@ jobs:
             echo 'A newer commit is already on main. Skipping this release.'
             exit 0
           fi
-          stripe_secrets=$(node --input-type=module -e '
-            import { stripeCheckoutSecrets } from "./deploy/cloudflare/gateway-runtime.mjs";
-            console.log(JSON.stringify(stripeCheckoutSecrets));
-          ')
+          flags=(--containers-rollout "$CONTAINERS_ROLLOUT")
+          verify_secrets=(node deploy/cloudflare/production-profile.mjs verify-secrets "$RUNNER_TEMP/wrangler.json")
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            flags+=(--keep-vars)
+            verify_secrets+=("$RUNNER_TEMP/active-worker.json")
+          fi
           if ! npx --offline --yes "wrangler@$WRANGLER_VERSION" secret list --format json --config "$RUNNER_TEMP/wrangler.json" |
-            jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
-              --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --argjson stripeSecrets "$stripe_secrets" '
-              (["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_ARTCRAFT_CLIENT_SECRET"] +
-                (if $pilot == "true" then ["FAL_KEY"] else [] end) +
-                (if $artcraft == "true" then ["TOKENCRAFT_PROVIDER_CREDENTIAL_KEY"] else [] end) +
-                (if $stripe == "paused" then $stripeSecrets else [] end)) as $required |
-              ($required - [.[] | select(.type == "secret_text") | .name]) == []' >/dev/null; then
+            "${verify_secrets[@]}"; then
             echo '::error::Unable to verify all required encrypted Worker secrets for the selected profile.'
             exit 1
           fi
@@ -272,10 +250,6 @@ jobs:
               echo '::error::The active Worker changed during the build. Dispatch the release again to preserve its current settings.'
               exit 1
             fi
-          fi
-          flags=(--containers-rollout "$CONTAINERS_ROLLOUT")
-          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
-            flags+=(--keep-vars)
           fi
           # Wrangler's dashboard diff can contain plaintext variable values.
           WRANGLER_LOG=error WRANGLER_OUTPUT_FILE_PATH="$RUNNER_TEMP/production-deploy.jsonl" \

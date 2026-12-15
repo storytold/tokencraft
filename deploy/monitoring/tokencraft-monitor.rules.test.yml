@@ -1,0 +1,126 @@
+rule_files:
+  - tokencraft-monitor.rules.yml
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="tokencraft-operations",instance="unreachable"}'
+        values: '1 0 0 0 1'
+      - series: 'tokencraft_monitor_up{job="tokencraft-operations",instance="unreachable"}'
+        values: '1 stale _ _ 1'
+      - series: 'up{job="tokencraft-operations",instance="stale"}'
+        values: '1 1 1 1 1'
+      - series: 'tokencraft_monitor_up{job="tokencraft-operations",instance="stale"}'
+        values: '1 0 0 0 1'
+      - series: 'tokencraft_monitor_incident_open{job="tokencraft-operations",instance="stale",rule="provider_poll",subject="lab"}'
+        values: '_ 1 1 1 stale'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts:
+          - exp_labels: {job: tokencraft-operations, instance: unreachable, severity: warning}
+            exp_annotations:
+              summary: TokenCraft Operations is unreachable, missing health telemetry, or its sample is stale
+          - exp_labels: {job: tokencraft-operations, instance: stale, severity: warning}
+            exp_annotations:
+              summary: TokenCraft Operations is unreachable, missing health telemetry, or its sample is stale
+      - eval_time: 3m
+        alertname: TokenCraftOperationsIncident
+        exp_alerts:
+          - exp_labels: {job: tokencraft-operations, instance: stale, rule: provider_poll, subject: lab, severity: warning}
+            exp_annotations:
+              summary: TokenCraft provider_poll incident for lab
+      - eval_time: 4m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: TokenCraftOperationsIncident
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="tokencraft-operations",instance="recovers"}'
+        values: '1 0 0 0 1 0 0'
+      - series: 'tokencraft_monitor_up{job="tokencraft-operations",instance="recovers"}'
+        values: '1 stale _ _ 1 stale _'
+      - series: 'tokencraft_monitor_incident_open{job="tokencraft-operations",instance="recovers",rule="probe",subject="ingress"}'
+        values: '1 stale _ _ 0 stale _'
+      - series: 'up{job="tokencraft-operations",instance="offline"}'
+        values: '1 0+0x15'
+      - series: 'tokencraft_monitor_up{job="tokencraft-operations",instance="offline"}'
+        values: '1 stale'
+      - series: 'tokencraft_monitor_incident_open{job="tokencraft-operations",instance="offline",rule="probe",subject="ingress"}'
+        values: '1 stale'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: TokenCraftOperationsIncident
+        exp_alerts:
+          - exp_labels: {job: tokencraft-operations, instance: recovers, rule: probe, subject: ingress, severity: warning}
+            exp_annotations:
+              summary: TokenCraft probe incident for ingress
+          - exp_labels: {job: tokencraft-operations, instance: offline, rule: probe, subject: ingress, severity: warning}
+            exp_annotations:
+              summary: TokenCraft probe incident for ingress
+      - eval_time: 4m
+        alertname: TokenCraftOperationsIncident
+        exp_alerts:
+          - exp_labels: {job: tokencraft-operations, instance: offline, rule: probe, subject: ingress, severity: warning}
+            exp_annotations:
+              summary: TokenCraft probe incident for ingress
+      - eval_time: 6m
+        alertname: TokenCraftOperationsIncident
+        exp_alerts:
+          - exp_labels: {job: tokencraft-operations, instance: offline, rule: probe, subject: ingress, severity: warning}
+            exp_annotations:
+              summary: TokenCraft probe incident for ingress
+      - eval_time: 16m
+        alertname: TokenCraftOperationsIncident
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'up{job="tokencraft-operations",instance="collector"}'
+        values: '1 stale _ _ 1'
+      - series: 'tokencraft_monitor_up{job="tokencraft-operations",instance="collector"}'
+        values: '1 stale _ _ 1'
+      - series: 'up{job="unrelated",instance="other"}'
+        values: '1+0x4'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts:
+          - exp_labels: {job: tokencraft-operations, severity: warning}
+            exp_annotations:
+              summary: TokenCraft Operations is unreachable, missing health telemetry, or its sample is stale
+      - eval_time: 4m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'up{job="tokencraft-operations",instance="collector"}'
+        values: '1 1 1 1 1'
+      - series: 'tokencraft_monitor_up{job="tokencraft-operations",instance="collector"}'
+        values: '1 stale _ _ 1'
+      - series: 'up{job="tokencraft-operations",instance="healthy"}'
+        values: '1 1 1 1 1'
+      - series: 'tokencraft_monitor_up{job="tokencraft-operations",instance="healthy"}'
+        values: '1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts:
+          - exp_labels: {job: tokencraft-operations, instance: collector, severity: warning}
+            exp_annotations:
+              summary: TokenCraft Operations is unreachable, missing health telemetry, or its sample is stale
+      - eval_time: 4m
+        alertname: TokenCraftOperationsCollectorUnavailable
+        exp_alerts: []

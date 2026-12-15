@@ -1,20 +1,22 @@
 """Offline coverage of operator configuration, telemetry, alerts, and policy wiring."""
 
 import base64
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import patch
 from http.client import HTTPConnection, HTTPMessage
 from urllib.error import HTTPError
 
-from autoscaling_snapshot import snapshot as scaling_snapshot
+from autoscaling_snapshot import main as scaling_snapshot_main, snapshot as scaling_snapshot
 from history import History
 from monitor import Collector, Console, Handler, evaluate, metrics
 from sources import gpu_sample, load_config, observe_target, probe_url, replica_sample, sample_database
@@ -155,6 +157,90 @@ class Sources(unittest.TestCase):
                 probe_url(url)
         self.assertEqual(probe_url("http://[::1]:4000/ready").hostname, "::1")
 
+    def test_ingress_probes_require_actual_gateway_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Path(directory, "settings.json")
+            config = {"version": 1, "cells": [{"id": "lab", "providers": ["fal"]}], "targets": [{
+                "id": "public", "cell": "lab", "kind": "ingress", "url": "https://console.example.test/ready",
+            }]}
+            settings.write_text(json.dumps(config))
+            target, = load_config(settings)["targets"]
+            self.assertIsNone(target["token"])
+            for payload, state in (
+                (b'{"ready":true}', "up"), (b'{"ready":false}', "down"),
+                (b'{"ready":"true"}', "unknown"), (b'<!doctype html>', "unknown"),
+            ):
+                def read(url, token, limit):
+                    self.assertEqual((url, token, limit), (target["url"], None, 1024))
+                    return 200, payload
+
+                probe, bindings = observe_target(target, read=read)
+                self.assertEqual(probe["status"], state)
+                self.assertIsNone(bindings)
+            config["targets"][0]["url"] = "https://console.example.test/"
+            settings.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "ingress health uses /ready"):
+                load_config(settings)
+
+    def test_slow_headers_leave_other_targets_and_recovery_live(self):
+        healthy = Event()
+
+        class Gateway(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                try:
+                    self.wfile.write(b"HTTP/1.0 200 OK\r\n")
+                    if self.path == "/v1/models":
+                        for _ in range(30):
+                            if healthy.wait(0.1):
+                                break
+                            self.wfile.write(b"X-Fixture-Progress: waiting\r\n")
+                        body = b'{"data":[{"id":"demo"}]}'
+                    else:
+                        body = b'{"ready":true}'
+                    self.wfile.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server, tempfile.TemporaryDirectory() as directory:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                settings = Path(directory, "settings.json")
+                settings.write_text(json.dumps({
+                    "version": 1, "cells": [{"id": "lab", "providers": ["fixture"]}],
+                    "alerts": {"consecutive_samples": 2}, "targets": [
+                        {"id": "gateway", "cell": "lab", "kind": "ingress", "url": origin + "/ready"},
+                        {"id": "supplier", "cell": "lab", "kind": "upstream", "url": origin + "/v1/models",
+                         "provider": "fixture", "expected_model": "demo"},
+                    ],
+                }))
+                history = History(Path(directory, "monitor.sqlite"), 86400)
+                collector = Collector(load_config(settings), history, None)
+                for stamp, expected in ((100, "down"), (130, "down"), (160, "up"), (190, "up")):
+                    if expected == "up":
+                        healthy.set()
+                    with patch("sources.PROBE_TIMEOUT", 1), patch("monitor.time.time", return_value=stamp):
+                        collector.collect()
+                    snapshot, incidents = history.overview()
+                    self.assertLess(snapshot["duration_ms"], 2400)
+                    self.assertEqual(snapshot["targets"]["gateway"]["status"], "up")
+                    self.assertEqual(snapshot["targets"]["supplier"]["status"], expected)
+                    if expected == "down":
+                        self.assertEqual(snapshot["targets"]["supplier"]["reason"], "unreachable")
+                    if stamp in (130, 190):
+                        self.assertEqual(
+                            [(incident["key"], incident["resolved_at"]) for incident in incidents],
+                            [("probe/supplier", 190 if stamp == 190 else None)],
+                        )
+            finally:
+                healthy.set()
+                server.shutdown()
+                thread.join()
+
     def test_replica_exposes_only_expected_checks_and_binding_shape(self):
         payload = json.dumps({"ready": True, "role": "worker", "instance_id": "d" * 32,
                               "provider_tasks": 4, "provider_capacity": 16,
@@ -168,14 +254,32 @@ class Sources(unittest.TestCase):
         with self.assertRaises(ValueError):
             replica_sample(payload, "gateway")
 
-    def test_read_capacity_signals_export_known_aggregate_metrics(self):
+    def test_shared_storage_outage_alerts_while_ingress_is_ready(self):
+        gateway = {"id": "gateway-a", "cell": "lab", "kind": "gateway",
+                   "url": "http://127.0.0.1:4000/internal/capacity", "token": CAPACITY_TOKEN}
+        ingress = {"id": "public", "cell": "lab", "kind": "ingress",
+                   "url": "https://console.example.test/ready", "token": None}
+        public, _ = observe_target(ingress, lambda *_: (200, b'{"ready":true}'))
+
+        for storage, expected, unhealthy in (("unavailable", "degraded", True), ("ready", "up", False)):
+            payload = json.dumps({"ready": True, "role": "api", "checks": {"artifact_storage": storage}}).encode()
+            replica, _ = observe_target(gateway, lambda *_: (200, payload))
+            self.assertEqual(replica["status"], expected)
+            self.assertEqual(replica["signals"]["checks"]["artifact_storage"], storage)
+            alerts = evaluate({"cells": {}, "targets": {"gateway-a": replica, "public": public}}, POLICY)
+            self.assertIs(alerts["probe/gateway-a"][1], unhealthy)
+            self.assertIs(alerts["probe/public"][1], False)
+
+    def test_capacity_signals_export_known_aggregate_metrics(self):
         target = {"id": "gateway-a", "cell": "lab", "kind": "gateway",
                   "url": "http://127.0.0.1:4000/internal/capacity", "token": "fixture"}
         original = {"ready": True, "role": "api"}
         reports = {"usage_reports_active": 2, "usage_reports_capacity": 4,
                    "usage_reports_rejected_total": 21, "usage_reports_timed_out_total": 2,
                    "request_history_active": 2, "request_history_capacity": 2,
-                   "request_history_rejected_total": 3, "request_history_timed_out_total": 1}
+                   "request_history_rejected_total": 3, "request_history_timed_out_total": 1,
+                   "export_snapshot_write_active": 1, "export_snapshot_write_capacity": 2,
+                   "export_snapshot_write_account_capacity": 1, "export_snapshot_write_rejected_total": 7}
 
         def probe(payload):
             return observe_target(target, lambda *_: (200, json.dumps(payload).encode()))[0]
@@ -198,10 +302,15 @@ class Sources(unittest.TestCase):
         self.assertTrue(reports.keys().isdisjoint(older["signals"]))
         for invalid in ({"usage_reports_active": 5}, {"usage_reports_capacity": None},
                         {"usage_reports_rejected_total": True}, {"usage_reports_timed_out_total": -1},
-                        {"request_history_active": 3}, {"request_history_timed_out_total": -1}):
+                        {"request_history_active": 3}, {"request_history_timed_out_total": -1},
+                        {"export_snapshot_write_active": 3}, {"export_snapshot_write_account_capacity": 3},
+                        {"export_snapshot_write_rejected_total": -1}):
             self.assertEqual(probe({**original, **reports, **invalid})["status"], "unknown")
         with self.assertRaisesRegex(ValueError, "requires an API role"):
             replica_sample(json.dumps({**original, **reports, "role": "worker"}), "worker")
+        worker_writes = {key: value for key, value in reports.items() if key.startswith("export_snapshot_write_")}
+        _, worker_signals, _ = replica_sample(json.dumps({**original, **worker_writes, "role": "worker"}), "worker")
+        self.assertTrue(worker_writes.keys().isdisjoint(worker_signals))
 
     def test_plugin_probe_and_upstream_model_check_are_distinct(self):
         remote = "https://example.test/internal/monitoring"
@@ -266,6 +375,23 @@ class Recording(unittest.TestCase):
         report = self.history.series("request_p95", 100, 30, "east", "fal", "review.1")
         self.assertEqual([point["value"] for point in report["points"]], [4, 4, 4])
 
+    def test_overview_keeps_all_open_incidents_and_recent_recoveries(self):
+        keys = [f"provider/cell-{cell}/provider-{provider}" for cell in range(4) for provider in range(55)]
+        recovering = keys[:5]
+        for at in (100, 115, 130, 145):
+            snapshot = {"observed_at": at, "targets": {}, "cells": {}}
+            self.history.record(snapshot, {key: (key, at < 130 or key not in recovering) for key in keys}, 2, 15)
+
+        _, incidents = self.history.overview()
+        self.assertEqual([row["key"] for row in incidents if row["resolved_at"] is None], sorted(keys[5:]))
+        self.assertEqual([row["key"] for row in incidents if row["resolved_at"] is not None], sorted(recovering))
+
+        for at in (160, 175):
+            self.history.record({**snapshot, "observed_at": at}, {key: (key, False) for key in keys}, 2, 15)
+        _, incidents = self.history.overview()
+        self.assertEqual(len(incidents), 200)
+        self.assertTrue(all(row["resolved_at"] == 175 for row in incidents))
+
     def test_retention_does_not_break_time_series_or_incident_resumes(self):
         self.record(100, True)
         self.record(200, True)
@@ -277,6 +403,31 @@ class Recording(unittest.TestCase):
         self.assertEqual(self.history.overview()[1][0]["opened_at"], 215)
         with self.assertRaises(ValueError):
             self.record(600, False)
+
+    def test_probe_availability_spans_older_collectors_and_prunes_compact_states(self):
+        def record_with_older_collector(at, targets):
+            with closing(self.history.connect()) as db, db:
+                db.execute("INSERT INTO samples VALUES (?, ?)", (at, json.dumps({"targets": targets})))
+
+        record_with_older_collector(100, {"lab.2": {"status": "degraded", "latency_ms": 8}})
+        self.record(115, False)
+        record_with_older_collector(130, {})
+        self.record(145, True)
+
+        report = self.history.series("probe_latency", 100, 120, "lab.2")
+        self.assertEqual(report["availability"], {"up": 1, "degraded": 1, "down": 1, "unknown": 1})
+        self.assertEqual(report["points"], [{"observed_at": 145, "value": 3, "status": "down"}])
+        with closing(self.history.connect()) as db:
+            states = db.execute("SELECT observed_at, states FROM sample_target_states ORDER BY observed_at").fetchall()
+        self.assertEqual([(row["observed_at"], json.loads(row["states"])) for row in states],
+                         [(115, {"lab.2": "up"}), (145, {"lab.2": "down"})])
+
+        self.record(600, False)
+        with closing(self.history.connect()) as db:
+            retained = [row[0] for row in db.execute("SELECT observed_at FROM sample_target_states")]
+        self.assertEqual(retained, [600])
+        self.assertEqual(self.history.series("probe_latency", 100, 120, "lab.2")["availability"],
+                         {"up": 1, "degraded": 0, "down": 0, "unknown": 0})
 
     def test_investigation_upgrade_preserves_legacy_audit_and_scope(self):
         request = "req_" + "1" * 26
@@ -335,8 +486,10 @@ class IntegrationLogic(unittest.TestCase):
             self.assertEqual(lab["sample"]["eligible"], 2)
             self.assertNotIn("acct_test", json.dumps(current))
             self.assertNotIn("b" * 64, json.dumps(current))
-            self.assertEqual(incidents[0]["key"], "dispatch/lab")
+            self.assertEqual({incident["key"] for incident in incidents}, {"dispatch/lab", "provider_poll/lab"})
             self.assertIn('tokencraft_monitor_incident_open{rule="dispatch",subject="lab"} 1',
+                          "\n".join(metrics(current, incidents, False)))
+            self.assertIn('tokencraft_monitor_provider_work_oldest_seconds{cell="lab",lane="poll"} 95',
                           "\n".join(metrics(current, incidents, False)))
             self.assertNotIn("probe_seconds", "\n".join(metrics(current, incidents, True)))
             with patch("monitor.time.time", return_value=301):
@@ -344,6 +497,18 @@ class IntegrationLogic(unittest.TestCase):
             current, _ = history.overview()
             self.assertEqual(current["cells"]["lab"]["queue_coverage"], "unknown")
             self.assertIsNone(current["cells"]["lab"]["sample"]["eligible"])
+
+            probe.return_value = (dict(target, status="up", latency_ms=2, signals={}),
+                                  {"local": [], "connector": ["b" * 64]})
+            with patch("monitor.time.time", return_value=316):
+                collector.collect()
+            current, _ = history.overview()
+            lab = current["cells"]["lab"]
+            self.assertEqual(lab["queue_coverage"], "fresh")
+            self.assertEqual(set(lab["sample"]["provider_work"]), {"submit"})
+            self.assertEqual(set(lab["scopes"]["team"]["sample"]["provider_work"]), {"submit"})
+            self.assertIsNone(evaluate(current, POLICY)["provider_poll/lab"][1])
+            self.assertNotIn('lane="poll"', "\n".join(metrics(current, [], False)))
 
     def test_dispatch_incident_requires_fresh_queue_coverage_to_recover(self):
         alert = 'tokencraft_monitor_incident_open{rule="dispatch",subject="lab"} 1'
@@ -354,6 +519,7 @@ class IntegrationLogic(unittest.TestCase):
                 data = sample()
                 data.update(eligible=count, oldest_eligible_seconds=age)
                 data["provider_work"]["submit"].update(eligible=count, oldest_seconds=age)
+                data["provider_work"]["poll"].update(eligible=0, oldest_seconds=None)
                 snapshot = {"observed_at": at, "targets": {}, "cells": {"lab": {
                     "sample": data, "status": "up", "queue_coverage": coverage, "providers": [],
                 }}}
@@ -373,6 +539,32 @@ class IntegrationLogic(unittest.TestCase):
             record(175, "fresh", 2, None, None, True)
             record(190, "fresh", 0, None, False, True)
             record(205, "fresh", 1, 10, False, False)
+
+    def test_provider_lane_incidents_open_and_resolve_independently(self):
+        with tempfile.TemporaryDirectory() as root:
+            history = History(Path(root, "state.sqlite"), 300)
+            data = sample()
+            data.update(eligible=0, oldest_eligible_seconds=None)
+            data["provider_work"]["submit"].update(eligible=0, oldest_seconds=None)
+            data["provider_work"]["lookup"].update(eligible=1, oldest_seconds=60)
+            cell = {"sample": data, "status": "up", "queue_coverage": "fresh", "providers": []}
+            snapshot = {"targets": {}, "cells": {"lab": cell}}
+
+            def record(at, coverage):
+                cell["queue_coverage"] = coverage
+                history.record({**snapshot, "observed_at": at}, evaluate(snapshot, POLICY), 2, 15)
+                return {incident["key"] for incident in history.active_incidents()}
+
+            both = {"provider_poll/lab", "provider_lookup/lab"}
+            self.assertEqual(record(100, "fresh"), set())
+            self.assertEqual(record(115, "cached"), both)
+            data["provider_work"]["poll"].update(eligible=1, oldest_seconds=10)
+            self.assertEqual(record(130, "fresh"), both)
+            self.assertEqual(record(145, "fresh"), {"provider_lookup/lab"})
+            data["provider_work"]["lookup"].update(eligible=0, oldest_seconds=None)
+            self.assertEqual(record(160, "cached"), {"provider_lookup/lab"})
+            self.assertEqual(record(175, "fresh"), {"provider_lookup/lab"})
+            self.assertEqual(record(190, "fresh"), set())
 
     def test_provider_failure_threshold_and_insufficient_traffic(self):
         data = sample()
@@ -406,7 +598,7 @@ class IntegrationLogic(unittest.TestCase):
         del data["provider_fallback_rejections"]
         self.assertIsNone(evaluate(snapshot, POLICY)["provider/lab/alternate"][1])
 
-    def test_incomplete_queue_samples_can_alert_but_cannot_resolve_incidents(self):
+    def test_capped_queue_recovery_requires_coverage_of_the_oldest_item(self):
         data = sample()
         data.update(
             truncated=True,
@@ -444,11 +636,17 @@ class IntegrationLogic(unittest.TestCase):
             del data["publication_pending_capped"]
             self.assertIsNone(evaluate(snapshot, POLICY)["publication/lab"][1])
 
-            data.update(publication_pending_capped=False, workflow_queues_capped=False)
-            data["delivery_queues"][0]["count"] = 0
+            data.update(publication_pending_capped=True, ordered_alert_samples=True)
             record(160, False)
             record(175, False)
             self.assertEqual(history.active_incidents(), [])
+
+            # Uncapped legacy samples also provide complete evidence.
+            del data["ordered_alert_samples"]
+            data.update(publication_pending_capped=False, workflow_queues_capped=False)
+            data["delivery_queues"][0]["count"] = 0
+            for key in queue_incidents:
+                self.assertIs(evaluate(snapshot, POLICY)[key][1], False)
 
     def test_scale_adapter_requires_matching_inventory_freshness_and_headroom(self):
         obs = {"observed_at": 110, "cells": {"lab": {"sample": sample(), "queue_coverage": "fresh",
@@ -496,6 +694,27 @@ class IntegrationLogic(unittest.TestCase):
         with self.assertRaises(ValueError):
             scaling_snapshot(obs, source, 115)
 
+    def test_scale_adapter_cli_emits_hold_for_cached_worker_bindings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            history = History(root / "monitor.sqlite", retention_seconds=3600)
+            history.record({"observed_at": 100, "targets": {}, "cells": {"lab": {
+                "queue_coverage": "cached", "worker_bindings_uniform": True, "sample": sample(),
+            }}}, {}, 2, 15)
+            source = root / "source.json"
+            source.write_text(json.dumps({"cell": "lab", "observed_at": 100}))
+            args = ["autoscaling_snapshot", "--source", str(source), "--state-dir", directory]
+            with patch("sys.argv", args), patch("autoscaling_snapshot.time.time", return_value=110), \
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                scaling_snapshot_main()
+            self.assertEqual(json.loads(output.getvalue()), {"available": False, "cell": "lab"})
+            self.assertIn("fresh database sample and matching worker bindings", errors.getvalue())
+
+            with patch("sys.argv", args), patch("autoscaling_snapshot.snapshot", return_value={"cpu": float("nan")}), \
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                scaling_snapshot_main()
+            self.assertEqual(json.loads(output.getvalue()), {"available": False, "cell": "lab"})
+
     def test_console_rejects_missing_and_duplicate_authorization(self):
         class Fake(Handler):
             def __init__(self):
@@ -517,8 +736,10 @@ class IntegrationLogic(unittest.TestCase):
 
     def test_metrics_keep_open_incidents_when_live_samples_go_stale(self):
         auth = b"Basic " + base64.b64encode(b"operator:fixture")
-        incident = b'tokencraft_monitor_incident_open{rule="provider",subject="lab/fal"} 1'
+        incident_label = b'tokencraft_monitor_incident_open{rule="provider",subject="lab/fal"}'
+        incident = incident_label + b" 1"
         live_metric = b'tokencraft_monitor_provider_failed{cell="lab",provider="fal"} 3'
+        publication_cap = b'tokencraft_monitor_publication_pending_sample_capped{cell="lab"}'
         data = sample()
         data["provider"] = {"fal": {"failed": 3}}
         with tempfile.TemporaryDirectory() as root:
@@ -548,11 +769,14 @@ class IntegrationLogic(unittest.TestCase):
                 history.record(snapshot, {"provider/lab/fal": ("Fixture outage", unhealthy)}, 2, 15)
 
             record(100, True)
+            self.assertNotIn(publication_cap, scrape(100)[1])
+            data["publication_pending_capped"] = True
             record(115, True)
             status, fresh = scrape(160)
             self.assertEqual(status, 200)
             self.assertIn(b"tokencraft_monitor_up 1", fresh)
             self.assertIn(live_metric, fresh)
+            self.assertIn(publication_cap + b" 1", fresh)
             self.assertIn(incident, fresh)
 
             self.assertEqual(scrape(161, authorized=False)[0], 401)
@@ -560,12 +784,25 @@ class IntegrationLogic(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn(b"tokencraft_monitor_up 0", stale)
             self.assertNotIn(b"tokencraft_monitor_provider_failed", stale)
+            self.assertNotIn(publication_cap, stale)
             self.assertIn(incident, stale)
 
+            data["publication_pending_capped"] = False
             record(170, False)
             self.assertIn(incident, scrape(170)[1])
+            self.assertIn(publication_cap + b" 0", scrape(170)[1])
             record(185, False)
-            self.assertNotIn(incident, scrape(185)[1])
+            self.assertIn(incident_label + b" 0", scrape(185)[1])
+
+            record(200, True)
+            record(215, True)
+            reopened = scrape(215)[1]
+            self.assertIn(incident, reopened)
+            self.assertEqual(reopened.count(incident_label), 1)
+            record(230, False)
+            record(245, False)
+            self.assertIn(incident_label + b" 0", scrape(245 + 900)[1])
+            self.assertNotIn(incident_label, scrape(245 + 901)[1])
 
     def test_console_reports_storage_read_failure_and_recovers(self):
         storage_error = sqlite3.OperationalError("private state path")
@@ -598,9 +835,15 @@ class IntegrationLogic(unittest.TestCase):
                         self.assertEqual(get("/api/history?metric=probe_latency&id=fixture", 503),
                                          b"Monitoring history unavailable")
 
-                    with patch.object(history, "active_incidents", side_effect=storage_error):
+                    with patch.object(history, "metric_state", side_effect=storage_error):
                         get("/metrics", 503)
                         self.assertEqual(json.loads(get("/healthz", 200)), {"collector_fresh": True})
+
+                    with patch.object(history, "overview", side_effect=storage_error):
+                        get("/api/overview", 503)
+                        self.assertEqual(json.loads(get("/healthz", 200)), {"collector_fresh": True})
+                    with patch("monitor.time.time", return_value=sample["observed_at"] + 46):
+                        self.assertEqual(json.loads(get("/healthz", 503)), {"collector_fresh": False})
 
                     self.assertEqual(json.loads(get("/api/overview", 200))["snapshot"], sample)
                     self.assertIn(b"tokencraft_monitor_up 1", get("/metrics", 200))

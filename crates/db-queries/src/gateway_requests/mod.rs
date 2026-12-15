@@ -7,6 +7,7 @@ pub mod submission_limits;
 pub mod artifact_objects;
 pub mod artifacts;
 pub mod assets;
+pub mod managed_files;
 mod cancel_mock_attempts;
 mod cancel_request;
 pub mod content_history;

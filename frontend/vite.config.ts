@@ -8,6 +8,11 @@ const releaseAssets = [
   { fileName: "docs/openapi.json", source: path.resolve(__dirname, "../contracts/openapi.json") },
   { fileName: "catalog/artcraft-v1.json", source: path.resolve(__dirname, "../catalog/artcraft-v1.json") },
 ];
+const publicReleaseAssets = [
+  "brand/tokencraft-hero-centered-prism-light.webp",
+  "brand/tokencraft-hero-centered-prism.webp",
+  "brand/tokencraft-mark.svg",
+];
 const sourceRevision = process.env.TOKENCRAFT_SOURCE_REVISION;
 
 function releaseAssetPlugin(): Plugin {
@@ -15,10 +20,12 @@ function releaseAssetPlugin(): Plugin {
   let staticPreview = false;
   let apiOrigin: string | undefined;
   let revision: string | undefined;
+  let publicDir: string;
   return {
     name: "release-assets",
     apply: "build",
-    configResolved({ env }) {
+    configResolved({ env, publicDir: configuredPublicDir }) {
+      publicDir = configuredPublicDir;
       launcherApi = env.VITE_TOKENCRAFT_PACKAGED === "true";
       staticPreview = env.VITE_TOKENCRAFT_STATIC_PREVIEW === "true";
       apiOrigin = env.VITE_API_BASE_URL || undefined;
@@ -38,6 +45,9 @@ function releaseAssetPlugin(): Plugin {
         this.addWatchFile(source);
         this.emitFile({ type: "asset", fileName, source: readFileSync(source) });
       }
+      if (!launcherApi && (revision || staticPreview)) {
+        for (const name of publicReleaseAssets) this.addWatchFile(path.join(publicDir, name));
+      }
     },
     generateBundle: {
       order: "post",
@@ -49,11 +59,12 @@ function releaseAssetPlugin(): Plugin {
           const index = bundle["index.html"];
           if (index?.type !== "asset") this.error("The console build is missing index.html.");
           indexSha256 = createHash("sha256").update(index.source).digest("hex");
-          const files = Object.keys(bundle).filter((name) => /\.(js|css)$/.test(name)).sort();
-          if (!files.length) this.error("The console build is missing its JavaScript and CSS.");
-          assetsSha256 = Object.fromEntries(files.map((name) => {
+          const files = Object.keys(bundle).filter((name) => /\.(js|css|woff2)$/.test(name));
+          if (!files.some((name) => /\.(js|css)$/.test(name))) this.error("The console build is missing its JavaScript and CSS.");
+          assetsSha256 = Object.fromEntries([...files, ...publicReleaseAssets].sort().map((name) => {
             const file = bundle[name];
-            return [name, createHash("sha256").update(file.type === "chunk" ? file.code : file.source).digest("hex")];
+            const bytes = file ? (file.type === "chunk" ? file.code : file.source) : readFileSync(path.join(publicDir, name));
+            return [name, createHash("sha256").update(bytes).digest("hex")];
           }));
         }
         this.emitFile({

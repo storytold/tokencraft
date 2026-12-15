@@ -11,6 +11,7 @@ use super::artifacts::{self, ScopedDownload};
 use super::capabilities::{AssetReference, AssetSource, Dimensions, InputKind, InputMetadata, OperationInput, OperationKind};
 use super::catalog::digest;
 use super::handlers::single_header;
+use super::managed_storage::ManagedStorage;
 use super::providers::{connector::ConnectorAsset, ProviderRuntime};
 use super::read_capacity::{input_asset_read, ReadCapacity};
 use super::CLIENT_REF;
@@ -84,13 +85,33 @@ pub(super) async fn upload(
     if bytes.len() != byte_length || digest(&bytes) != sha256 {
         return Err(invalid());
     }
-    let asset = prepare_upload(&runtime, scope, content_type, sha256.to_owned(), bytes).await?;
-    let mut tx = state.pool.begin().await?;
-    access.lock_mutation_subject(&mut tx).await?;
-    access.lock_submission_authority(&mut tx).await?;
+    let mut asset = validate_upload(&runtime, scope, content_type, sha256.to_owned(), bytes).await?;
+    let mut tx = upload_transaction(&state.pool, &access).await?;
+    if let Some(storage) = managed_upload_storage(&runtime) {
+        if let Some(saved) = stored_uploads::reuse(
+            &mut tx, scope, &asset.sha256, asset.byte_length, &asset.content_type, asset.dimensions,
+        ).await? {
+            tx.commit().await?;
+            return Ok((StatusCode::CREATED, Json(asset.receipt(saved))));
+        }
+        tx.rollback().await?;
+        asset.stage(&state.pool, storage).await?;
+        tx = upload_transaction(&state.pool, &access).await?;
+    }
     let receipt = asset.save(&mut tx, scope).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(receipt)))
+}
+
+async fn upload_transaction(pool: &db::PgPool, access: &Access) -> ApiResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    access.lock_mutation_subject(&mut tx).await?;
+    access.lock_submission_authority(&mut tx).await?;
+    Ok(tx)
+}
+
+fn managed_upload_storage(runtime: &ProviderRuntime) -> Option<&ManagedStorage> {
+    runtime.artifact_storage.as_ref()?.managed_client.as_deref().filter(|storage| storage.writes)
 }
 
 pub(super) struct PreparedUpload {
@@ -99,25 +120,48 @@ pub(super) struct PreparedUpload {
     byte_length: i32,
     sha256: String,
     dimensions: Option<(i32, i32)>,
-    payload: Vec<u8>,
+    payload: Option<Vec<u8>>,
+    managed_key: Option<String>,
 }
 
 impl PreparedUpload {
+    async fn stage(&mut self, pool: &db::PgPool, storage: &ManagedStorage) -> ApiResult<()> {
+        let payload = self.payload.take().expect("validated upload has a sealed payload before staging");
+        let key = storage.stage(pool, payload).await
+            .map_err(|_| ApiError::ServiceUnavailable("asset storage is unavailable".into()))?;
+        self.managed_key = Some(key);
+        Ok(())
+    }
+
     pub(super) async fn save(self, tx: &mut sqlx::PgConnection, scope: RequestScope<'_>) -> ApiResult<UploadReceipt> {
         let saved = stored_uploads::save(tx, stored_uploads::NewAsset {
             scope, id: &self.id, content_type: &self.content_type, byte_length: self.byte_length,
-            sha256: &self.sha256, image_dimensions: self.dimensions, payload: &self.payload,
+            sha256: &self.sha256, image_dimensions: self.dimensions, payload: self.payload.as_deref(), managed_key: self.managed_key.as_deref(),
         }).await?.ok_or(ApiError::ActiveRequestLimit { retry_after_seconds: None })?;
-        Ok(UploadReceipt {
+        Ok(self.receipt(saved))
+    }
+
+    fn receipt(self, saved: stored_uploads::SavedAsset) -> UploadReceipt {
+        UploadReceipt {
             id: saved.id, content_type: self.content_type, byte_length: self.byte_length, sha256: self.sha256,
             expires_at: saved.expires_at, retained_at: saved.retained_at,
             image_width: self.dimensions.map(|(width, _)| width),
             image_height: self.dimensions.map(|(_, height)| height),
-        })
+        }
     }
 }
 
 pub(super) async fn prepare_upload(
+    pool: &db::PgPool, runtime: &ProviderRuntime, scope: RequestScope<'_>, content_type: &str, sha256: String, bytes: Bytes,
+) -> ApiResult<PreparedUpload> {
+    let mut asset = validate_upload(runtime, scope, content_type, sha256, bytes).await?;
+    if let Some(storage) = managed_upload_storage(runtime) {
+        asset.stage(pool, storage).await?;
+    }
+    Ok(asset)
+}
+
+async fn validate_upload(
     runtime: &ProviderRuntime, scope: RequestScope<'_>, content_type: &str, sha256: String, bytes: Bytes,
 ) -> ApiResult<PreparedUpload> {
     let length = bytes.len();
@@ -139,7 +183,10 @@ pub(super) async fn prepare_upload(
     let field = upload_label(scope, content_type, &sha256);
     let payload = runtime.payloads.seal(id.as_str(), &field, bytes.into())
         .ok_or_else(|| ApiError::Internal("could not seal the asset".into()))?;
-    Ok(PreparedUpload { id, content_type: content_type.into(), byte_length: length as i32, sha256, dimensions, payload })
+    Ok(PreparedUpload {
+        id, content_type: content_type.into(), byte_length: length as i32, sha256, dimensions,
+        payload: Some(payload), managed_key: None,
+    })
 }
 
 pub(super) fn upload_type(mime: &str) -> bool {
@@ -403,8 +450,18 @@ pub(super) async fn read_verified_upload(
     }).await?;
     let field = upload_label(scope, &record.content_type, &record.sha256);
     let invalid = || ApiError::Internal("could not verify stored asset".into());
-    let payload = record.payload.take().ok_or_else(invalid)?;
     let byte_length = u32::try_from(record.byte_length).map_err(|_| invalid())?;
+    let payload = match (record.payload.take(), record.managed_key, record.managed_target) {
+        (Some(payload), None, None) => payload,
+        (None, Some(key), Some(target)) => {
+            let busy = || ApiError::ServiceUnavailable("asset storage is unavailable".into());
+            let storage = runtime.and_then(|runtime| runtime.artifact_storage.as_ref())
+                .and_then(|store| store.managed_client.as_ref())
+                .filter(|storage| storage.target() == target).ok_or_else(busy)?;
+            storage.read(pool, &key, byte_length as usize + 28).await.map_err(|_| busy())?
+        }
+        _ => return Err(invalid()),
+    };
     let bytes = runtime.and_then(|runtime| runtime.payloads.open(id.as_str(), &field, &payload))
         .filter(|plain| plain.len() == byte_length as usize && digest(plain) == record.sha256)
         .ok_or_else(invalid)?;

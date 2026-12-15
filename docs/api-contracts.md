@@ -4,6 +4,8 @@ Use the [OpenAPI 3.1 snapshot](../contracts/openapi.json) for HTTP clients and t
 
 Open `/docs/api` in the console for individual operation pages. The [API schema walkthrough](api-schema.md) explains the shared conventions from quote through delivery.
 
+Quote candidates report `live: true` for provider-backed adapters. Mock candidates omit `live`. Use the candidate reason and selection to determine workload eligibility.
+
 The hosted console publishes its release contract at `/openapi.json` and `/docs/openapi.json`. Both URLs serve the same checked-in snapshot used by the reference. Fetch `/openapi.json` from the gateway origin to inspect the contract from the running server.
 
 The [hosted release check](deployment.md#run-behind-an-https-ingress) compares all three contract URLs and confirms that the console's `/v1/` proxy reaches a protected route from the release. A passing readiness probe alone establishes service readiness. Contract and routing checks establish release alignment.

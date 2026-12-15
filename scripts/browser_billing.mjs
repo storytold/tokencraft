@@ -45,9 +45,11 @@ try {
     const pack = page.getByRole("button", { name: "$25.00", exact: true });
     await pack.waitFor();
     const topups = (url) => url.pathname === "/v1/billing/topups";
-    const processor = page.getByRole("combobox", { name: "Payment processor" });
-    assert.deepEqual(await processor.locator("option").allTextContents(), ["Test payment", "Stripe", "Square", "PayPal"]);
-    await processor.selectOption("stripe_test");
+    const processor = page.getByRole("combobox", { name: /Payment processor/ });
+    await processor.click();
+    await page.getByRole("option", { name: "Stripe", exact: true }).waitFor();
+    assert.deepEqual(await page.getByRole("option").allTextContents(), ["Test payment", "Stripe", "Square", "PayPal"]);
+    await page.getByRole("option", { name: "Stripe", exact: true }).click();
     await page.getByText("Credit or debit card, Link", { exact: true }).waitFor();
     let stripeIntent;
     await page.route(topups, async (route) => {
@@ -59,7 +61,8 @@ try {
     await pack.click();
     await page.getByRole("alert").getByRole("button", { name: "Retry" }).waitFor();
     await page.unroute(topups);
-    await processor.selectOption("fixture");
+    await processor.click();
+    await page.getByRole("option", { name: "Test payment", exact: true }).click();
     await page.route(topups, async (route) => {
       if (route.request().method() !== "POST") return route.continue();
       assert.deepEqual(route.request().postDataJSON(), { amount_cents: 2500, processor: "fixture" });

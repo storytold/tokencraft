@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
+from smoke_authenticated_gateway import Gateway, origin, run_capped_media
 from smoke_cell_faults import serve
 from smoke_connector_recovery import wait_for_status
 from smoke_plugin_inference import Fixture, config, fixture_speech
@@ -189,6 +190,15 @@ def verify(gateway, directory, settings, session, account, project):
                  body={"expected_revision": 0, "guardrail": {"allowed_models": [REVIEWED]}})
             restricted, _ = call(port, SPEECH_MODELS, 200, headers=auth)
             assert {model["id"] for model in restricted["data"]} == {REVIEWED, ALIAS}
+
+            smoke_scopes = ["requests:submit", "requests:read", "usage:read"]
+            smoke_auth, _ = issue(project, "speech-release-smoke", smoke_scopes)
+            smoke_key = smoke_auth["Authorization"].removeprefix("Bearer ")
+            smoke = Gateway(origin(f"http://{HOST}:{port}"), smoke_key, None, private_api=True)
+            sends_before = len(supplier.calls)
+            smoke_id = run_capped_media(smoke, smoke, "speech-release-smoke", "speech_primary", 300,
+                                        speech_model=REVIEWED, voice="studio")
+            assert supplier.calls[sends_before:] == [(smoke_id, "speech_primary", "studio")]
 
         pending_body = {"model": REVIEWED, "input": {"type": "speech_synthesis", "text": "Awaiting the worker.", "voice": "studio"}}
         pending_headers = {**auth, "Idempotency-Key": "voice-capability-removed"}

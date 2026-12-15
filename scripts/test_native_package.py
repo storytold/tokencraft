@@ -25,6 +25,7 @@ class NativePackageInputsTest(unittest.TestCase):
         rules = [line for line in (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
                  if line and not line.startswith("#")]
         self.assertEqual(rules[0], "**")
+        self.assertIn("**/._*", rules, "Exclude macOS archive sidecars from migration discovery.")
         includes = {rule[1:] for rule in rules if rule.startswith("!")}
         source_trees = {rule for rule in ("crates/**", "sdk/rust/**") if rule in includes}
         paths = includes - source_trees

@@ -52,11 +52,43 @@ jobs:
           docker compose build --build-arg "SOURCE_REVISION=$GITHUB_SHA"
       - name: Verify the hosted provider pilot
         run: |
-          node --experimental-vm-modules --test deploy/cloudflare/provider-job-state.test.mjs
+          node --experimental-vm-modules --test deploy/cloudflare/provider-job-state.test.mjs \
+            deploy/container/provider-supervisor.test.mjs
           docker run --rm --network none --entrypoint node tokencraft-gateway:ci \
             --check /opt/tokencraft/provider-pilot.mjs
           docker run --rm --network none --entrypoint node tokencraft-gateway:ci \
-            --input-type=module -e 'await import("./plugins/providers/inference/queue-state.mjs")'
+            --input-type=module -e 'await import("./provider-supervisor.mjs"); await import("./plugins/providers/inference/queue-state.mjs")'
+      - name: Stop the provider supervisor as container PID 1
+        shell: bash
+        run: |
+          container=
+          fixture="$PWD/deploy/container/provider-supervisor.test.mjs"
+          cleanup() {
+            if [[ -n "$container" ]]; then
+              docker logs "$container" >&2 || true
+              docker rm -f "$container" >/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+          for mode in normal failed-drain; do
+            container=$(docker create --network none --init=false --stop-timeout 25 --entrypoint node \
+              --mount "type=bind,source=$fixture,target=/opt/tokencraft/provider-supervisor.test.mjs,readonly" \
+              tokencraft-gateway:ci ./provider-supervisor.test.mjs launcher "$mode" /tmp)
+            docker start "$container"
+            deadline=$((SECONDS + 10))
+            until docker exec "$container" sh -c 'grep -qx "gateway ready" /tmp/events && grep -qx "connector ready" /tmp/events' >/dev/null 2>&1; do
+              test "$SECONDS" -lt "$deadline"
+              sleep 0.2
+            done
+            docker stop "$container"
+            expected=0
+            if [[ "$mode" == failed-drain ]]; then expected=7; fi
+            test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = "$expected"
+            docker cp "$container:/tmp/events" - | tar -xO | sed '/ ready$/d' | diff -u - \
+              <(printf '%s\n' 'gateway draining' 'gateway finished with connector' 'connector stopping')
+            docker rm "$container"
+            container=
+          done
       - name: Verify image metadata and support files
         id: image_metadata
         shell: bash

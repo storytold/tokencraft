@@ -1,19 +1,59 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowUpRight, AudioLines, Box, Check, ChevronDown, Database, GitBranch, Github, Globe, Image, KeyRound, ListTree, MessageSquare, Pause, Play, Terminal, Video, type LucideIcon } from "lucide-react";
 import { Link } from "react-router-dom";
-import { Container, LogoMark, buttonClass } from "@/components/ui";
+import { Button, Container, LogoMark, buttonClass } from "@/components/ui";
 import { useAuth } from "@/lib/auth";
 import { staticPreview } from "@/lib/gateway";
 import { getStartedPath } from "@/lib/onboarding";
 import { useTheme } from "@/lib/theme";
 import "./landing.css";
 
-// three.js loads only when the hero can draw it.
 const PrismScene = lazy(() => import("./PrismScene"));
 const PrismBlueprint = lazy(() => import("./PrismScene").then((scenes) => ({ default: scenes.PrismBlueprint })));
+const staticArtQuery = "(prefers-reduced-motion: reduce), (width < 48rem)";
+
 const canDraw3d = () => {
   try { return Boolean(document.createElement("canvas").getContext("webgl2")); } catch { return false; }
 };
+
+function afterPageLoad(start: () => void) {
+  let cancelIdle: (() => void) | undefined;
+  const schedule = () => {
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(start, { timeout: 1500 });
+      cancelIdle = () => window.cancelIdleCallback(id);
+    } else {
+      const id = window.setTimeout(start, 200);
+      cancelIdle = () => window.clearTimeout(id);
+    }
+  };
+  if (document.readyState === "complete") schedule();
+  else window.addEventListener("load", schedule, { once: true });
+  return () => {
+    window.removeEventListener("load", schedule);
+    cancelIdle?.();
+  };
+}
+
+class SceneBoundary extends Component<{
+  children: ReactNode;
+  fallback?: ReactNode;
+  onFailure: () => void;
+}> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch() {
+    this.props.onFailure();
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
 
 // The page's calls to action: the shared buttons at their large size.
 const solidCta = buttonClass({ size: "lg" }, "landing-button");
@@ -113,7 +153,7 @@ function Stage({ className, children }: { className: string; children: (running:
     <div className={className} ref={watch} aria-hidden>
       {view !== "unseen" && (
         <Suspense fallback={null}>
-          {children(view === "on" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches)}
+          {children(view === "on")}
         </Suspense>
       )}
     </div>
@@ -127,12 +167,47 @@ export default function Landing() {
   const agent = getStartedPath(Boolean(user), true);
   const page = useRef<HTMLDivElement>(null);
   const [prismPaused, setPrismPaused] = useState(false);
-  const [heroInView, setHeroInView] = useState(true);
-  const [webgl] = useState(canDraw3d);
-  // The art holds still for people who ask for less motion, and on phones.
-  const [stillMotion] = useState(() => window.matchMedia("(prefers-reduced-motion: reduce), (width < 48rem)").matches);
+  const [heroInView, setHeroInView] = useState(false);
+  const [animationAllowed, setAnimationAllowed] = useState(false);
+  const [sceneStatus, setSceneStatus] = useState<"idle" | "available" | "unavailable">("idle");
+  const [settledArt, setSettledArt] = useState<string>();
+  const webgl = animationAllowed && sceneStatus === "available";
+  const showStaticArt = () => setSceneStatus("unavailable");
   const prismAction = prismPaused ? "Resume prism animation" : "Pause prism animation";
   const PrismIcon = prismPaused ? Play : Pause;
+  const heroSource = mode === "dark" ? "/brand/tokencraft-hero-centered-prism.webp" : "/brand/tokencraft-hero-centered-prism-light.webp";
+  const heroImage = (
+    <img
+      key={heroSource}
+      className="landing-hero-image"
+      src={heroSource}
+      alt="A centered diamond prism in a square glass frame fans one beam into four rays."
+      width={1536}
+      height={1024}
+      fetchPriority="high"
+      onLoad={() => setSettledArt(heroSource)}
+      onError={() => setSettledArt(heroSource)}
+    />
+  );
+
+  useEffect(() => {
+    if (!("IntersectionObserver" in window)) return;
+    const media = window.matchMedia(staticArtQuery);
+    const connection = (navigator as Navigator & { connection?: EventTarget & { readonly saveData?: boolean } }).connection;
+    const update = () => setAnimationAllowed(!media.matches && !connection?.saveData);
+    update();
+    media.addEventListener("change", update);
+    connection?.addEventListener("change", update);
+    return () => {
+      media.removeEventListener("change", update);
+      connection?.removeEventListener("change", update);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!animationAllowed || !heroInView || sceneStatus !== "idle" || settledArt !== heroSource) return;
+    return afterPageLoad(() => setSceneStatus(canDraw3d() ? "available" : "unavailable"));
+  }, [animationAllowed, heroInView, sceneStatus, settledArt, heroSource]);
 
   useEffect(() => {
     const root = page.current;
@@ -174,29 +249,25 @@ export default function Landing() {
         </Container>
         <div className="landing-hero-art">
           {webgl ? (
-            <Suspense fallback={null}>
-              <PrismScene light={mode !== "dark"} running={!stillMotion && !prismPaused && heroInView} />
-            </Suspense>
-          ) : (
-            <img
-              className="landing-hero-image"
-              src={mode === "dark" ? "/brand/tokencraft-hero-centered-prism.webp" : "/brand/tokencraft-hero-centered-prism-light.webp"}
-              alt="A centered diamond prism in a square glass frame fans one beam into four rays."
-              width={1536}
-              height={1024}
-            />
-          )}
+            <SceneBoundary fallback={heroImage} onFailure={showStaticArt}>
+              <Suspense fallback={heroImage}>
+                <PrismScene light={mode !== "dark"} running={!prismPaused && heroInView} />
+              </Suspense>
+            </SceneBoundary>
+          ) : heroImage}
         </div>
-        {webgl && !stillMotion && (
-          <button
-            className="landing-prism-toggle"
+        {webgl && (
+          <Button
+            className="landing-prism-toggle size-11 p-0"
             type="button"
+            variant="secondary"
+            size="lg"
             aria-label={prismAction}
             title={prismAction}
             onClick={() => setPrismPaused((paused) => !paused)}
           >
             <PrismIcon size={17} strokeWidth={1.85} aria-hidden />
-          </button>
+          </Button>
         )}
       </section>
 
@@ -251,9 +322,11 @@ export default function Landing() {
             </div>
             {webgl && (
               <div className="landing-blueprint grid-bg" aria-hidden>
-                <Stage className="landing-blueprint-art">
-                  {(running) => <PrismBlueprint light={mode !== "dark"} running={running} />}
-                </Stage>
+                <SceneBoundary onFailure={showStaticArt}>
+                  <Stage className="landing-blueprint-art">
+                    {(running) => <PrismBlueprint light={mode !== "dark"} running={running} />}
+                  </Stage>
+                </SceneBoundary>
                 <p className="hud">Fig. 01 · The gateway, opened up</p>
               </div>
             )}

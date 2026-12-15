@@ -248,6 +248,31 @@ class HostedConsoleReadinessTest(unittest.TestCase):
                 self.assertIn(f"FAIL console {path}", observed.stderr)
                 self.assertIn("PASS console / and release HTML digest", observed.stdout)
 
+    def test_verifies_fonts_and_brand_assets_from_the_build_manifest(self):
+        font = "/assets/figtree-Fixture.woff2"
+        artwork = "/brand/tokencraft-hero-centered-prism-light.webp"
+        favicon = "/brand/tokencraft-mark.svg"
+        assets = {
+            font: (200, "font/woff2", b"fixture font"),
+            artwork: (200, "image/webp", b"fixture artwork"),
+            favicon: (200, "image/svg+xml", b"<svg/>"),
+        }
+        digests = {**CONSOLE_DIGESTS, **{path[1:]: sha256(data).hexdigest() for path, (_, _, data) in assets.items()}}
+        build = {"source_revision": REVISION, "index_sha256": sha256(CONSOLE_HTML).hexdigest(),
+                 "assets_sha256": digests}
+        ready = [(True, self.fresh)]
+        good, _ = release_gate(ready, ready, build_manifest=build, asset_digests=digests, asset_responses=assets)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+        for path, served in ((artwork, (200, "text/html", CONSOLE_HTML)),
+                             (font, (200, "font/woff2", b"wrong font bytes")),
+                             (favicon, (200, "text/plain", b"<svg/>"))):
+            with self.subTest(path=path):
+                bad, _ = release_gate(ready, ready, build_manifest=build, asset_digests=digests,
+                                      asset_responses={**assets, path: served})
+                self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+                self.assertIn(f"FAIL console {path}", bad.stderr)
+
     def test_rejects_asset_manifest_without_safe_static_paths(self):
         digest = CONSOLE_DIGESTS["assets/index-Fixture.js"]
         for value in ({}, {"assets/../index.js": digest}, {"https://example.test/entry.js": digest},

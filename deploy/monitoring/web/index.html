@@ -170,7 +170,10 @@
         </section>
 
         <section id="queues" class="view" aria-label="Request queues" hidden>
-          <section class="panel"><div class="panel-heading"><div><h2>Queue backlog</h2><p id="queue-coverage" class="caption"></p></div></div>
+          <section class="panel"><div class="panel-heading"><div><h2>Eligible provider work</h2><p id="queue-coverage" class="caption"></p></div></div>
+            <div class="table" id="provider-work"></div>
+          </section>
+          <section class="panel"><div class="panel-heading"><h2>Queue backlog</h2></div>
             <div class="table" id="request-queues"></div>
           </section>
         </section>
@@ -254,7 +257,7 @@
           </section>
         </section>
         <section id="delivery" class="view" aria-label="Delivery" hidden>
-          <section class="panel"><div class="panel-heading"><div><h2>Artifact publication</h2><p class="caption">Admissions in the last 15 minutes</p></div></div>
+          <section class="panel"><div class="panel-heading"><div><h2>Artifact publication</h2><p class="caption">Recent admissions and oldest pending results</p></div></div>
             <div class="table" id="publication"></div>
           </section>
           <section class="panel"><div class="panel-heading"><h2>Webhook and export queues</h2></div>
@@ -262,8 +265,13 @@
           </section>
         </section>
         <section id="incidents" class="view" aria-label="Incidents" hidden>
-          <section class="panel"><div class="panel-heading"><div><h2>Incident log</h2><p class="caption">Most recent 200 collector alerts across all cells</p></div>
+          <section class="panel"><div class="panel-heading"><div><h2>Incident log</h2><p class="caption">All open incidents and the last 200 recoveries across all cells</p></div>
             <label>Show <select id="incident-filter"><option value="">All incidents</option><option value="open">Open</option><option value="resolved">Resolved</option></select></label>
+            <div id="incident-pages" class="filters" hidden>
+              <span id="incident-range" class="caption" role="status"></span>
+              <button id="incident-previous" type="button" aria-controls="incident-table">Previous</button>
+              <button id="incident-next" type="button" aria-controls="incident-table">Next</button>
+            </div>
           </div><div class="table" id="incident-table"></div></section>
         </section>
       </div>

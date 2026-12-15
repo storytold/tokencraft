@@ -1,16 +1,19 @@
 use chrono::{DateTime, Utc};
 use ids::{GatewayExportId, GatewayProjectId};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor};
 
 use crate::gateway_requests::RequestScope;
 
-pub async fn publish(pool: &PgPool, project: Option<&GatewayProjectId>) -> sqlx::Result<i32> {
+pub async fn publish<'e>(
+    exec: impl PgExecutor<'e>,
+    project: Option<&GatewayProjectId>,
+) -> sqlx::Result<i32> {
     sqlx::query_scalar!(
         r#"SELECT publish_gateway_export_events(1000, $1) AS "count!""#,
         project.map(GatewayProjectId::as_str),
     )
-    .fetch_one(pool)
+    .fetch_one(exec)
     .await
 }
 

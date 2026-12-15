@@ -325,6 +325,18 @@ async fn checkpoint(
 async fn checkpoint_artifact(
     runtime: &Runtime, row: &db::Run, state: State, node: &str, artifact: db::ToolArtifact,
 ) -> ApiResult<()> {
+    let (ciphertext, managed_key, managed_size) = if let Some(storage) = runtime.security.storage.as_ref().filter(|storage| storage.writes) {
+        let size = i32::try_from(artifact.ciphertext.len()).map_err(|_| unavailable())?;
+        let key = storage.stage(&runtime.pool, artifact.ciphertext).await
+            .map_err(|_| ApiError::ServiceUnavailable("workflow file storage is unavailable".into()))?;
+        (None, Some(key), Some(size))
+    } else {
+        (Some(artifact.ciphertext), None, None)
+    };
+    let artifact = db::StoredToolArtifact {
+        content_type: artifact.content_type, sha256: artifact.sha256,
+        ciphertext, managed_key, managed_size, managed_target: None,
+    };
     let content = state.seal(&runtime.security, &row.id)?;
     let mut tx = runtime.pool.begin().await?;
     if db::lock_active_run(&mut *tx, &row.id, row.lease).await?.is_none() {

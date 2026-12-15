@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 
 use crate::state::AppState;
 
-use super::sealed::SealedBytes;
+use super::{managed_storage::ManagedStorage, sealed::SealedBytes};
 use super::DemoConfig;
 
 mod activity;
@@ -48,10 +48,11 @@ pub(super) struct Security {
     key_mac: hmac::Key,
     tools: tool_plugins::Bindings,
     upload_slots: Semaphore,
+    storage: Option<Arc<ManagedStorage>>,
 }
 
 impl Security {
-    pub fn load() -> anyhow::Result<Option<Arc<Self>>> {
+    pub fn load(storage: Option<Arc<ManagedStorage>>) -> anyhow::Result<Option<Arc<Self>>> {
         const WORKFLOW_KEY: &str = "TOKENCRAFT_WORKFLOW_KEY";
         const PAYLOAD_KEY: &str = "TOKENCRAFT_DEMO_PAYLOAD_KEY";
         let secret = if let Some(value) = std::env::var_os(WORKFLOW_KEY) {
@@ -64,6 +65,7 @@ impl Security {
         };
         let mut security = Self::new(&secret);
         security.tools = tool_plugins::Bindings::load()?;
+        security.storage = storage;
         Ok(Some(Arc::new(security)))
     }
 
@@ -73,6 +75,7 @@ impl Security {
             key_mac: hmac::Key::new(hmac::HMAC_SHA256, secret),
             tools: tool_plugins::Bindings::default(),
             upload_slots: Semaphore::new(uploads::MAX_IN_FLIGHT),
+            storage: None,
         }
     }
 

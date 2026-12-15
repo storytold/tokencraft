@@ -5,6 +5,8 @@ from hashlib import sha256
 import json
 import math
 from pathlib import Path
+import sqlite3
+import sys
 import time
 
 from history import History
@@ -80,7 +82,12 @@ def main():
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     args = parser.parse_args()
+    source = {}
     try:
+        source = json.loads(args.source.read_bytes())
+        if not isinstance(source, dict):
+            source = {}
+            raise ValueError("deployment observations must be an object")
         path = args.state_dir / "monitor.sqlite"
         if not path.is_file():
             raise ValueError("monitor state is unavailable")
@@ -88,10 +95,15 @@ def main():
         observation, _ = state.overview()
         if observation is None:
             raise ValueError("wait for a successful operator sample")
-        data = snapshot(observation, json.loads(args.source.read_bytes()), time.time())
-    except (KeyError, TypeError, ValueError, OSError) as error:
-        parser.error(str(error))
-    print(json.dumps(data, allow_nan=False))
+        output = json.dumps(snapshot(observation, source, time.time()), allow_nan=False)
+    except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as error:
+        detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+        print(f"Operations scaling observation unavailable ({detail})", file=sys.stderr)
+        data = {"available": False}
+        if isinstance(source.get("cell"), str):
+            data["cell"] = source["cell"]
+        output = json.dumps(data, allow_nan=False)
+    print(output)
 
 
 if __name__ == "__main__":

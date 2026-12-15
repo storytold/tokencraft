@@ -1,6 +1,7 @@
 """Verify the release smoke check withholds the project key until readiness passes."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 from http.client import HTTPMessage
 from io import StringIO
 import os
@@ -120,6 +121,38 @@ class ScopedResponseFreshnessTest(unittest.TestCase):
                     self.assertEqual(gateway.request("/v1/usage"), (b"{}", headers))
 
 
+class SavedMediaVerificationTest(unittest.TestCase):
+    def test_saved_image_formats_are_verified_against_their_receipts(self):
+        path = "/v1/requests/req_Fixture"
+        artifact_path = path + "/artifacts/0"
+        payload = b"synthetic artifact bytes"
+        digest = sha256(payload).hexdigest()
+        for mime in ("image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"):
+            with self.subTest(mime=mime):
+                output = {"url": artifact_path, "content_type": mime,
+                          "artifact": {"slot": 0, "sha256": digest, "byte_length": len(payload)}}
+                headers = HTTPMessage()
+                headers["Content-Type"] = mime
+                headers["X-TokenCraft-Content-Sha256"] = digest
+                gateway = Mock()
+                gateway.json.return_value = {"result": {"images": [output]}}, {}
+                gateway.request.return_value = payload, headers
+
+                _, paths = smoke.verify_saved_result(gateway, path)
+                self.assertEqual(paths, [artifact_path])
+                gateway.request.assert_called_once_with(artifact_path, max_bytes=len(payload))
+
+                gateway.request.return_value = b"x" * len(payload), headers
+                with self.assertRaisesRegex(RuntimeError, "artifact digest did not match"):
+                    smoke.verify_saved_result(gateway, path)
+
+                gateway.request.reset_mock()
+                output["content_type"] = "video/mp4"
+                with self.assertRaisesRegex(RuntimeError, "unexpected media type"):
+                    smoke.verify_saved_result(gateway, path)
+                gateway.request.assert_not_called()
+
+
 class FalPilotSubmissionTest(unittest.TestCase):
     def test_paid_smoke_pins_cost_and_submits_one_request(self):
         offer = smoke.FAL_PILOT
@@ -154,6 +187,80 @@ class FalPilotSubmissionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected cost"):
             smoke.admit(gateway, gateway, run, offer, replay=False)
         self.assertEqual(gateway.json.call_count, 3)
+
+
+class CappedMediaSubmissionTest(unittest.TestCase):
+    def test_video_uses_shortest_clip_and_checks_the_cap_before_submitting(self):
+        offer = {"id": "video_offer", "provider": "self_hosted", "model": "video", "upstream_model": "supplier-video",
+                 "adapter": "connector_queue", "pricing": {"kind": "video", "durations_seconds": [8, 4, 6],
+                                                          "resolution": "720p", "aspect_ratios": ["16:9"]},
+                 "capabilities": [{"kind": "text_to_video", "output": {"formats": ["mp4"]}}]}
+        terms = {"model": "video", "provider": "self_hosted", "max_total_usd_nanos": 500,
+                 "workload": {"kind": "video", "duration_seconds": 4, "aspect_ratio": "16:9", "resolution": "720p"},
+                 "operation": {"kind": "text_to_video", "output": {"format": "mp4"}}}
+        quote = {"id": "quote_fixture", "selected_offer_id": offer["id"], "pinned_offer_id": offer["id"], "input": terms,
+                 "candidates": [{"offer_id": offer["id"], "provider": "self_hosted", "estimated_usd_nanos": 400}]}
+        request_id = "req_Fixture"
+        gateway = Mock()
+
+        def before_submit(response):
+            return [({"totals": {"requests": 0}}, {}), ({"offers": [offer]}, {}), (response, {})]
+
+        gateway.json.side_effect = before_submit(quote) + [
+            ({"id": request_id, "status_url": f"/v1/requests/{request_id}"}, {"TokenCraft-Trace-Id": "synthetic"})]
+        with redirect_stdout(StringIO()):
+            found = smoke.admit_capped_media(gateway, "fixture", offer["id"], 500)
+        self.assertEqual(found[0], request_id)
+        self.assertEqual(found[-1].estimated_usd_nanos, 400)
+        self.assertEqual(gateway.json.call_args_list[-2:], [
+            call("/v1/quotes/scoped?pinned_offer_id=video_offer", body=terms),
+            call("/v1/requests", 202, body={"video_prompt": "A slow turntable view of a blue ceramic cube.",
+                                            "app_ref": "fixture", "input": terms, "quote_id": "quote_fixture",
+                                            "pinned_offer_id": "video_offer"}, idempotency_key="fixture"),
+        ])
+        for invalid in ({**quote, "candidates": [{**quote["candidates"][0], "estimated_usd_nanos": 501}]},
+                        {**quote, "input": {**terms, "fallback_offer_ids": ["unreviewed_offer"]}},
+                        {**quote, "input": {**terms, "max_total_usd_nanos": 501}}):
+            with self.subTest(quote=invalid):
+                gateway.reset_mock()
+                gateway.json.side_effect = before_submit(invalid)
+                with self.assertRaisesRegex(RuntimeError, "cap|estimate"):
+                    smoke.admit_capped_media(gateway, "fixture", offer["id"], 500)
+                self.assertEqual(gateway.json.call_count, 3)
+
+    def test_speech_uses_scoped_discovery_and_native_attribution(self):
+        terms = {"model": "speech", "max_total_usd_nanos": 1000,
+                 "workload": {"kind": "inference", "operation": "speech_synthesis", "units": 25},
+                 "operation": {"kind": "speech_synthesis", "output": {"format": "wav"}, "speech_voice": "studio"}}
+        gateway = Mock()
+        gateway.json.side_effect = [({"totals": {"requests": 0}}, {}),
+                                    ({"offers": [{"id": "speech_offer", "provider": "self_hosted",
+                                                  "response_formats": ["wav"], "voices": ["studio"]}]}, {}),
+                                    ({"id": "quote_fixture", "selected_offer_id": "speech_offer", "input": terms,
+                                      "pinned_offer_id": "speech_offer", "candidates": [{"offer_id": "speech_offer",
+                                      "provider": "self_hosted", "estimated_usd_nanos": 500}]}, {}),
+                                    ({"id": "req_Fixture", "status_url": "/v1/requests/req_Fixture"},
+                                     {"TokenCraft-Trace-Id": "synthetic"})]
+        with redirect_stdout(StringIO()):
+            smoke.admit_capped_media(gateway, "fixture", "speech_offer", 1000, speech_model="speech", voice="studio")
+        self.assertEqual(gateway.json.call_args_list[1:], [
+            call("/v1/audio/speech/models/speech"),
+            call("/v1/quotes/scoped?pinned_offer_id=speech_offer", body=terms),
+            call("/v1/inference", 202, body={"model": "speech", "max_total_usd_nanos": 1000,
+                                             "input": {"type": "speech_synthesis", "text": "TokenCraft release check.",
+                                                       "voice": "studio"}, "quote_id": "quote_fixture",
+                                             "pinned_offer_id": "speech_offer"}, idempotency_key="fixture", app_ref="fixture"),
+        ])
+
+    def test_live_media_rejects_a_missing_cap_or_revision_before_connecting(self):
+        for arguments in (["--max-cost-usd-nanos", "500"], ["--revision", REVISION]):
+            args = ["smoke_authenticated_gateway.py", "--api", "https://api.example.test", "--video-offer", "video", *arguments]
+            with (patch.object(sys, "argv", args), patch.object(smoke, "Gateway") as gateway,
+                  redirect_stderr(StringIO())):
+                with self.assertRaises(SystemExit) as failure:
+                    smoke.main()
+                self.assertEqual(failure.exception.code, 2)
+                gateway.assert_not_called()
 
 
 if __name__ == "__main__":

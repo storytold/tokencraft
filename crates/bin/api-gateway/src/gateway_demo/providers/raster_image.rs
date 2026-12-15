@@ -1,9 +1,10 @@
 use std::io::Cursor;
 
-use image::{codecs::{jpeg::JpegDecoder, webp::WebPDecoder}, ColorType, ImageDecoder, Limits};
+use flate2::Crc;
+use image::{codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder}, ColorType, ImageDecoder, Limits};
 
 use super::super::{
-    artifacts::{FetchedImage, JPEG, WEBP},
+    artifacts::{FetchedImage, JPEG, PNG, WEBP},
     capabilities::ImageBackground,
 };
 
@@ -15,7 +16,7 @@ pub(super) fn limits() -> Limits {
     limits
 }
 
-pub(super) fn decoded_dimensions(
+fn decoded_dimensions(
     decoder: impl ImageDecoder,
     (ratio_width, ratio_height): (u32, u32),
     background: Option<ImageBackground>,
@@ -48,6 +49,13 @@ pub(super) fn decoded_dimensions(
     Some((width, height))
 }
 
+pub(super) fn png(bytes: Vec<u8>, slot: i16, ratio: (u32, u32), background: Option<ImageBackground>) -> Option<FetchedImage> {
+    png_container(&bytes)?;
+    let decoder = PngDecoder::with_limits(Cursor::new(&bytes), limits()).ok()?;
+    let (width, height) = decoded_dimensions(decoder, ratio, background)?;
+    Some(FetchedImage { slot, width, height, content_type: PNG, bytes, animation: None })
+}
+
 pub(super) fn jpeg(bytes: Vec<u8>, slot: i16, ratio: (u32, u32), background: Option<ImageBackground>) -> Option<FetchedImage> {
     jpeg_container(&bytes)?;
     let mut decoder = JpegDecoder::new(Cursor::new(&bytes)).ok()?;
@@ -65,6 +73,31 @@ pub(super) fn webp(bytes: Vec<u8>, slot: i16, ratio: (u32, u32), background: Opt
     decoder.set_limits(limits()).ok()?;
     let (width, height) = decoded_dimensions(decoder, ratio, background)?;
     Some(FetchedImage { slot, width, height, content_type: WEBP, bytes, animation: None })
+}
+
+// The pixel decoder stops after the first frame. Validate all chunk checksums
+// and the file boundary before publishing the original bytes as a still PNG.
+fn png_container(bytes: &[u8]) -> Option<()> {
+    let mut remaining = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    loop {
+        let length = usize::try_from(u32::from_be_bytes(remaining.get(..4)?.try_into().ok()?)).ok()?;
+        let chunk_end = 8usize.checked_add(length)?;
+        let checksum_end = chunk_end.checked_add(4)?;
+        let chunk = remaining.get(4..chunk_end)?;
+        let checksum = u32::from_be_bytes(remaining.get(chunk_end..checksum_end)?.try_into().ok()?);
+        remaining = &remaining[checksum_end..];
+
+        let mut crc = Crc::new();
+        crc.update(chunk);
+        if crc.sum() != checksum {
+            return None;
+        }
+        match &chunk[..4] {
+            b"acTL" | b"fcTL" | b"fdAT" => return None,
+            b"IEND" => return (length == 0 && remaining.is_empty()).then_some(()),
+            _ => {}
+        }
+    }
 }
 
 // Skip marker segments and entropy-coded scan data without accepting a second
@@ -126,7 +159,46 @@ fn webp_container(bytes: &[u8]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{codecs::{jpeg::JpegEncoder, webp::WebPEncoder}, ExtendedColorType, ImageEncoder};
+    use image::{codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder}, ExtendedColorType, ImageEncoder};
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut crc = Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        [u32::try_from(data.len()).unwrap().to_be_bytes().as_slice(), kind, data, &crc.sum().to_be_bytes()].concat()
+    }
+
+    #[test]
+    fn complete_still_png_and_verified_transparency_are_required() {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes).write_image(&[220, 11, 80, 10], 1, 1, ExtendedColorType::Rgba8).unwrap();
+        let end = bytes.len() - 12;
+        let text = png_chunk(b"tEXt", b"Title\0Fixture");
+        let with_metadata = [&bytes[..end], text.as_slice(), &bytes[end..]].concat();
+        let image = png(with_metadata.clone(), 0, (1, 1), Some(ImageBackground::Transparent)).unwrap();
+        assert_eq!(image.bytes, with_metadata);
+        assert!(png(bytes.clone(), 0, (1, 1), Some(ImageBackground::Opaque)).is_none());
+        assert!(png(bytes[..end].to_vec(), 0, (1, 1), None).is_none());
+        assert!(png(bytes[..bytes.len() - 4].to_vec(), 0, (1, 1), None).is_none());
+        assert!(png([bytes.as_slice(), b"tail"].concat(), 0, (1, 1), None).is_none());
+        let mut corrupt_metadata = with_metadata;
+        corrupt_metadata[end + text.len() - 1] ^= 1;
+        assert!(png(corrupt_metadata, 0, (1, 1), None).is_none());
+
+        let header_end = 8 + 12 + 13;
+        let animation = png_chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]);
+        let mut frame = [0; 26];
+        frame[4..8].copy_from_slice(&1u32.to_be_bytes());
+        frame[8..12].copy_from_slice(&1u32.to_be_bytes());
+        frame[20..22].copy_from_slice(&1u16.to_be_bytes());
+        frame[22..24].copy_from_slice(&1u16.to_be_bytes());
+        let first_frame = png_chunk(b"fcTL", &frame);
+        let animated = [&bytes[..header_end], animation.as_slice(), first_frame.as_slice(), &bytes[header_end..]].concat();
+        let decoder = PngDecoder::new(Cursor::new(&animated)).unwrap();
+        assert!(decoder.is_apng().unwrap());
+        assert_eq!(decoded_dimensions(decoder, (1, 1), None), Some((1, 1)));
+        assert!(png(animated, 0, (1, 1), None).is_none());
+    }
 
     #[test]
     fn complete_jpeg_bytes_and_expected_ratio_are_required() {

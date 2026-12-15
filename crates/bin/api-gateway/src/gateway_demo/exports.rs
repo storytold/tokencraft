@@ -30,6 +30,7 @@ use super::{
     read_capacity::export_read,
     readiness::Readiness,
     requests::valid_idempotency_key,
+    write_capacity::WriteKind,
 };
 use crate::{
     error::{ApiError, ApiResult},
@@ -135,7 +136,6 @@ impl From<Snapshot> for Export {
 )]
 pub(super) async fn create(
     State(state): State<AppState>,
-    Extension(capacity): Extension<Capacity>,
     caller: GatewayCaller,
     headers: HeaderMap,
     Json(input): Json<Create>,
@@ -163,40 +163,46 @@ pub(super) async fn create(
         None => None,
     };
     let receipt = key_digest.as_ref().map(|digest| digest.as_ref());
-    let _permit = capacity.acquire()?;
-    // Existing receipts skip event publication. Read the receipt again under
-    // current authority before returning its cursor or expiry.
-    let known_receipt = match receipt {
-        Some(key) => export_read(&state.pool, async |connection| {
-            Ok(gateway_exports::receipt(connection, scope, &access.actor_id, key).await?.is_some())
-        }).await?,
-        None => false,
-    };
-    if !known_receipt {
-        // Release the publication project's lock before any snapshot waits.
-        gateway_exports::publish(&state.pool, Some(scope.project)).await?;
-    }
-    let mut tx = state.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-    access.lock_mutation_subject(&mut tx).await?;
-    let created = if known_receipt {
-        None
-    } else {
-        let id = GatewayExportId::generate();
-        gateway_exports::create(&mut *tx, scope, &id, &access.actor_id, after, receipt).await?
-    };
-    access.lock_archive_authority(&mut tx).await?;
-    let (status, snapshot) = match created {
-        Some(snapshot) => (StatusCode::CREATED, snapshot),
-        None => {
-            // A concurrent first attempt can win the unique receipt after the initial lookup.
-            let snapshot = replay(&mut *tx, scope, &access.actor_id, after, receipt)
+    let lane = WriteKind::ExportSnapshot;
+    let result = async {
+        let mut write = lane.begin(&state.pool, scope.account).await?;
+        // Keep an initial receipt lookup in the snapshot lane. Read the receipt
+        // again under current authority before returning its cursor or expiry.
+        let known_receipt = match receipt {
+            Some(key) => gateway_exports::receipt(&mut **write.transaction(), scope, &access.actor_id, key)
                 .await?
-                .ok_or_else(missing_cursor)?;
-            (StatusCode::OK, snapshot)
+                .is_some(),
+            None => false,
+        };
+        if !known_receipt {
+            gateway_exports::publish(&mut **write.transaction(), Some(scope.project)).await?;
         }
-    };
-    tx.commit().await?;
-    Ok((status, Json(snapshot.into())))
+        // Release the receipt lookup and publication locks before acquiring authority locks.
+        write.commit().await?;
+        let mut write = lane.begin(&state.pool, scope.account).await?;
+        let tx = write.transaction();
+        access.lock_mutation_subject(tx).await?;
+        let created = if known_receipt {
+            None
+        } else {
+            let id = GatewayExportId::generate();
+            gateway_exports::create(&mut **tx, scope, &id, &access.actor_id, after, receipt).await?
+        };
+        access.lock_archive_authority(tx).await?;
+        let (status, snapshot) = match created {
+            Some(snapshot) => (StatusCode::CREATED, snapshot),
+            None => {
+                // A concurrent first attempt can win the unique receipt after the initial lookup.
+                let snapshot = replay(&mut **tx, scope, &access.actor_id, after, receipt)
+                    .await?
+                    .ok_or_else(missing_cursor)?;
+                (StatusCode::OK, snapshot)
+            }
+        };
+        write.commit().await?;
+        Ok((status, Json(snapshot.into())))
+    }.await;
+    result.map_err(|error| lane.backpressure(error))
 }
 
 async fn replay<'e>(

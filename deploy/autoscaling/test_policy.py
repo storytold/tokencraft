@@ -1,10 +1,14 @@
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from unittest.mock import patch
 
-from collect import collect
-from controller import apply_scale, decide
+from collect import collect, main as collector_main, scrape_replicas
+from controller import apply_scale, decide, main as controller_main
 
 
 class PolicyTest(unittest.TestCase):
@@ -35,7 +39,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(self.tick(state, 15)[0]["decision"], "hold")
         action, _ = self.tick(state, 30)
         self.assertEqual((action["role"], action["expected"], action["replicas"]), ("api", 3, 4))
-        with patch("controller.subprocess.run") as run:
+        with patch("controller.time.time", return_value=1030), patch("controller.subprocess.run") as run:
             apply_scale("kubectl", self.config, action)
         self.assertIn("--current-replicas=3", run.call_args.args[0])
         self.assertIn("--resource-version=11", run.call_args.args[0])
@@ -80,6 +84,72 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(state["roles"]["api"]["high_since"], 1030)
         action, _ = self.tick(state, 60)
         self.assertEqual((action["decision"], action["role"]), ("scale", "api"))
+
+    def test_same_timestamp_cannot_keep_pressure_after_contradictory_evidence(self):
+        for path, field, value in (
+            ("database", "healthy", False),
+            ("worker", "stable", False),
+            ("worker", "ready", 1),
+            ("worker", "provider_headroom", False),
+            ("worker", "active_tasks", 0),
+            ("worker", "replica_set", "b" * 64),
+        ):
+            with self.subTest(field=field):
+                self.sample["worker"].update(oldest_ready_age_seconds=35, active_tasks=8,
+                                             provider_headroom=True, replica_set="a" * 64)
+                _, state = self.tick({}, 0)
+                _, state = self.tick(state, 15)
+                original = self.sample[path][field]
+                self.sample[path][field] = value
+                action, state = self.tick(state, 15)
+                self.assertEqual(action["decision"], "hold")
+                self.sample[path][field] = original
+                action, state = self.tick(state, 30)
+                self.assertEqual(action["decision"], "hold")
+                action, _ = self.tick(state, 60)
+                self.assertEqual((action["decision"], action["role"]), ("scale", "worker"))
+
+    def test_missing_observation_clears_pressure_without_losing_cooldown(self):
+        self.sample["api"]["cpu_fraction"] = 0.9
+        _, state = self.tick({"cell": "test", "last_action_at": 960, "last_scaled_role": "worker"}, 0)
+        action, state = decide(self.config, {"available": False}, state, 1015)
+        self.assertEqual(action["decision"], "hold")
+        self.assertEqual(state["roles"], {})
+        self.assertEqual(state["last_action_at"], 960)
+        self.assertEqual(state["last_scaled_role"], "worker")
+        self.assertEqual(self.tick(state, 30)[0]["decision"], "hold")
+
+    def test_expired_worker_scale_out_cannot_reach_the_actuator(self):
+        self.sample["worker"].update(oldest_ready_age_seconds=35, active_tasks=8)
+        _, state = self.tick({}, 0)
+        action, _ = self.tick(state, 30)
+        with patch("controller.time.time", return_value=1076), patch("controller.subprocess.run") as run:
+            self.assertIn("expired", apply_scale("kubectl", self.config, action))
+            run.assert_not_called()
+
+    def test_failed_probe_overwrites_snapshot_and_holds_the_cli_tick(self):
+        self.sample["api"]["cpu_fraction"] = 0.9
+        _, state = self.tick({}, 0)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output, config, saved = (root / name for name in ("source", "snapshot", "policy", "state"))
+            source.write_text(json.dumps({"cell": "test"}))
+            output.write_text(json.dumps(self.sample))
+            config.write_text(json.dumps(self.config))
+            saved.write_text(json.dumps(state))
+            args = ["collect", "--source", str(source), "--output", str(output)]
+            with patch("sys.argv", args), patch.dict("os.environ", TOKENCRAFT_CAPACITY_TOKEN="a" * 64), \
+                    patch("collect.collect", side_effect=TimeoutError), redirect_stderr(io.StringIO()) as errors:
+                collector_main()
+            self.assertIn("unavailable", errors.getvalue())
+            self.assertEqual(json.loads(output.read_bytes()), {"available": False, "cell": "test"})
+            args = ["controller", "--config", str(config), "--snapshot", str(output), "--state", str(saved), "--apply"]
+            with patch("sys.argv", args), patch("controller.apply_scale") as actuator, \
+                    redirect_stdout(io.StringIO()) as decision:
+                controller_main()
+            actuator.assert_not_called()
+            self.assertEqual(json.loads(decision.getvalue())["decision"], "hold")
+            self.assertEqual(json.loads(saved.read_bytes())["roles"], {})
 
     def test_unverified_writer_clears_pressure_even_at_the_same_timestamp(self):
         self.sample["api"]["cpu_fraction"] = 0.9
@@ -212,6 +282,16 @@ class PolicyTest(unittest.TestCase):
                 action, _ = self.tick(state, 30)
                 self.assertEqual((action["role"], action["replicas"]), ("worker", 3))
 
+    def test_replica_probe_identifies_the_autoscaling_client(self):
+        url = "https://replica.example.test/internal/capacity"
+        with patch("collect.fetch_probes", return_value=[(200, b'{"ready": true}')]) as fetch:
+            self.assertEqual(scrape_replicas([("api", url)], "fixture"), [{"ready": True}])
+        fetch.assert_called_once_with([(url, {
+            "Authorization": "Bearer fixture",
+            "User-Agent": "TokenCraft-Autoscaling/1",
+            "Accept-Encoding": "identity",
+        }, 65536)], timeout=8, socket_timeout=4)
+
     def test_missing_provider_health_does_not_enable_worker_scaling(self):
         source = {
             "cell": "test", "observed_at": 1000, "database_healthy": True, "reserve_connections": 20,
@@ -226,8 +306,11 @@ class PolicyTest(unittest.TestCase):
         }
         database = {"database_primary": True, "additional_connections": 90, "eligible_sample": 3, "oldest_ready_age_seconds": 41,
                     "admissions_paused": True}
+        def scrape(jobs, _):
+            return [probes[url] for _, url in jobs]
+
         with patch("collect.time.time", return_value=1001), \
-                patch("collect.scrape", side_effect=lambda url, _: probes[url]), \
+                patch("collect.scrape_replicas", side_effect=scrape), \
                 patch("collect.query_database", return_value=database) as query:
             snapshot = collect(source, "synthetic", "psql")
         query.assert_called_once_with("psql", 20, {
@@ -243,7 +326,7 @@ class PolicyTest(unittest.TestCase):
         source["database_primary"] = True
         database.pop("database_primary")
         with patch("collect.time.time", return_value=1001), \
-                patch("collect.scrape", side_effect=lambda url, _: probes[url]), \
+                patch("collect.scrape_replicas", side_effect=scrape), \
                 patch("collect.query_database", return_value=database):
             self.assertIs(collect(source, "synthetic", "psql")["database"]["primary"], False)
             database["database_primary"] = False
@@ -252,12 +335,20 @@ class PolicyTest(unittest.TestCase):
         source["api"].update(desired=2, probe_urls=["api", "alias"])
         probes["alias"] = probes["api"].copy()
         with patch("collect.time.time", return_value=1001), \
-                patch("collect.scrape", side_effect=lambda url, _: probes[url]), \
+                patch("collect.scrape_replicas", side_effect=scrape), \
                 patch("collect.query_database") as query:
             with self.assertRaisesRegex(ValueError, "same replica process"):
                 collect(source, "synthetic", "psql")
             probes["alias"].pop("instance_id")
             with self.assertRaisesRegex(ValueError, "valid instance ID"):
+                collect(source, "synthetic", "psql")
+        query.assert_not_called()
+
+        source["api"]["probe_urls"] = ["https://api.example.test/internal/capacity"]
+        source["worker"]["probe_urls"] = ["https://worker.example.test/internal/capacity"]
+        with patch("collect.time.time", return_value=1001), \
+                patch("collect.fetch_probes", side_effect=TimeoutError), patch("collect.query_database") as query:
+            with self.assertRaises(TimeoutError):
                 collect(source, "synthetic", "psql")
         query.assert_not_called()
 

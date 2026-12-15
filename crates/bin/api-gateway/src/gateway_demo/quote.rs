@@ -1196,7 +1196,7 @@ fn compare(
         prompt_cache_rates: offer.prompt_cache_rates.filter(|rates| rates.matches(offer)),
         effective_cost: None,
         service_tier: offer.service_tier,
-        live: false,
+        live: offer.adapter != Adapter::Mock,
         output_size: None,
         self_hosted: offer.provider.as_str() == "self_hosted",
         data_handling: DataHandling::projection(offer.data_handling.as_ref(), policies.is_some()),

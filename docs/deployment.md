@@ -77,6 +77,8 @@ Migration 0209 updates the PostgreSQL entity ID generator to issue timestamped C
 
 Run `admin-cli schema-status` from the target build using the gateway runtime role and the deployment's verified database connection. It reads the migration ledger and reports the binary schema, the database schema when present, and any pending versions. It exits successfully for compatible states. Recheck after applying migrations and runtime grants.
 
+The release cutover workflow checks that the destination branch's migration ledger is a byte-identical prefix of the candidate. When the candidate adds migrations, the rehearsal starts at the destination branch and exercises the full pending sequence. For a manual run, set **published_revision** to the deployed gateway's Git SHA to rehearse from that release.
+
 | Status | Meaning |
 | --- | --- |
 | `current` | The applied migrations match the target build. |
@@ -131,9 +133,9 @@ Use the [Operations console](../deploy/monitoring/README.md#read-the-operational
 
 ### Rehearse the cutover before release
 
-The **Release cutover** workflow exercises upgrade and rollback on disposable PostgreSQL. It verifies readiness, receipt replay, recovery of an accepted provider job without resubmission, artifact reads, and signed webhook delivery.
+The **Release cutover** workflow exercises upgrade and rollback on disposable PostgreSQL. It verifies readiness, receipt replay, recovery of an accepted provider job without resubmission, artifact reads, and signed webhook delivery. Supply the deployed gateway's source revision as `published_revision` when dispatching manually. The rehearsal uses that revision even for a code-only candidate with the same migration ledger. A cutover from schema 0209 through migration 0211 also verifies a stored inline input's scoped receipt and encrypted bytes on both sides of the rollback.
 
-To run the rehearsal locally, use matching binaries for each build, PostgreSQL 17, OpenSSL, and a free loopback port 4019. Set `baseline_schema` to the baseline build's `binary schema` from `admin-cli schema-status`. Add `--expect-baseline-overlap` when every pending migration declares support for the baseline schema.
+To run the rehearsal locally, use matching binaries for each build, PostgreSQL 17, OpenSSL, and a free loopback port 4019. Build revisions in separate Cargo target directories so Cargo cannot reuse workspace libraries from the other revision. Set `baseline_schema` to the baseline build's `binary schema` from `admin-cli schema-status`. Add `--expect-baseline-overlap` when every pending migration declares support for the baseline schema.
 
 ```sh
 python3 -B scripts/smoke_release_cutover.py \
@@ -176,17 +178,35 @@ The gateway can serve sign-in, accounts, projects, and the public API contract w
 
 The [Cloudflare production workflow](https://github.com/storytold/tokencraft/blob/main/.github/workflows/cloudflare-production.yml) publishes the normal console and its same-origin API to `tokencraft-console.brandon-396.workers.dev`. It uses one on-demand Cloudflare Container for the combined gateway and background tasks. Keep admissions paused until a reviewed catalog and connector configuration are installed and the background worker has been qualified for continuous processing.
 
+When fal, ArtCraft inference, or staged Stripe is enabled, a scheduled check runs every minute to keep the gateway warm and start a stopped container. A container exit ends the startup readiness wait. A failed proxy connection returns a retryable `503` and the next invocation checks readiness again. Retry submissions with the original body and idempotency key.
+
+The Worker checks the gateway source revision on readiness and proxied responses. A missing or unexpected revision on a successful readiness probe ends the startup wait immediately. If a proxy response lacks the expected revision, the Worker discards its body and returns `503`. For a running container, the Worker waits five seconds before rechecking the revision. It forwards each submission at most once.
+
+On a planned stop, the container supervisor signals the gateway first and keeps its connectors available while the gateway drains. It gives the gateway up to 19 seconds, then allows one second for the connectors to stop. A failed drain or component exit during normal operation is reported as a failure. Cloudflare controls how much shutdown time the container actually receives. [Container lifecycle](https://developers.cloudflare.com/containers/concepts/architecture/#container-shutdown)
+
+Filter Workers Logs for the `tokencraft_gateway_check` event to see scheduled `ready` and `failed` outcomes with the expected gateway revision, elapsed time in milliseconds, and upstream HTTP status when available. The Worker uses the container's private capacity endpoint to check the database, schema, background worker, configured provider worker, and artifact storage. The log's `failed_checks` list identifies failed dependencies even when the private endpoint returns HTTP 200. The Worker derives a separate probe token from its session secret and passes it only to the container and scheduled probe. The first deployment with this probe selects a fresh container. [Cloudflare Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+
+With Workers Logs enabled, filter for `tokencraft_gateway_revision_mismatch` to see the expected revision, the revision reported by the gateway when valid, and the HTTP status before the Worker returned `503`.
+
+Configure an `ingress` target on an operator host to measure the hosted `/ready` endpoint through Cloudflare. Add a restricted PostgreSQL sampler for queue depth, provider outcomes, and database headroom. Eligibility alerts for provider work require current worker bindings from private capacity probes. [Operations target types](../deploy/monitoring/README.md#attach-providers-and-infrastructure)
+
+Python `urllib` clients that call the `workers.dev` origin need an application-specific `User-Agent` header. Cloudflare can reject the default library header with HTTP `403` and error `1010`. [Cloudflare error 1010](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1010/)
+
 Cloudflare production disables BYOK and Workflows by default. Clear **Disable BYOK and Workflows** in the workflow inputs, or set `TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS=false` when generating a manual release, to enable both. Verify the setting with `GET /v1/features`. The gateway continues processing work admitted before the change.
 
 Run **Container smoke** on the release commit and publish its checked Linux gateway image to the account's Cloudflare registry. For the first deployment, supply `DATABASE_URL`, `SESSION_SECRET`, and `TOKENCRAFT_DEMO_PAYLOAD_KEY` as Worker secrets via Wrangler's `--secrets-file` setting or the Worker dashboard. Keep those values in Cloudflare and use a separate migration login. For PlanetScale's public CA, use the direct URL with `sslmode=verify-full` and omit libpq's `sslrootcert=system` option in the SQLx connection string. Once configured, dispatch **Cloudflare production** from the same commit on `main` with the image's digest reference and a token authorized for that Worker and its Container deployment. [Cloudflare Container deployments](https://developers.cloudflare.com/containers/guides/deploy/)
 
 The workflow defaults to the `preserve` inference profile. It reads the enabled modes from the single active Worker version and stops if that version changes before deployment. Select `none`, `fal`, `artcraft`, or `both` for an intentional change. Use an explicit profile for a first deployment or to replace a deliberate traffic split. Drain affected requests before disabling their connectors.
 
-After a push to `main`, **Container smoke** verifies the gateway and publishes a digest only if the release needs a new image. **Cloudflare production** waits for **Gateway, connector, and SDKs** and **Release cutover** to pass on the same revision before deploying. If a prerequisite failed and later passes on a rerun, rerun **Cloudflare production** for that revision or dispatch a manual release using the verified image.
+The workflow checks the encrypted Worker secret inventory before publishing. With a Storage Craft import or managed storage origin configured, including origins retained by an automatic release, the corresponding secret must already exist. For an Access-protected import, provision both encrypted Access bindings as a pair.
+
+After a push to `main`, **Container smoke** verifies the gateway and publishes a digest only if the release needs a new image. Automatic **Cloudflare production** releases follow a successful **Container smoke** push run and wait for **Gateway, connector, and SDKs** and **Release cutover** on the same revision. Manual releases also require successful runs for all three workflows on that exact revision. A newer manual run of **Release cutover** or **Container smoke** on `main` can supply its result. After a failed prerequisite, rerun the check and dispatch **Cloudflare production** again with the verified image.
+
+When a manual release uses a new image, run **Container smoke** with **Publish the verified gateway to the production Cloudflare registry** enabled. Use the digest in its `published-gateway.json` artifact. The workflow verifies the requested digest and source revision against the artifact from the selected successful run attempt before the build. A release that preserves the active Worker settings can also use the exact digest and revision read from the active Worker.
 
 Store the production token in the repository's `TOKENCRAFT_PRODUCTION_CLOUDFLARE_TOKEN` Actions secret. If that secret is unset, the workflows use `CLOUDFLARE_API_TOKEN`. The production token needs **Containers Write** in the Storyteller account and **Editor** access to the `tokencraft-console` Worker. Both workflows read the active deployment and version from Cloudflare, so release planning still works when the gateway is down. Automatic releases preserve the current inference, BYOK, Workflows, and Stripe settings. Console-only releases reuse the active gateway image with Wrangler's `--containers-rollout none`. The post-deploy checks still require the expected gateway and console revisions to be ready. If a release changes SQL migrations or runtime grants, follow the [database rollout procedure](#roll-out-compatible-database-changes), then dispatch **Cloudflare production** manually after applying those changes. [Cloudflare API token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/) · [Worker roles](https://developers.cloudflare.com/workers/authorization/workers/)
 
-For a hosted release that can use the existing gateway binary, supply the active verified image as `gateway_image` and its full Git SHA as `gateway_revision`. For a manual release, pass that SHA as the third argument to `deploy/cloudflare/production-config.mjs` and set the active inference modes when generating the config. The generator limits revision differences to console, documentation, and specific Worker configuration and release verification files. The same gateway image, gateway revision, and container settings reuse the same instance, including when inference is enabled. Runtime changes such as credential rotation select a fresh instance. Allow database connection headroom for old and new instances during gateway updates, including the first release that uses this runtime identity. For a manual smoke check, export `TOKENCRAFT_GATEWAY_SOURCE_REVISION` with the active gateway's full SHA and pass the new console revision and build manifest to `scripts/smoke_hosted_console.sh`. This checks each component against its own revision.
+For a hosted release that can use the existing gateway binary, supply the active verified image as `gateway_image` and its full Git SHA as `gateway_revision`. For a manual release, pass that SHA as the third argument to `deploy/cloudflare/production-config.mjs` and set the active inference modes when generating the config. Eligible changes include the console, documentation, the separately deployed [Operations collector](../deploy/monitoring/README.md), and specific Worker configuration and release verification files. The same gateway image, gateway revision, and container settings reuse the same instance, including when inference is enabled. Runtime changes such as credential rotation select a fresh instance. Allow database connection headroom for old and new instances during gateway updates, including the first release that uses this runtime identity. For a manual smoke check, export `TOKENCRAFT_GATEWAY_SOURCE_REVISION` with the active gateway's full SHA and pass the new console revision and build manifest to `scripts/smoke_hosted_console.sh`. This checks each component against its own revision.
 
 ### Stage Stripe billing
 
@@ -239,10 +259,14 @@ Select `artcraft` or `both` when dispatching **Cloudflare production** or set
 presets use the customer's provider key and the provider bills that account.
 The `both` profile also enables the existing managed fal offer.
 
-Start by checking gateway readiness and the offer IDs at `GET /v1/catalog/offers`.
-In a test account, use **Settings → Connected providers** with a dedicated
-provider test key, then quote and submit a preset in Playground. Check the
-receipt, result and funding record. Keep the same bindings and credential key
+Check gateway readiness and the offer IDs at `GET /v1/catalog/offers`. Catalog
+entries confirm that the presets are published. Verify `byok: true` at
+`GET /v1/features` before testing a new connection. For a test deployment, clear
+**Disable BYOK and Workflows** or set `TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS=false`
+when generating its Worker config. In a test account, use **Settings → Connected
+providers** with a dedicated provider test key, then obtain a scoped quote and
+submit the preset in Playground. Check the receipt, result and funding record.
+Keep the same bindings and credential key
 while draining outstanding requests. Use the [consumer BYOK rollout](consumer-provider-connections.md#funding-and-release)
 to pause new provider-account work.
 
@@ -260,7 +284,7 @@ For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOK
 
 ### Import input assets from Storage Craft
 
-Apply migration 204 and the runtime grants. Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, set the origin as a repository variable and store the credentials as Worker secrets. Leave the origin unset until the preview and ArtCraft ID sign-in are available.
+Apply migration 204 and the runtime grants. Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, enable fal or ArtCraft inference, set the origin as a repository variable, and store the credentials as Worker secrets. Leave the origin unset until the preview and ArtCraft ID sign-in are available.
 
 Open **Requests → Library → Input assets** in a project as an administrator or developer with a linked ArtCraft ID. **Import from Storage Craft** lets the user approve a selection of supported files totaling up to 16 MiB. Imports become private input assets in the selected project and client scope with the normal one-hour expiry. Check that a different ArtCraft ID, a revoked project role, and retrying a consumed callback cannot import a file.
 
@@ -359,6 +383,8 @@ docker build --file deploy/container/Dockerfile --target gateway \
 ```
 
 Run the image on your private ingress network. Supply the [production configuration](#run-behind-an-https-ingress) and mount the operator's catalog, binding files, and any private PostgreSQL CA read-only. The gateway runs as UID and GID 65532. Set `TOKENCRAFT_LISTEN_IP` to the private address or `0.0.0.0` inside its container so the ingress can reach it. A connector in another container uses a configured HTTPS origin.
+
+Set `--stop-timeout 25` when creating the API and worker containers with Docker, or set `stop_grace_period: 25s` in Docker Compose. Docker's 10-second default for Linux containers can interrupt the gateway's 18-second drain. [Docker stop timeout](https://docs.docker.com/reference/cli/docker/container/stop/#stop-container-with-timeout--t---timeout)
 
 Use the same image with `--entrypoint admin-cli` and the argument `migrate` as a one-off job. Set `FOUNDATION_ENV` to `staging` or `production` and use the migration owner's verified database connection. Then run the API and worker roles from that image. The [Compose quickstart](setup.md#start-with-docker-compose) provides local synthetic inference with its own disposable state.
 
@@ -582,7 +608,7 @@ Set `VITE_API_BASE_URL` at build time to use a separate HTTPS gateway. Place bot
 
 Run `node scripts/console_security_headers.mjs` for browser security headers, including the standalone design's content hashes. Pass `--api-origin https://api.example.com` when the console build targets a separate gateway. Apply the generated console headers to static content and the manifest headers to `/release.json`. Use the gateway's cache policy on proxied responses. Scoped API responses and errors use `Cache-Control: private, no-store`. The gateway OpenAPI and primitive schema allow a five-minute public TTL. Keep readiness responses fresh.
 
-Use the same Git commit for console and gateway release builds. Set `TOKENCRAFT_SOURCE_REVISION` on the console and gateway build, or pass the revision through `native_package.py --source-revision` or the container's `SOURCE_REVISION` argument. Set `TOKENCRAFT_REQUIRE_SOURCE_REVISION=1` to require the console build stamp. Preserve the gateway's `TokenCraft-Source-Revision` header at the ingress. The console manifest records the entry HTML and JavaScript and CSS hashes.
+Use the same Git commit for console and gateway release builds. Set `TOKENCRAFT_SOURCE_REVISION` on the console and gateway build, or pass the revision through `native_package.py --source-revision` or the container's `SOURCE_REVISION` argument. Set `TOKENCRAFT_REQUIRE_SOURCE_REVISION=1` to require the console build stamp. Preserve the gateway's `TokenCraft-Source-Revision` header at the ingress. The hosted console manifest records hashes for the entry HTML, JavaScript, CSS, bundled WOFF2 fonts, both landing-page illustrations, and the favicon.
 
 ```sh
 source_revision="$(git rev-parse HEAD)"
@@ -611,6 +637,19 @@ python3 -B scripts/smoke_authenticated_gateway.py \
 
 With the revision set, both modes check a fresh, non-storable readiness response before sending the scoped key, then require the expected revision on each response they read. The synthetic mode submits one image with a zero-cost cap and replays its receipt. It verifies the PNG digest, connector trace, and one usage record scoped to the run. Inject the scoped project key into the process environment from your secret manager. For a private HTTPS ingress, supply its trusted CA bundle with `--ca`.
 
+For live media, use the same dedicated key with all three scopes and an expected revision over HTTPS. Select a reviewed public text-to-video offer for `--video-offer`. The check uses that offer's shortest advertised duration and verifies the MP4 through both the native artifact and video playback routes. For speech, use a model, exact offer ID, and supported WAV voice from `GET /v1/audio/speech/models` in the same project.
+
+```sh
+python3 -B scripts/smoke_authenticated_gateway.py --api https://api.example.com \
+  --revision "$source_revision" --video-offer "$video_offer_id" --max-cost-usd-nanos 1000000000
+
+python3 -B scripts/smoke_authenticated_gateway.py --api https://api.example.com \
+  --revision "$source_revision" --speech-offer "$speech_offer_id" \
+  --speech-model "$speech_model" --voice "$speech_voice" --max-cost-usd-nanos 10000000
+```
+
+The example estimate caps are $1 for video and $0.01 for speech. Each command checks a signed quote for the pinned offer, submits one request, and checks its artifact, trace, scoped history, and usage. The cap applies to TokenCraft's estimate. Review any supplier-reported or settled USD amount separately. If a command is interrupted after it prints the run reference, look up that `app_ref` in scoped request history before submitting again. Once the receipt succeeds, use `--request-id` to check it without another submission.
+
 To deliver signed customer webhooks, set `TOKENCRAFT_DEMO_WEBHOOK_CONFIG` to an operator-maintained JSON registry such as `{"destinations":{"customer_updates":"https://events.example.com/tokencraft"}}`. Give the API and workers the same independent 32-byte hex `TOKENCRAFT_DEMO_WEBHOOK_KEY`. Hosts use the standard public certificate roots by default. Set `TOKENCRAFT_WEBHOOK_CA_FILE` to an operator-managed PEM bundle to use a private trust store for all webhook destinations. Tenants select a registry entry by ID. Register reviewed HTTPS destinations and set egress policy for the hosts you allow. TLS verifies the destination hostname and the client rejects redirects.
 
 Add a `trace_destinations` map such as `{"trace_destinations":{"collector":"https://telemetry.example.com/v1/traces"}}` for OTLP/HTTP JSON. Destination IDs are unique across both maps. Use a collector or relay that accepts signed JSON requests over HTTPS and can verify the subscription signing secret. Apply migration 152 and roll every API and worker to the supporting build before adding `trace_destinations` or activating trace subscriptions. Review the replacement delivery index builds for write-lock impact. Before rolling back to an event-only build, revoke trace subscriptions, let outstanding attempts settle, and remove `trace_destinations` from the registry. [Trace subscriptions](request-diagnostics.md#send-traces-to-a-collector)
@@ -624,6 +663,8 @@ When the queue head is unavailable, the worker checks a bounded set of due deliv
 Each worker runs up to four delivery attempts at a time. When three attempts target the same origin and other origins are configured, the fourth slot stays available for a different origin. Destination aliases with the same scheme, host, and port share capacity. A deployment with one receiver origin can use all four slots per worker. Workers return to 250 ms claim polling when delivery work resumes. An idle worker backs off to one poll per second.
 
 An acknowledgement can still settle the current attempt after its lease expires. When another worker takes over first, it records the old lease as expired and retries with the same event ID and body. Receivers should deduplicate by `webhook-id` because a successful delivery can be retried after a lost response or worker restart. Revocation prevents new attempts and redrives. An attempt already leased when revocation commits may finish.
+
+Webhook claims and outcome writes have a ten-second worker deadline. PostgreSQL applies a six-second lock timeout and an eight-second statement timeout for those transactions, preserving shorter configured limits. During shutdown, the worker gives a pending acknowledgement write up to two seconds to settle. If the write remains blocked, any lease still active can be recovered after expiry.
 
 To retry a failed delivery with a recoverable receipt, send `POST /v1/projects/{project}/webhook-deliveries/{delivery}/redrives` with the account scope, a fresh `Idempotency-Key`, and `expected_version` set to the delivery’s current `redrive_version`. The same administrator can repeat that key and version to confirm the latest retry after a lost response. Only a new retry advances the version, and each retry delivers the original event.
 
@@ -655,6 +696,20 @@ psql -X "service=tokencraft_migration" -v runtime_role=tokencraft_runtime \
 ```
 
 The [grant script](../deploy/postgres/grant-runtime.sql) grants access to the owner's application tables, views, sequences, and invoker functions. It gives the runtime role read-only access to the migration ledger and any schema compatibility declarations. Reapply it after each migration before sending traffic to the new replicas. Configure the API and worker with the runtime login in `DATABASE_URL`. Keep the migration login in the one-off deployment job.
+
+## Use StorageCraft for active files
+
+Follow the [coordinated cutover](#cut-over-without-schema-overlap) to apply migration 0211 and refresh [runtime grants](../deploy/postgres/grant-runtime.sql). Deploy StorageCraft with its TokenCraft managed asset endpoint and a dedicated 32-byte base64url secret in `STORAGE_TOKENCRAFT_MANAGED_SECRET`. Configure the API and workers with `TOKENCRAFT_MANAGED_STORAGE_ORIGIN` and the matching `TOKENCRAFT_MANAGED_STORAGE_SECRET`. The origin must use HTTPS or literal loopback HTTP for a local fixture. Keep the managed origin stable while its files are retained. On Cloudflare, enable fal or ArtCraft inference, configure the origin and write setting as repository variables, and provision the credential as a Worker secret. Keep a provider-backed profile active while managed references remain.
+
+Migration 0211 takes exclusive locks while it validates storage constraints and builds indexes on the active asset tables. Before applying it, drain long-running reads and writes against `gateway_artifact_objects`, `gateway_assets`, and `workflow_tool_artifacts`. Measure the lock window on a representative database copy when planning the maintenance window.
+
+Set `TOKENCRAFT_MANAGED_STORAGE_WRITES=0` to deploy readers first. Keep the managed connection and any required legacy stores configured on both roles. Pause admissions, drain existing work, and switch new uploads, generated files, and workflow files together by setting writes to `1` or omitting the setting. TokenCraft keeps file encryption, project quotas, expiry, and download routes. An unavailable store blocks file publication without resubmitting completed provider work. On rollback, set writes back to `0` on the same reader-capable release.
+
+Public API readiness stays up during a shared storage outage. Each remote artifact health check has a four-second deadline. StorageCraft initializes the readiness marker when its read returns HTTP 404. Check `checks.artifact_storage` in authenticated `/internal/capacity` and verify a scoped upload and download through the deployed ingress before restoring traffic.
+
+Managed input and workflow file cleanup deletes up to four claimed objects concurrently through the shared storage I/O limit. Each successful deletion releases its database record independently. On shutdown, the gateway cancels remote artifact health checks and cleanup. A replacement worker retries claimed deletions when their database leases expire.
+
+Verify a private upload and its reuse, a generated artifact download, a workflow output, and expiry cleanup with disposable files. From the TokenCraft source checkout, run `python3 -B scripts/smoke_storagecraft_assets.py target/debug/api-gateway target/debug/admin-cli /path/to/storagecraft --case inputs`. Run again with `--case downloads` and `--case workflow`. Install the StorageCraft checkout's Node dependencies first. The workflow case also uses FFmpeg and FFprobe. Keep PostgreSQL, the payload keys, and a matching backup of the managed object prefix together. Existing encrypted SQL, filesystem, S3, and content archive references retain their original reader. Retire legacy active storage after the reference inventory is empty and rollback has been rehearsed. The managed endpoint stores TokenCraft ciphertext and carries no workspace sharing grants.
 
 ## Shared artifact storage
 
@@ -774,7 +829,7 @@ Workers still share jobs through PostgreSQL lease claims. Self-hosted inference 
 
 Each provider worker has four in-flight task slots shared by submissions, polling, and connector receipt lookup. Workers rotate the first choice among these queues when they claim work. A worker with multiple destinations limits each destination to three slots so another destination can keep serving during a stall. Direct connector and chat bindings with the same scheme, host, and port share that limit, including during a binding rollout. A compute stack counts as one destination. A worker with one destination can use all four slots. These limits apply per worker process.
 
-Submission and poll claims skip a candidate while either its request row or provider run row is locked. The worker can claim other eligible work and revisit the candidate after the lock clears.
+Submission and poll claims skip a candidate while either its request row or provider run row is locked. The worker can claim other eligible work and revisit the candidate after the lock clears. If the worker begins draining while PostgreSQL is processing a submission, poll, or receipt lookup claim, the worker checks readiness before committing the lease. A rolled-back claim leaves the same work available to a replacement worker.
 
 Provider deadline cleanup also skips locked requests and provider runs so independent expired jobs can be processed in the same cycle.
 

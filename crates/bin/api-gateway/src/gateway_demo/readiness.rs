@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -153,10 +154,14 @@ impl Readiness {
         !self.shutdown.stop.is_cancelled() && self.database_schema_ready()
     }
 
+    pub(super) async fn shutdown_started(&self) {
+        self.shutdown.stop.cancelled().await;
+    }
+
     pub(super) async fn tick_until_shutdown(&self, timer: &mut tokio::time::Interval) -> bool {
         tokio::select! {
             biased;
-            _ = self.shutdown.stop.cancelled() => false,
+            _ = self.shutdown_started() => false,
             _ = timer.tick() => true,
         }
     }
@@ -168,6 +173,11 @@ impl Readiness {
             }
         }
         false
+    }
+
+    /// Run maintenance that can be interrupted safely on shutdown.
+    pub(super) async fn run_until_shutdown<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        self.shutdown.stop.run_until_cancelled(work).await
     }
 
     pub(super) fn observe_database(self: Arc<Self>, pool: db::PgPool) {
@@ -206,7 +216,7 @@ impl Readiness {
     pub(super) fn traffic_ready(&self) -> bool {
         // Every replica depends on the same bucket. Keep API routes that only
         // need PostgreSQL reachable during a shared storage outage.
-        let require_artifact_storage = self.artifact_backend != "s3" || !self.role.serves_api();
+        let require_artifact_storage = !matches!(self.artifact_backend, "s3" | "storagecraft") || !self.role.serves_api();
         self.snapshot(require_artifact_storage).ready
     }
 

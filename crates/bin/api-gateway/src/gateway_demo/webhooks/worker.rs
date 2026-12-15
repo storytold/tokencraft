@@ -18,6 +18,8 @@ use super::config::WebhookConfig;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DATABASE_RETRY_DELAY: Duration = Duration::from_secs(2);
+const DATABASE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const DRAIN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IN_FLIGHT: usize = 4;
 const MAX_CLAIMS_PER_TICK: usize = 16;
 const OVERLOAD_COOLDOWN_MS: i32 = 2_000;
@@ -54,13 +56,21 @@ pub(in crate::gateway_demo) fn spawn(
                     break;
                 }
                 let excluded = saturated_destinations(&groups, &in_flight);
-                match gateway_webhooks::claim(&pool, &registry, excluded, &deferred_receivers).await {
+                let claim = tokio::time::timeout(
+                    DATABASE_ATTEMPT_TIMEOUT,
+                    gateway_webhooks::claim(&pool, &registry, excluded, &deferred_receivers),
+                );
+                // A lease whose commit overlaps shutdown can be recovered after expiry.
+                let Some(result) = readiness.run_until_shutdown(claim).await else { break 'poll };
+                match result.unwrap_or_else(|error| Err(sqlx::Error::Io(error.into()))) {
                     Ok(ClaimOutcome::Claimed(claim)) => {
                         idle = false;
                         let origin = config
                             .delivery_destination(&claim)
                             .map(|url| url.origin().ascii_serialization());
-                        let task = tasks.spawn(deliver(pool.clone(), Arc::clone(&config), Arc::clone(&catalog), claim));
+                        let task = tasks.spawn(deliver(
+                            pool.clone(), Arc::clone(&config), Arc::clone(&catalog), Arc::clone(&readiness), claim,
+                        ));
                         if let Some(origin) = origin {
                             in_flight.insert(task.id(), origin);
                         }
@@ -111,7 +121,9 @@ fn saturated_destinations<'a>(
     }
 }
 
-async fn deliver(pool: db::PgPool, config: Arc<WebhookConfig>, catalog: Arc<CatalogStore>, mut claim: Claim) {
+async fn deliver(
+    pool: db::PgPool, config: Arc<WebhookConfig>, catalog: Arc<CatalogStore>, readiness: Arc<Readiness>, mut claim: Claim,
+) {
     let span = if claim.is_test {
         tracing::info_span!("webhook_test_delivery", delivery_id = %claim.id)
     } else if claim.format == "catalog" {
@@ -141,17 +153,28 @@ async fn deliver(pool: db::PgPool, config: Arc<WebhookConfig>, catalog: Arc<Cata
                 DeliveryResult::TracePreparationError { retry_after_ms: backoff(&claim) }
             }
         }};
-        match gateway_webhooks::finish(&pool, &claim, result).await {
-            Ok(true) => tracing::debug!(
+        let finish = tokio::time::timeout(DATABASE_ATTEMPT_TIMEOUT, gateway_webhooks::finish(&pool, &claim, result));
+        tokio::pin!(finish);
+        // Give an acknowledgement a short chance to commit during drain. If the
+        // result is still blocked, the ordinary lease and attempt fence govern recovery.
+        let recorded = tokio::select! {
+            result = &mut finish => result.ok(),
+            _ = readiness.shutdown_started() => {
+                tokio::time::timeout(DRAIN_WRITE_TIMEOUT, &mut finish).await.ok().and_then(Result::ok)
+            }
+        };
+        match recorded {
+            Some(Ok(true)) => tracing::debug!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 attempt = claim.attempt,
                 "webhook delivery cycle finished"
             ),
-            Ok(false) => tracing::debug!(
+            Some(Ok(false)) => tracing::debug!(
                 attempt = claim.attempt,
                 "webhook result ignored after the claim was resolved or replaced"
             ),
-            Err(error) => log_database_error(&error),
+            Some(Err(error)) => log_database_error(&error),
+            None => tracing::warn!(attempt = claim.attempt, "webhook outcome write timed out"),
         }
     }.instrument(span).await;
 }

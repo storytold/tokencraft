@@ -688,6 +688,7 @@ mod tests {
     #[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
     async fn abandoned_report_keeps_its_slot_until_the_database_finishes() {
         let pool = db::test_fixtures::create_test_pool().await;
+        let _shared_pool = super::super::capacity::POOL_SLOTS_TEST_LOCK.lock().await;
         let mut holder = pool.begin().await.unwrap();
         let key = rand::random::<i64>();
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -718,6 +719,7 @@ mod tests {
         });
         timeout(Duration::from_secs(4), async {
             loop {
+                assert!(!report.is_finished(), "report finished before the test could observe its lock wait");
                 let waiting: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                      WHERE datname = current_database() AND wait_event = 'advisory'

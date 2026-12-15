@@ -21,6 +21,7 @@ TRANSCRIPTIONS = "/v1/audio/transcriptions"
 WAV = fixture_speech(seconds=1)
 WAV_DIGEST = sha256(WAV).hexdigest()
 SPOKEN_TEXT = "Read this synthetic label."
+TRUNCATED_SPEECH = "Read the incomplete fixture."
 TRANSCRIBED_TEXT = "The synthetic label was read."
 TRANSCRIPTION = {"model": "transcription", "language": "en"}
 SYNTHESIS = {"model": "speech_synthesis", "input": SPOKEN_TEXT, "voice": "studio", "response_format": "wav"}
@@ -42,7 +43,8 @@ class AudioProvider(Fixture):
         operation = body["input"]["operation"]
         assert body["model"] == operation["type"] or body["model"].startswith("timed_")
         if operation["type"] == "speech_synthesis":
-            assert operation["text"] in {SPOKEN_TEXT, "Hold this request."} and operation["voice"] == "studio"
+            assert operation["text"] in {SPOKEN_TEXT, "Hold this request.", TRUNCATED_SPEECH}
+            assert operation["voice"] == "studio"
         else:
             assert operation["type"] == "transcription" and operation["language"] == "en"
             assert operation["audio"]["media_type"] == "audio/wav"
@@ -72,7 +74,7 @@ class AudioProvider(Fixture):
                                       "provider_charge": {"unit": "usd", "quantity": "0.000000123"}})
         assert parts[4:] == ["artifacts", "0"]
         if operation["type"] == "speech_synthesis":
-            return self.respond(200, WAV, "audio/wav")
+            return self.respond(200, WAV[:-1] if operation["text"] == TRUNCATED_SPEECH else WAV, "audio/wav")
         if operation["model"] == TIMED:
             return self.respond(200, {"type": "transcription", **TRANSCRIPT})
         if operation["model"] == "timed_missing":
@@ -299,6 +301,18 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             archived, _ = call(port, request_path + "/content/retrieve", 200, method="POST", headers=auth)
             assert archived["result"] == native["result"] and "data_base64" not in archived["input"]
             call(port, request_path + "/content/retrieve", 404, method="POST", headers=sibling)
+
+            sends_before = len(provider.jobs)
+            broken = dict(SYNTHESIS, input=TRUNCATED_SPEECH)
+            failure, headers = post(SPEECH, broken, "truncated-speech", 502)
+            rejected = receipt(headers)
+            assert failure["error"]["code"] == "provider_failed"
+            failed, _ = call(port, f"/v1/requests/{rejected}", 200, headers=auth)
+            assert failed["status"] == "failed" and failed["upstream"]["error_code"] == "provider_artifact_invalid"
+            assert failed["upstream"]["provider_charge"]["quantity"] == "0.000000123"
+            _, headers = post(SPEECH, broken, "truncated-speech", 502)
+            assert receipt(headers) == rejected and len(provider.jobs) == sends_before + 1
+            print("PASS incomplete WAV rejected with the original charged receipt and no second supplier send", flush=True)
 
         api = loopback_port()
         pending = {"model": TIMED, "input": native_input}

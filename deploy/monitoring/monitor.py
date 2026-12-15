@@ -26,7 +26,8 @@ import log_explorer
 import plugin_traffic
 import preflight
 from sources import (BINDING_KINDS, DRAIN_COUNTS, ID, QUEUE_SAMPLE_LIMIT, REQUEST_ID, READ_CAPACITY_COUNTERS,
-                     READ_CAPACITY_GAUGES, READ_CAPACITY_PREFIXES, inspect_request, load_config, observe_target,
+                     READ_CAPACITY_GAUGES, READ_CAPACITY_PREFIXES, SNAPSHOT_WRITE_COUNTER, SNAPSHOT_WRITE_GAUGES,
+                     inspect_request, load_config, observe_target,
                      sample_database, token_from)
 
 ASSETS = {
@@ -38,6 +39,14 @@ ASSETS = {
     "/logs.js": ("logs.js", "text/javascript; charset=utf-8"),
     "/tokencraft-mark.svg": ("tokencraft-mark.svg", "image/svg+xml"),
 }
+
+PROVIDER_QUEUE_ALERTS = {
+    "poll": ("provider_poll", "has overdue provider polls"),
+    "lookup": ("provider_lookup", "has overdue provider receipt lookups"),
+}
+
+# Retain recovery samples for the same window as the Prometheus alert rule.
+INCIDENT_LOOKBACK_SECONDS = 15 * 60
 
 
 class Collector:
@@ -92,6 +101,8 @@ class Collector:
                             for form in BINDING_KINDS}
                 scoped_bindings = len(live) == len(workers) and bool(workers) and all(
                     len(items) <= 512 for items in combined.values())
+                covered_lanes = {lane for lane in PROVIDER_QUEUE_ALERTS
+                                 if scoped_bindings and all(lane in binding for _, binding in live)}
                 cells[name] = {
                     "providers": definition["providers"],
                     "reserved_connections": definition["reserved_connections"],
@@ -106,10 +117,10 @@ class Collector:
                 if definition["pg_service"]:
                     if not scoped_bindings:
                         combined = {form: [] for form in BINDING_KINDS}
-                    futures[name, None] = pool.submit(sample_database, self.psql, definition, targets, combined, {})
-                    for scope, params in definition["scopes"].items():
-                        futures[name, scope] = pool.submit(sample_database, self.psql, definition, targets, combined, params)
-            for (name, scope), future in futures.items():
+                    for scope, params in [(None, {}), *definition["scopes"].items()]:
+                        future = pool.submit(sample_database, self.psql, definition, targets, combined, params)
+                        futures[name, scope] = (future, covered_lanes)
+            for (name, scope), (future, covered_lanes) in futures.items():
                 cell = cells[name]
                 result = cell if scope is None else cell["scopes"][scope]
                 try:
@@ -121,6 +132,9 @@ class Collector:
                     sample["eligible"] = None
                     sample["oldest_eligible_seconds"] = None
                     sample["provider_work"] = None
+                elif sample and sample.get("provider_work"):
+                    sample["provider_work"] = {lane: work for lane, work in sample["provider_work"].items()
+                                               if lane == "submit" or lane in covered_lanes}
         snapshot = {"observed_at": now, "duration_ms": round((time.monotonic() - started) * 1000),
                     "cells": cells, "targets": observations}
         self.history.record(snapshot, evaluate(snapshot, self.config["alerts"]),
@@ -131,6 +145,15 @@ def observed_alert(breached, complete):
     if breached:
         return True
     return False if complete else None
+
+
+def queue_alert(eligible, age, coverage, threshold):
+    has_age = type(age) in (int, float) and age >= 0
+    breached = coverage in {"fresh", "cached"} and has_age and age >= threshold
+    complete = coverage == "fresh" and type(eligible) is int and (
+        (eligible == 0 and age is None) or (eligible > 0 and has_age)
+    )
+    return observed_alert(breached, complete)
 
 
 def evaluate(snapshot, policy):
@@ -159,26 +182,29 @@ def evaluate(snapshot, policy):
         eligible = sample.get("eligible") if sample else None
         eligible_age = sample.get("oldest_eligible_seconds") if sample else None
         coverage = cell["queue_coverage"]
-        has_age = type(eligible_age) in (int, float) and eligible_age >= 0
-        dispatch_breached = coverage in {"fresh", "cached"} and has_age and eligible_age >= policy["queue_seconds"]
-        dispatch_complete = coverage == "fresh" and type(eligible) is int and (
-            (eligible == 0 and eligible_age is None) or (eligible > 0 and has_age)
-        )
         result["dispatch/" + name] = (f"{name} dispatch-ready jobs are aging",
-                                       observed_alert(dispatch_breached, dispatch_complete))
+                                       queue_alert(eligible, eligible_age, coverage, policy["queue_seconds"]))
+        lanes = (sample or {}).get("provider_work") or {}
+        for lane, (rule, description) in PROVIDER_QUEUE_ALERTS.items():
+            work = lanes.get(lane, {})
+            result[f"{rule}/{name}"] = (
+                f"{name} {description}",
+                queue_alert(work.get("eligible"), work.get("oldest_seconds"), coverage, policy["queue_seconds"]),
+            )
         publication = overdue = webhook = None
         if sample:
+            ordered_alert_samples = sample.get("ordered_alert_samples") is True
             publication = observed_alert(
                 any((row["oldest_pending_seconds"] or 0) >= policy["publication_seconds"]
                     for row in sample["publication"]),
-                sample.get("publication_pending_capped") is False,
+                ordered_alert_samples or sample.get("publication_pending_capped") is False,
             )
             overdue = observed_alert(any(row["overdue"] > 0 for row in sample["workflow_queues"]),
-                                  sample.get("workflow_queues_capped") is False)
+                                     ordered_alert_samples or sample.get("workflow_queues_capped") is False)
             webhooks = next((row for row in sample["delivery_queues"] if row["kind"] == "webhook_pending"), None)
             if webhooks is not None:
                 webhook = observed_alert((webhooks["oldest_seconds"] or 0) >= policy["webhook_seconds"],
-                                      webhooks["count"] < QUEUE_SAMPLE_LIMIT)
+                                         ordered_alert_samples or webhooks["count"] < QUEUE_SAMPLE_LIMIT)
         result["publication/" + name] = (f"{name} has pending artifact publications", publication)
         result["workflow/" + name] = (f"{name} has workflows past their deadlines", overdue)
         result["webhook/" + name] = (f"{name} has delayed webhook deliveries", webhook)
@@ -197,19 +223,26 @@ def evaluate(snapshot, policy):
 def metrics(snapshot, incidents, stale):
     yield "# TYPE tokencraft_monitor_up gauge"
     yield f"tokencraft_monitor_up {0 if stale else 1}"
+    yield "# TYPE tokencraft_monitor_incident_open gauge"
     for incident in incidents:
-        if incident["resolved_at"] is None:
-            rule, subject = incident["key"].split("/", 1)
-            yield f'tokencraft_monitor_incident_open{{rule="{rule}",subject="{subject}"}} 1'
+        rule, subject = incident["key"].split("/", 1)
+        opened = int(incident["resolved_at"] is None)
+        yield f'tokencraft_monitor_incident_open{{rule="{rule}",subject="{subject}"}} {opened}'
     if stale:
         return
     yield "# TYPE tokencraft_monitor_admissions_paused gauge"
     yield "# TYPE tokencraft_monitor_drain_backlog gauge"
+    yield "# TYPE tokencraft_monitor_provider_work_eligible gauge"
+    yield "# TYPE tokencraft_monitor_provider_work_oldest_seconds gauge"
+    yield "# TYPE tokencraft_monitor_publication_pending_sample_capped gauge"
     for prefix in READ_CAPACITY_PREFIXES:
         for key in READ_CAPACITY_GAUGES:
             yield f"# TYPE tokencraft_monitor_{prefix}_{key} gauge"
         for key in READ_CAPACITY_COUNTERS:
             yield f"# TYPE tokencraft_monitor_{prefix}_{key} counter"
+    for key in SNAPSHOT_WRITE_GAUGES:
+        yield f"# TYPE tokencraft_monitor_{key} gauge"
+    yield f"# TYPE tokencraft_monitor_{SNAPSHOT_WRITE_COUNTER} counter"
     yield f"tokencraft_monitor_sample_timestamp_seconds {snapshot['observed_at']}"
     for name, target in snapshot["targets"].items():
         labels = f'cell="{target["cell"]}",target="{name}",kind="{target["kind"]}"'
@@ -236,7 +269,15 @@ def metrics(snapshot, incidents, stale):
             val = sample[key]
             if val is not None:
                 yield f'tokencraft_monitor_{key}{{cell="{name}"}} {val}'
+        for lane, work in (sample.get("provider_work") or {}).items():
+            for key in ("eligible", "oldest_seconds"):
+                val = work.get(key)
+                if val is not None:
+                    yield f'tokencraft_monitor_provider_work_{key}{{cell="{name}",lane="{lane}"}} {val}'
         yield f'tokencraft_monitor_admission_sample_truncated{{cell="{name}"}} {int(sample["truncated"])}'
+        publication_capped = sample.get("publication_pending_capped")
+        if type(publication_capped) is bool:
+            yield f'tokencraft_monitor_publication_pending_sample_capped{{cell="{name}"}} {int(publication_capped)}'
         for layer, label in (("provider", "provider"), ("compute", "target")):
             for identifier, values in sample[layer].items():
                 for key, val in values.items():
@@ -399,19 +440,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404)
         history = self.server.history
         try:
-            snapshot, incidents = history.overview()
-            if url.path == "/metrics":
-                active = history.active_incidents()
+            if url.path == "/healthz":
+                observed_at = history.latest_sample_time()
+            else:
+                if url.path == "/metrics":
+                    snapshot, incidents = history.metric_state(int(time.time()) - INCIDENT_LOOKBACK_SECONDS)
+                else:
+                    snapshot, incidents = history.overview()
+                observed_at = snapshot["observed_at"] if snapshot is not None else None
         except sqlite3.Error:
             if url.path == "/healthz":
                 return self.json_reply(503, {"collector_fresh": False})
             return self.reply(503, b"Monitoring state unavailable")
         now = int(time.time())
         max_age = self.server.interval * 3
-        age = now - snapshot["observed_at"] if snapshot is not None else None
+        age = now - observed_at if observed_at is not None else None
         stale = age is None or not 0 <= age <= max_age
         if url.path == "/metrics":
-            return self.reply(200, ("\n".join(metrics(snapshot, active, stale)) + "\n").encode(),
+            return self.reply(200, ("\n".join(metrics(snapshot, incidents, stale)) + "\n").encode(),
                               "text/plain; version=0.0.4; charset=utf-8")
         if url.path == "/healthz":
             return self.json_reply(503 if stale else 200, {"collector_fresh": not stale})

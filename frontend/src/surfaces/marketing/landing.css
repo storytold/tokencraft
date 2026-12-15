@@ -84,24 +84,7 @@
   position: absolute;
   inset-inline-end: clamp(0.75rem, 2vw, 1.5rem);
   inset-block-end: 0.85rem;
-  display: grid;
-  width: 2.75rem;
-  height: 2.75rem;
-  place-items: center;
-  border: 1px solid #4d8f88;
-  background: #f0fbf9ef;
-  color: #0e2523;
 }
-
-.landing-prism-toggle:hover { background: #d5f1ec; }
-
-.dark .landing-prism-toggle {
-  border-color: #e6fffa50;
-  background: #0a1213d9;
-  color: var(--landing-ink);
-}
-
-.dark .landing-prism-toggle:hover { background: #14302d; }
 
 .landing-kicker {
   display: flex;

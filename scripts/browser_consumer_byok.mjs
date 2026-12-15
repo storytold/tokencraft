@@ -67,7 +67,7 @@ try {
     await page.getByRole('heading', { name: 'Playground' }).waitFor();
     if (managed) {
       await page.getByText('Available credit $0.025', { exact: true }).waitFor();
-      assert.equal(await page.getByLabel('Payment').inputValue(), 'managed_credits');
+      await page.getByRole('combobox', { name: /Payment/ }).getByText('Use TokenCraft credits', { exact: true }).waitFor();
       await page.getByLabel('Image prompt').fill('Managed browser fixture');
       let id;
       await page.route((url) => url.pathname === '/v1/provider-runs', async (route) => {
@@ -133,10 +133,10 @@ try {
       assert.equal(await field.inputValue(), '');
       await connection.getByRole('link', { name: 'Open in Playground' }).click();
     }
-    const payment = page.getByLabel('Payment');
-    await payment.waitFor();
-    assert.equal(await payment.inputValue(), 'managed_credits');
-    await payment.selectOption({ label: 'Use my fal account' });
+    const payment = page.getByRole('combobox', { name: /Payment/ });
+    await payment.getByText('Use TokenCraft credits', { exact: true }).waitFor();
+    await payment.click();
+    await page.getByRole('option', { name: 'Use my fal account', exact: true }).click();
     const prompt = `Browser fixture ${viewport.width}`;
     await page.getByLabel('Image prompt').fill(prompt);
     await page.getByText('0 TokenCraft credits · billed by fal', { exact: true }).first().waitFor();
@@ -233,25 +233,29 @@ try {
     console.log(`PASS ${viewport.width}px connected offer, ${recovery}, busy image preview recovery, image download, and funded request history`);
     if (viewport.width === 1440) {
       await page.goto(`${origin}/playground?${scope}&model=personal_chat`);
-      const payment = page.getByLabel('Payment');
-      await payment.waitFor();
-      assert.equal(await payment.inputValue(), 'provider:customer-chat');
-      assert.deepEqual((await payment.locator('option').allTextContents()).map((text) => text.trim()),
+      const payment = page.getByRole('combobox', { name: /Payment/ });
+      await payment.getByText('Use my Fixture chat account', { exact: true }).waitFor();
+      await payment.click();
+      await page.getByRole('option', { name: 'Use my Fixture chat account', exact: true }).waitFor();
+      assert.deepEqual((await page.getByRole('option').allTextContents()).map((text) => text.trim()),
         ['Use my Fixture chat account']);
+      await page.keyboard.press('Escape');
       await page.getByRole('link', { name: 'Connect Fixture chat' }).waitFor();
       console.log('PASS a deployed BYOK-only chat plugin appears in Playground with no hosted option');
 
       const shownSession = await page.evaluate(async () => (await (await fetch('/v1/auth/me')).json()).session_id);
       const revocation = (url) => url.pathname === '/v1/auth/sessions/' + shownSession;
       await page.route(revocation, (route) => route.fulfill({ status: 503 }));
-      const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
+      const accountMenu = page.getByRole('button', { name: 'Account menu' });
+      await accountMenu.click();
+      const signOut = page.getByRole('menuitem', { name: 'Sign out', exact: true });
       const [attempt] = await Promise.all([
         page.waitForRequest((request) => revocation(new URL(request.url()))), signOut.click(),
       ]);
       assert.equal(attempt.method(), 'DELETE');
       await page.getByRole('alert').filter({ hasText: 'Sign-out could not be confirmed' }).waitFor();
       await page.getByRole('button', { name: 'Retry sign out' }).waitFor();
-      assert.equal(await signOut.count(), 0);
+      assert.equal(await accountMenu.count(), 0);
       assert.equal(await page.getByRole('heading', { name: 'Playground' }).count(), 0);
       console.log('PASS failed sign-out withheld the private workspace and offered a retry');
     }

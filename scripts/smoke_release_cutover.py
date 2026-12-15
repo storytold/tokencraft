@@ -297,6 +297,16 @@ def rehearse(args, folder, stack):
         "SELECT p.upstream_handle FROM public.gateway_provider_runs p "
         "JOIN public.gateway_requests r ON r.id = p.request_id WHERE p.accepted_at IS NOT NULL AND r.app_ref = "
     )
+    legacy_input = None
+
+    def verify_legacy_input(port, database="postgres"):
+        if legacy_input is None:
+            return
+        receipt, digest, ciphertext = legacy_input
+        assert smoke.call(port, f"/v1/assets/{receipt['id']}", 200, headers=auth)[0] == receipt
+        query = f"SELECT encode(payload, 'hex') FROM public.gateway_assets WHERE sha256 = '{digest}'"
+        assert psql(query, database=database) == ciphertext
+
     with ExitStack() as upstream:
         start_connector(args.baseline_connector, jobs, upstream)
         api = gateway(args.baseline_gateway, "api", upstream)
@@ -310,6 +320,18 @@ def rehearse(args, folder, stack):
             body={"name": "Legacy application", "scopes": ["requests:submit", "requests:read", "usage:read"]},
         )
         auth = {"Authorization": "Bearer " + principal["token"]}
+
+        if 209 <= baseline_schema < 211 <= latest:
+            body = b"Synthetic inline asset saved by schema 209."
+            digest = sha256(body).hexdigest()
+            receipt, _ = smoke.call(api, "/v1/assets", 201, method="POST", body=body, headers={
+                **auth, "Content-Type": "text/plain", "X-TokenCraft-Content-Sha256": digest,
+            })
+            assert receipt["sha256"] == digest and receipt["byte_length"] == len(body)
+            ciphertext = psql(f"SELECT encode(payload, 'hex') FROM public.gateway_assets WHERE sha256 = '{digest}'")
+            assert ciphertext and bytes.fromhex(ciphertext) != body
+            legacy_input = receipt, digest, ciphertext
+            verify_legacy_input(api)
 
         def prepare_submission(port, app_ref, *, subscription_id=None):
             quote, _ = smoke.call(
@@ -463,6 +485,7 @@ def rehearse(args, folder, stack):
         eventually(lambda: smoke.call(api, "/ready", (200, 503))[0]["ready"] is True,
                    "the gateway to observe a writable connection")
         assert read_image(api, completed, auth) == contents
+        verify_legacy_input(api)
     print("PASS the running API withdrew readiness on read-only connections and recovered the original result",
           flush=True)
 
@@ -611,6 +634,7 @@ def rehearse(args, folder, stack):
         smoke.call(EXAMPLE_CONNECTOR_PORT, f"/v1/jobs/{upgraded_handle}", 404, headers=connector_auth)
         api = gateway(args.baseline_gateway, "api", restored, database="rollback_rehearsal")
         verify_saved_exports(api, session)
+        verify_legacy_input(api, "rollback_rehearsal")
         replay(api, completed, completed_headers, completed_body)
         replay(api, running, running_headers, running_body)
         replay(api, queued, queued_headers, queued_body)
@@ -639,6 +663,8 @@ def rehearse(args, folder, stack):
     print("PASS the restored prior fleet replayed receipts, read the saved artifact, resumed the accepted job without "
           "resubmission, and delivered the original signed event", flush=True)
     print("PASS the independent database, connector, and filesystem snapshots excluded the post-cutover request", flush=True)
+    if legacy_input:
+        print("PASS the upgrade and rollback preserved a scoped inline input receipt and its encrypted bytes", flush=True)
     if export_proof:
         print("PASS the upgrade and rollback preserved historical feed and snapshot bytes, digests, and cursors", flush=True)
 

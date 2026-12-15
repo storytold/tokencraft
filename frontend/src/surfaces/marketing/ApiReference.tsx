@@ -6,7 +6,7 @@ import { methods, type Content, type Parameter, type ResponseSchema, type Schema
 import "./docs.css";
 import { Select } from "@/components/ui";
 
-const sourceUrl = "https://github.com/storytold/tokencraft/blob/912c9d3ec7117966e84950e8acf2b97a303a77d0/";
+const sourceUrl = `https://github.com/storytold/tokencraft/blob/${__TOKENCRAFT_SOURCE_REVISION__ ?? "main"}/`;
 const contractUrl = import.meta.env.DEV ? API_BASE_URL.replace(/\/$/, "") + "/openapi.json" : "/docs/openapi.json";
 const consoleLinks = { guide: "/docs", design: "/design/#api-schema/caller", contract: contractUrl };
 type ReferenceLinks = typeof consoleLinks;

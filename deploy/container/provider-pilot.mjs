@@ -1,33 +1,17 @@
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { hostedQueueState } from "./plugins/providers/inference/queue-state.mjs";
+import { createSupervisor } from "./provider-supervisor.mjs";
 
-const children = [];
-let stopping = false;
-
-function stop(signal, code) {
-  if (stopping) return;
-  stopping = true;
-  process.exitCode = code;
-  for (const child of children) child.kill(signal);
-}
-
-process.on("SIGTERM", () => stop("SIGTERM", 0));
-process.on("SIGINT", () => stop("SIGINT", 0));
-
-function launch(command, args, env) {
-  const child = spawn(command, args, { stdio: "inherit", env });
-  children.push(child);
-  child.on("error", () => stop("SIGTERM", 1));
-  child.on("exit", (code) => stop("SIGTERM", code || 1));
-}
+const supervisor = createSupervisor();
+process.on("SIGTERM", () => supervisor.stop("SIGTERM", 0));
+process.on("SIGINT", () => supervisor.stop("SIGINT", 0));
 
 async function waitForConnector(port) {
-  for (let attempt = 0; attempt < 100 && !stopping; attempt++) {
+  for (let attempt = 0; attempt < 100 && !supervisor.stopping; attempt++) {
     const ready = await new Promise((done) => {
       const connection = createConnection({ host: "127.0.0.1", port });
       connection.once("error", () => done(false));
@@ -47,7 +31,7 @@ async function startConnector({ name, vendor, port, tokenEnv, env, origin, gatew
   const vendorTokenEnv = `TOKENCRAFT_CONNECTOR_TOKEN_${vendor.toUpperCase()}`;
   const token = randomBytes(32).toString("hex");
   gatewayEnv[tokenEnv] = token;
-  launch(process.execPath, [new URL("index.mjs", plugin).pathname], {
+  supervisor.launch(name, process.execPath, [new URL("index.mjs", plugin).pathname], {
     PORT: String(port),
     [vendorTokenEnv]: token,
     TOKENCRAFT_QUEUE_STATE_ORIGIN: origin,
@@ -102,7 +86,7 @@ async function start() {
   if (chatOffer) {
     const token = randomBytes(32).toString("hex");
     gatewayEnv.TOKENCRAFT_LOCAL_CHAT_KEY_FAL = token;
-    launch(process.execPath, [new URL("./plugins/providers/inference/fal/chat.mjs", import.meta.url).pathname], {
+    supervisor.launch(chatOffer.local_binding, process.execPath, [new URL("./plugins/providers/inference/fal/chat.mjs", import.meta.url).pathname], {
       PORT: "4024",
       FAL_KEY,
       FAL_CHAT_MODEL: chatOffer.upstream_model,
@@ -130,12 +114,14 @@ async function start() {
       }],
     }), { mode: 0o600 });
   }
-  if (!stopping) launch("/usr/local/bin/api-gateway", [], gatewayEnv);
+  supervisor.launch("gateway", "/usr/local/bin/api-gateway", [], gatewayEnv);
 }
 
 try {
   await start();
 } catch {
-  console.error("TokenCraft provider startup failed before gateway launch");
-  stop("SIGTERM", 1);
+  if (!supervisor.stopping) {
+    console.error("TokenCraft provider startup failed before gateway launch");
+    await supervisor.stop("SIGTERM", 1);
+  }
 }

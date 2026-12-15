@@ -285,7 +285,6 @@ def verify_export_backpressure(port, directory, psql, pg_env, project, auth, aft
             assert waiting_for_snapshot() == 4
             responses = [task.result() for task in excess]
             responses.append(call(port, f"/v1/exports/events?project_id={project}", 503, headers=auth))
-            responses.append(call(port, "/v1/exports", 503, method="POST", headers=auth, body={"project_id": project}))
             for payload, headers in responses:
                 assert payload["error"]["code"] == "export_capacity"
                 assert headers.get("Retry-After") == "2"
@@ -296,13 +295,20 @@ def verify_export_backpressure(port, directory, psql, pg_env, project, auth, aft
                                     "count": 1, "aspect_ratio": "1:1"})
             call(port, receipt["status_url"], 200, headers=auth)
             assert waiting_for_snapshot() == 4
+            creation = reads.submit(call, port, "/v1/exports", 201, method="POST", headers=auth,
+                                    body={"project_id": project, "after": after})
+            eventually(lambda: command(psql, "-XqAtw", "-c", """
+                SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+                  AND query LIKE '%INSERT INTO gateway_export_snapshots%');
+            """, cwd=directory, env=pg_env) == "t", "snapshot creation to reach the database", timeout=1)
         finally:
             holder.stdin.close()
             holder.wait(timeout=5)
         assert all(task.result(timeout=5)[0] == expected for task in admitted)
+        assert creation.result(timeout=5)[0]["after_event_id"] == after
     wait_for_status(port, receipt, auth, "succeeded", 18)
     assert call(port, path, 200, headers=auth)[0] == expected
-    print("PASS export backpressure capped blocked reads and preserved admission, status and exact snapshot bytes")
+    print("PASS blocked export reads preserved snapshot creation, admission, status and exact snapshot bytes")
 
 
 def verify_export_metadata_capacity(port, peer, account, project, session, reader, archive, query, hold):
@@ -606,6 +612,62 @@ def wait_for_locked_query(query, marker):
         """, marker=marker) == "t", f"the query to wait on a lock ({marker})", timeout=5)
 
 
+def verify_snapshot_backpressure(port, session, account, project, query, hold, capacity_token):
+    scope = {"account_id": account, "project_id": project}
+    event = query("""
+        INSERT INTO gateway_export_events (account_id, project_id, request_id, event_type, occurred_at, data)
+        VALUES (:'account', :'project', 'req_00000000000000000000000001', 'request.accepted', now(), '{}')
+        RETURNING id;
+    """, account=account, project=project)
+    query("SELECT publish_gateway_export_events(1000, :'project');", project=project)
+    intent = {**scope, "after": event, "require_creation_receipt": True}
+    probe = {"Authorization": f"Bearer {capacity_token}"}
+
+    def start(key):
+        return call(port, "/v1/exports", 503, method="POST", headers=key, body=intent, timeout=8)
+
+    def settled_or_waiting(tasks, marker):
+        count = query("""
+            SELECT count(*) FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND query LIKE '%' || :'marker' || '%';
+        """, marker=marker)
+        return int(count) + sum(task.done() for task in tasks) == len(tasks)
+
+    def snapshot_count():
+        return int(query("SELECT count(*) FROM gateway_export_snapshots WHERE project_id = :'project';", project=project))
+
+    for mode, marker in (("SHARE", "INSERT INTO gateway_export_snapshots"), ("ACCESS EXCLUSIVE", "creation_key_digest = $4")):
+        before = snapshot_count()
+        baseline, _ = call(port, "/internal/capacity", 200, headers=probe)
+        keys = [{**session, "Idempotency-Key": token_hex(16)} for _ in range(4)]
+        with ThreadPoolExecutor(max_workers=len(keys)) as workers:
+            with hold(f"LOCK TABLE gateway_export_snapshots IN {mode} MODE;"):
+                pending = [workers.submit(start, key) for key in keys]
+                eventually(lambda: settled_or_waiting(pending, marker),
+                           "snapshot writers to wait or return backpressure", timeout=3)
+                raw, headers = call(port, "/v1/exports/events?" + urlencode(scope), 200, headers=session)
+                assert [row["id"] for row in map(json.loads, raw.splitlines())] == [event]
+                assert headers["X-TokenCraft-Content-Sha256"] == sha256(raw).hexdigest()
+                signals, _ = call(port, "/internal/capacity", 200, headers=probe)
+                assert signals["export_snapshot_write_active"] == 1
+                assert signals["export_snapshot_write_capacity"] == 2
+                assert signals["export_snapshot_write_account_capacity"] == 1
+                assert signals["export_snapshot_write_rejected_total"] >= baseline["export_snapshot_write_rejected_total"] + 3
+                for task in pending:
+                    error, headers = task.result(timeout=6)
+                    assert error["error"]["code"] == "export_capacity"
+                    assert headers["Retry-After"] == "2"
+                    assert_private_response(headers)
+
+        assert snapshot_count() == before
+        receipt, _ = call(port, "/v1/exports", 201, method="POST", headers=keys[0], body=intent)
+        assert receipt["after_event_id"] == event
+        assert call(port, "/v1/exports", 200, method="POST", headers=keys[0], body=intent)[0] == receipt
+        assert snapshot_count() == before + 1
+        assert call(port, "/internal/capacity", 200, headers=probe)[0]["export_snapshot_write_active"] == 0
+    print("PASS blocked snapshot writes and receipt lookups left feed capacity available and keyed retries recovered")
+
+
 def verify_snapshot_authority(port, peer, owner, account, query, hold):
     row, _ = call(port, f"/v1/projects?account_id={account}", 201, method="POST", headers=owner,
                   body={"name": "Snapshot authority fixture"})
@@ -869,6 +931,10 @@ def verify(gateway, directory, settings, session, account, project):
         stack.enter_context(service("archive-peer", [gateway], directory,
             dict(settings, API_GATEWAY_PORT=str(peer), APP_BASE_URL=f"http://localhost:{peer}"), lambda: ready(peer)))
         verify_export_publication(port, session, account, directory, psql, pg_env, advance_fixture_clock)
+        contention_project, _ = call(port, f"/v1/projects?account_id={account}", 201, method="POST", headers=session,
+                                     body={"name": "Snapshot backpressure fixture"})
+        verify_snapshot_backpressure(port, session, account, contention_project["id"], advance_fixture_clock, hold,
+                                     settings["TOKENCRAFT_CAPACITY_TOKEN"])
         verify_snapshot_authority(port, peer, session, account, advance_fixture_clock, hold)
         worker = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
         workers = stack.enter_context(ExitStack())

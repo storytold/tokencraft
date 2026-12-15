@@ -25,6 +25,8 @@ FINAL = fixture_png((60, 120, 208), 1024, 1024)
 PROMPT = "Record a synthetic private image prompt."
 MALFORMED = "Synthetic image with an inconsistent token total."
 ABSENT = "Synthetic image with no token report."
+INCOMPLETE = "Synthetic image with an incomplete PNG."
+TRUNCATED_PNG = FINAL[:-4]
 USAGE = {"input_tokens": 12, "output_tokens": 45, "total_tokens": 57,
          "input_tokens_details": {"image_tokens": 0, "text_tokens": 12}}
 
@@ -39,10 +41,10 @@ class Vendor(BaseHTTPRequestHandler):
         assert self.headers["Accept"] == "text/event-stream"
         document = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         prompt = document.get("prompt")
-        assert prompt in {PROMPT, MALFORMED, ABSENT}
+        assert prompt in {PROMPT, MALFORMED, ABSENT, INCOMPLETE}
         assert document == {
             "model": MODEL, "prompt": prompt, "n": 1, "size": "1024x1024", "output_format": "png",
-            "stream": True, "partial_images": 2 if prompt == PROMPT else 0,
+            "stream": True, "partial_images": 2 if prompt in {PROMPT, INCOMPLETE} else 0,
         }, document
         self.server.submissions += 1
         self.send_response(200)
@@ -52,6 +54,10 @@ class Vendor(BaseHTTPRequestHandler):
             return self.emit("completed", FINAL, usage=dict(USAGE, total_tokens=58))
         if prompt == ABSENT:
             return self.emit("completed", FINAL)
+        if prompt == INCOMPLETE:
+            self.emit("partial_image", TRUNCATED_PNG, partial_image_index=0)
+            assert self.server.complete_invalid.wait(18), "fixture did not allow the incomplete result"
+            return self.emit("completed", TRUNCATED_PNG, usage=USAGE)
         self.emit("partial_image", FIRST, partial_image_index=0, usage=dict(USAGE, output_tokens=15, total_tokens=27))
         assert self.server.advance.wait(18), "fixture did not allow second preview"
         self.emit("partial_image", FINAL, partial_image_index=0)
@@ -92,6 +98,7 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
     vendor = ThreadingHTTPServer((HOST, 0), Vendor)
     vendor.submissions = 0
     vendor.advance, vendor.complete = Event(), Event()
+    vendor.complete_invalid = Event()
     port, plugin_port = int(settings["API_GATEWAY_PORT"]), loopback_port()
     token = token_hex(32)
     state = directory / "image-state"
@@ -215,9 +222,35 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             summary, _ = call(port, other["image_url"], 200, headers=auth)
             assert "usage" not in summary and "image_usage" not in status["upstream"]
             assert summary["data"][0]["artifact"]["sha256"] == sha256(FINAL).hexdigest()
-        assert vendor.submissions == 3
+        invalid, _ = submit(dict(data, prompt=INCOMPLETE), "incomplete-image", 202)
+        provider_preview = f"/v1/jobs/{invalid['id']}/preview?after=0"
+
+        def incomplete_preview_available():
+            status, body, _ = call(plugin_port, provider_preview, (200, 204, 404),
+                                   headers={"Authorization": "Bearer " + token}, include_status=True)
+            if status == 200:
+                assert body == TRUNCATED_PNG
+                receipt, _ = call(port, invalid["status_url"], 200, headers=auth)
+                return bool(receipt["upstream"].get("accepted_at"))
+            return False
+
+        try:
+            eventually(incomplete_preview_available, "connector exposes the incomplete preview")
+            preview, headers = call(port, invalid["preview_url"], 204, headers=auth)
+            assert preview == b"" and headers["Retry-After"] == "1"
+            assert_private_response(headers)
+        finally:
+            vendor.complete_invalid.set()
+
+        status = wait_for_status(port, invalid, auth, "failed", 12)
+        assert status["upstream"]["error_code"] == "provider_artifact_invalid"
+        assert "image_usage" not in status["upstream"]
+        call(port, invalid["preview_url"], 410, headers=auth)
+        call(port, f"/v1/requests/{invalid['id']}/artifacts/0", 404, headers=auth)
+        assert vendor.submissions == 4
         print("PASS one supplier stream delivers private previews and the final image with one durable usage observation")
         print("PASS exact usage survives content removal. Absent or inconsistent telemetry preserves valid images")
+        print("PASS an incomplete PNG produces an empty preview and fails final publication")
 
 
 def main():
