@@ -9,7 +9,7 @@ use db_queries::{
 use enums::{AuditEvent, SessionCreationType};
 use ids::UserId;
 
-use crate::auth::token::{JwtKeys, SESSION_TTL};
+use crate::auth::token::{JwtKeys, SessionSource, SESSION_TTL};
 use crate::error::{ApiError, ApiResult};
 
 
@@ -44,6 +44,17 @@ pub(crate) async fn start_session(
   meta: &ReqMeta,
   created_via: SessionCreationType,
 ) -> ApiResult<AuthOutcome> {
+  start_session_with_source(tx, jwt, user, meta, created_via, &SessionSource::Local).await
+}
+
+pub(crate) async fn start_session_with_source(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  jwt: &JwtKeys,
+  user: User,
+  meta: &ReqMeta,
+  created_via: SessionCreationType,
+  source: &SessionSource,
+) -> ApiResult<AuthOutcome> {
   let session = sessions::create_session(
     &mut **tx,
     sessions::NewSession {
@@ -58,7 +69,7 @@ pub(crate) async fn start_session(
   )
   .await?;
   let token = jwt
-    .mint(session.id.as_str(), user.id.as_str(), user.session_version)
+    .mint_with_source(session.id.as_str(), user.id.as_str(), user.session_version, source)
     .map_err(ApiError::Internal)?;
   Ok(AuthOutcome { user, session, token })
 }

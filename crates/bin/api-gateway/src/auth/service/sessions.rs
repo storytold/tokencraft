@@ -60,5 +60,5 @@ pub async fn revoke_other_sessions(
   let data = serde_json::json!({ "scope": "others" });
   write_user_event(&mut *tx, &user.id, AuditEvent::SessionRevoked, Some(data), ip).await?;
   tx.commit().await?;
-  jwt.mint(current_session_id.as_str(), user.id.as_str(), new_sv).map_err(ApiError::Internal)
+  jwt.mint_with_source(current_session_id.as_str(), user.id.as_str(), new_sv, &auth.source).map_err(ApiError::Internal)
 }

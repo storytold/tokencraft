@@ -1,11 +1,13 @@
 use chrono::{DateTime, Utc};
-use ids::{SessionId, UserId};
+use enums::SessionCreationType;
+use ids::{SessionId, SsoConnectionId, UserId};
 use sqlx::PgExecutor;
 
 use crate::users::User;
 
 pub struct AuthenticatedSession {
   pub user: User,
+  pub created_via: SessionCreationType,
   pub expires_at: DateTime<Utc>,
   pub impersonating: bool,
 }
@@ -17,19 +19,25 @@ pub async fn find_authenticated_session<'e, E: PgExecutor<'e>>(
   session_id: &SessionId,
   user_id: &UserId,
   session_version: i32,
+  sso_connection_id: Option<&SsoConnectionId>,
 ) -> sqlx::Result<Option<AuthenticatedSession>> {
   let result = sqlx::query!(
     r#"SELECT u.id AS "user_id: UserId", u.email, u.email_clean, u.email_original,
               u.email_verified_at, u.password_hash, u.session_version, u.display_name,
               u.is_staff, u.created_at, s.expires_at,
+              s.created_via AS "created_via: SessionCreationType",
               (s.impersonator_user_id IS NOT NULL) AS "impersonating!"
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.id = $1 AND s.user_id = $2 AND s.revoked_at IS NULL
-         AND u.session_version = $3 AND u.deleted_at IS NULL"#,
+         AND u.session_version = $3 AND u.deleted_at IS NULL
+         AND ($4::text IS NULL OR EXISTS (
+           SELECT 1 FROM user_sso_connections c WHERE c.id = $4 AND c.user_id = u.id
+         ))"#,
     session_id.as_str(),
     user_id.as_str(),
     session_version,
+    sso_connection_id.map(SsoConnectionId::as_str),
   )
   .fetch_optional(exec)
   .await?;
@@ -46,6 +54,7 @@ pub async fn find_authenticated_session<'e, E: PgExecutor<'e>>(
       is_staff: row.is_staff,
       created_at: row.created_at,
     },
+    created_via: row.created_via,
     expires_at: row.expires_at,
     impersonating: row.impersonating,
   }))

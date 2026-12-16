@@ -248,15 +248,15 @@ to pause new provider-account work.
 
 ### ArtCraft ID in production
 
-Save the confidential Keycloak client secret for `craft-tokencraft` as the Worker secret `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. The production config supplies the public issuer and client ID. Enable the authorization code flow with S256 PKCE, RS256 ID tokens, and the optional `email` scope. Register the exact redirect URI `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback` for this client. The gateway connects to the public ArtCraft realm over HTTPS.
+Save the confidential ArtCraft ID client secret for `craft-tokencraft` as the Worker secret `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. The production config supplies the public issuer and client ID. Enable the authorization code flow with S256 PKCE, RS256 ID tokens, and the optional `email` scope. Register the exact redirect URI `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback` for this client. The gateway connects to the public ArtCraft realm over HTTPS.
 
-Apply migration 150 and the runtime grants before deploying this release. The previous gateway at schema 149 can still start after the migration. The new gateway reads and consumes temporary OIDC flows in PostgreSQL and issues the same locally revocable TokenCraft sessions as its other sign-in methods.
+Deploy ArtCraft ID with issuer migration 0010 and the session status endpoint before releasing the TokenCraft gateway. Sessions created with `craft-tokencraft` require an active issuer session and an existing TokenCraft connection. Older TokenCraft SSO cookies require a fresh sign-in because they lack a session binding. TokenCraft gateway migration 150 supplies the temporary OIDC flow table used by the callback.
 
-The hosted console opens the shared ArtCraft ID screen for sign-in and onboarding, then returns users to the TokenCraft page they requested. Keycloak can reuse an existing ArtCraft ID session and shows the available providers and **Register** when sign-in is required. Enable the intended identity providers and registration in Keycloak. After a failed or cancelled handoff, the console offers a fresh sign-in, registration, and the original TokenCraft sign-in.
+The hosted console opens the shared ArtCraft ID screen for sign-in and onboarding, then returns users to the TokenCraft page they requested. ArtCraft ID can reuse an active session and shows the available providers and **Register** when sign-in is required. After a failed or cancelled handoff, the console offers a fresh sign-in, registration, and the original TokenCraft sign-in.
 
 TokenCraft creates a personal workspace for a new, verified ArtCraft identity. If the identity’s email matches an unlinked TokenCraft account, the console opens the sign-in form for that account. Existing TokenCraft users can also open `/login?method=tokencraft` directly. Sign in with the existing account credentials and choose **User settings → Connected sign-in methods → ArtCraft ID**. The gateway resolves the identity using the issuer and subject and checks the existing TokenCraft session before linking.
 
-For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` in Keycloak. Leaving all three settings unset disables the option.
+For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` with the issuer. The client ID `craft-tokencraft` requires the ArtCraft ID session status endpoint. Leaving all three settings unset disables the option.
 
 ### Import input assets from Storage Craft
 

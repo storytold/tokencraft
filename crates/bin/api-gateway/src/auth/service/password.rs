@@ -80,7 +80,7 @@ pub async fn change_password(
   let new_token = if logout_others {
     let new_sv = users::bump_session_version(&mut *tx, &user.id).await?;
     sessions::revoke_other_sessions(&mut *tx, &user.id, current_session_id).await?;
-    Some(jwt.mint(current_session_id.as_str(), user.id.as_str(), new_sv).map_err(ApiError::Internal)?)
+    Some(jwt.mint_with_source(current_session_id.as_str(), user.id.as_str(), new_sv, &auth.source).map_err(ApiError::Internal)?)
   } else {
     None
   };

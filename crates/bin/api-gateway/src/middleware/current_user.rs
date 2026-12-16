@@ -9,10 +9,11 @@ use axum::http::HeaderMap;
 use chrono::Utc;
 
 use db_queries::{sessions, users, User};
+use enums::SessionCreationType;
 use ids::{SessionId, UserId};
 
 use crate::auth::cookie::{session_cookie, SessionCookie};
-use crate::auth::token::SessionClaims;
+use crate::auth::token::{SessionClaims, SessionSource};
 use crate::error::ApiError;
 use crate::gateway_demo::{credential_read, CredentialRead};
 use crate::state::AppState;
@@ -22,6 +23,7 @@ use crate::state::AppState;
 pub struct AuthContext {
   pub user: User,
   pub session_id: SessionId,
+  pub(crate) source: SessionSource,
   impersonating: bool,
 }
 
@@ -49,9 +51,11 @@ impl AuthContext {
 
   pub(crate) async fn authenticate(headers: &HeaderMap, state: &AppState) -> Result<Self, ApiError> {
     let claims = session_claims(headers, state)?;
-    credential_read(&state.pool, CredentialRead::Session, async |connection| {
+    let auth = credential_read(&state.pool, CredentialRead::Session, async |connection| {
       Self::load_session(connection, claims).await
-    }).await
+    }).await?;
+    auth.check_issuer(state).await?;
+    Ok(auth)
   }
 
   pub(crate) async fn authenticate_on<'e>(
@@ -59,7 +63,9 @@ impl AuthContext {
     headers: &HeaderMap,
     state: &AppState,
   ) -> Result<Self, ApiError> {
-    Self::load_session(exec, session_claims(headers, state)?).await
+    let auth = Self::load_session(exec, session_claims(headers, state)?).await?;
+    auth.check_issuer(state).await?;
+    Ok(auth)
   }
 
   async fn load_session<'e>(
@@ -69,14 +75,38 @@ impl AuthContext {
     // Read ownership, revocation, and the current user version from the same snapshot.
     let session_id = SessionId::from_trusted(claims.sid);
     let user_id = UserId::from_trusted(claims.uid);
-    let session = sessions::find_authenticated_session(exec, &session_id, &user_id, claims.sv)
+    let session = sessions::find_authenticated_session(
+      exec, &session_id, &user_id, claims.sv, claims.source.connection_id(),
+    )
       .await?
       .ok_or_else(|| ApiError::Unauthorized("invalid session".into()))?;
     if session.expires_at <= Utc::now() {
       return Err(ApiError::Unauthorized("session expired".into()));
     }
 
-    Ok(AuthContext { user: session.user, session_id, impersonating: session.impersonating })
+    if matches!(claims.source, SessionSource::Legacy)
+      && matches!(session.created_via, SessionCreationType::SsoLogin | SessionCreationType::SsoSignup)
+    {
+      return Err(ApiError::Unauthorized("sign in again to renew this session".into()));
+    }
+
+    Ok(AuthContext {
+      user: session.user, session_id, impersonating: session.impersonating, source: claims.source,
+    })
+  }
+
+  async fn check_issuer(&self, state: &AppState) -> Result<(), ApiError> {
+    let SessionSource::Sso { artcraft: Some(session), .. } = &self.source else {
+      return Ok(());
+    };
+    let issuer = state.artcraft.as_ref()
+      .ok_or_else(|| ApiError::ServiceUnavailable("ArtCraft session verification is unavailable".into()))?;
+    let active = issuer.session_active(session).await
+      .map_err(|_| ApiError::ServiceUnavailable("ArtCraft session verification is unavailable".into()))?;
+    if !active {
+      return Err(ApiError::Unauthorized("ArtCraft session ended".into()));
+    }
+    Ok(())
   }
 }
 
