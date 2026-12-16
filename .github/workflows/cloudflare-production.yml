@@ -242,6 +242,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.TOKENCRAFT_PRODUCTION_CLOUDFLARE_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
           CRAFT_WALLET_SERVICE_ID: ${{ vars.TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID }}
+          CRAFT_WALLET_RELEASE_KEY: ${{ secrets.TOKENCRAFT_CRAFT_WALLET_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -256,13 +257,25 @@ jobs:
             import { stripeCheckoutSecrets } from "./deploy/cloudflare/gateway-runtime.mjs";
             console.log(JSON.stringify(stripeCheckoutSecrets));
           ')
+          wallet_secrets=
+          if [[ -n "$CRAFT_WALLET_SERVICE_ID" && -n "$CRAFT_WALLET_RELEASE_KEY" ]]; then
+            if [[ ! "$CRAFT_WALLET_RELEASE_KEY" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+              echo '::error::The encrypted Wallet release key must be a 32-byte base64url credential.'
+              exit 1
+            fi
+            umask 077
+            wallet_secrets=$(mktemp "$RUNNER_TEMP/craft-wallet-secrets.XXXXXX")
+            trap 'rm -f "$wallet_secrets"' EXIT
+            jq -n '{TOKENCRAFT_CRAFT_WALLET_KEY:env.CRAFT_WALLET_RELEASE_KEY}' > "$wallet_secrets"
+          fi
           if ! npx --offline --yes "wrangler@$WRANGLER_VERSION" secret list --format json --config "$RUNNER_TEMP/wrangler.json" |
             jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
-              --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --arg wallet "$CRAFT_WALLET_SERVICE_ID" --argjson stripeSecrets "$stripe_secrets" '
+              --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --arg wallet "$CRAFT_WALLET_SERVICE_ID" \
+              --arg walletSecrets "$wallet_secrets" --argjson stripeSecrets "$stripe_secrets" '
               (["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_ARTCRAFT_CLIENT_SECRET"] +
                 (if $pilot == "true" then ["FAL_KEY"] else [] end) +
                 (if $artcraft == "true" then ["TOKENCRAFT_PROVIDER_CREDENTIAL_KEY"] else [] end) +
-                (if $wallet != "" then ["TOKENCRAFT_CRAFT_WALLET_KEY"] else [] end) +
+                (if $wallet != "" and $walletSecrets == "" then ["TOKENCRAFT_CRAFT_WALLET_KEY"] else [] end) +
                 (if $stripe == "paused" then $stripeSecrets else [] end)) as $required |
               ($required - [.[] | select(.type == "secret_text") | .name]) == []' >/dev/null; then
             echo '::error::Unable to verify all required encrypted Worker secrets for the selected profile.'
@@ -277,6 +290,9 @@ jobs:
             fi
           fi
           flags=(--containers-rollout "$CONTAINERS_ROLLOUT")
+          if [[ -n "$wallet_secrets" ]]; then
+            flags+=(--secrets-file "$wallet_secrets")
+          fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
             flags+=(--keep-vars)
           fi
