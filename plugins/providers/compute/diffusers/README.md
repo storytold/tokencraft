@@ -6,7 +6,7 @@ One connector image serves either the [Z-Image-Turbo image profile](../z-image-t
 
 Use Linux x86-64 with Docker, a BF16-capable NVIDIA GPU, a CUDA 12.8-compatible driver, and the NVIDIA Container Toolkit. Allow disk space for the container and weights and host RAM for model offload. The connector loads weights before it serves traffic. [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
 
-From the repository or native package root, build the shared image.
+From the repository or native package root, build the shared image. The base images come from Docker Hardened Images, so sign in with `docker login dhi.io` before building.
 
 ```sh
 docker build -f plugins/providers/compute/diffusers/Dockerfile -t tokencraft-diffusers:0.1.0 .
@@ -39,6 +39,6 @@ The catalog quotes zero USD for a smoke test. Use a project key with `requests:s
 
 ## Deploy on a compute provider
 
-Deploy the same image with the selected `--profile` and a private persistent volume at `/state`. Run one connector process per state volume on a local filesystem that supports SQLite WAL and file locking. Expose an authenticated HTTPS origin to the gateway. Configure the connector’s `TOKENCRAFT_MODEL_SERVICE_TOKEN` and the gateway binding’s matching credential. Copy the sample binding and set its `origin` to that HTTPS endpoint. Keep `receipt_lookup` enabled so the gateway can recover a lost acknowledgment. [Compute provider guides](../README.md#supported-plugins) · [Queue receipts](../../../../docs/provider-connectors.md#recover-a-lost-submission-receipt)
+Deploy the same image with the selected `--profile` and a private persistent volume at `/state`. The connector runs as UID and GID 65532, so make that volume and any volume at `/cache` writable by that user. Run one connector process per state volume on a local filesystem that supports SQLite WAL and file locking. Expose an authenticated HTTPS origin to the gateway. Configure the connector’s `TOKENCRAFT_MODEL_SERVICE_TOKEN` and the gateway binding’s matching credential. Copy the sample binding and set its `origin` to that HTTPS endpoint. Keep `receipt_lookup` enabled so the gateway can recover a lost acknowledgment. [Compute provider guides](../README.md#supported-plugins) · [Queue receipts](../../../../docs/provider-connectors.md#recover-a-lost-submission-receipt)
 
 Use a warm replica for generation requests and size the queue to finish accepted work within the gateway’s polling window. A runner executes one job at a time. The state volume keeps accepted handles and published artifacts across restarts.

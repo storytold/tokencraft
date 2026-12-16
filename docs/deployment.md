@@ -351,7 +351,7 @@ Qualify each target with the [live compute preflight](../plugins/providers/compu
 
 ## Build the gateway runtime image
 
-From the core repository, build the gateway target and tag it with the release version. The image includes the matching migration CLI and records the Git commit in `VERSION.json` when supplied at build time. The public catalog, OpenAPI contract, connector primitive registry, and PostgreSQL runtime grant script are in `/opt/tokencraft`.
+From the core repository, build the gateway target and tag it with the release version. The base images come from Docker Hardened Images, so sign in with `docker login dhi.io` before building. The image includes the matching migration CLI and records the Git commit in `VERSION.json` when supplied at build time. The public catalog, OpenAPI contract, connector primitive registry, and PostgreSQL runtime grant script are in `/opt/tokencraft`.
 
 ```sh
 docker build --file deploy/container/Dockerfile --target gateway \

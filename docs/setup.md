@@ -18,7 +18,7 @@ First start migrates PostgreSQL and builds the gateway against that schema for S
 
 ### Start with Docker Compose
 
-From the core repository root, build and start the demo using Docker Engine 28 or newer and Docker Compose. The image builds through the same packaging check as the native distribution. At runtime it starts PostgreSQL 17, the gateway, and the synthetic image connector on a single machine. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+From the core repository root, build and start the demo using Docker Engine 28 or newer and Docker Compose. The base images come from Docker Hardened Images, so sign in with `docker login dhi.io` before building. The image builds through the same packaging check as the native distribution. At runtime it starts PostgreSQL 17, the gateway, and the synthetic image connector on a single machine. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 ```sh
 docker compose -f deploy/container/compose.yaml up --build --wait
