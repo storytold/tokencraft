@@ -156,8 +156,12 @@ impl FileStore {
             let Some((request, key)) = identity(&filename) else {
                 continue;
             };
-            let Ok(metadata) = entry.metadata().await else {
-                continue;
+            let metadata = match entry.metadata().await {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    tracing::debug!(%error, "artifact orphan sweep could not stat entry");
+                    continue;
+                }
             };
             if !metadata.is_file()
                 || !metadata
