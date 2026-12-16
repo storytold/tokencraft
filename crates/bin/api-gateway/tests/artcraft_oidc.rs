@@ -3,14 +3,14 @@
 mod common;
 
 use axum::body::Body;
-use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::http::{header, Request, StatusCode};
 use axum::response::Response;
 use axum::{
   extract::{Form, State},
   routing::{get as route_get, post as route_post},
   Json, Router,
 };
-use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde_json::{json, Value};
@@ -23,7 +23,7 @@ use api_gateway::auth::artcraft::{ArtcraftAuth, CALLBACK};
 use common::{body_json, delete, get, post, post_empty, put, session_cookie, test_state, unique_email, JWT_SECRET};
 
 const CONSOLE: &str = "http://localhost:3000";
-const CLIENT: &str = "craft-tokencraft";
+const CLIENT: &str = "fixture-console";
 const START: &str = "/v1/auth/craft/start";
 const RETURN: &str = "/connect?tab=keys";
 
@@ -70,12 +70,19 @@ impl Fixture {
 
 async fn session_status(
   State(fixture): State<Fixture>,
-  headers: HeaderMap,
   Form(form): Form<HashMap<String, String>>,
 ) -> Json<Value> {
-  assert_eq!(headers[header::AUTHORIZATION], format!("Basic {}", STANDARD.encode(format!("{CLIENT}:oidc-fixture-secret"))));
+  assert_eq!(form["client_id"], CLIENT);
+  assert_eq!(form["client_secret"], "oidc-fixture-secret");
   let sessions = fixture.sessions.lock().await;
   Json(json!({ "active": sessions.get(&form["reference"]) == Some(&form["subject"]) }))
+}
+
+fn session_reference(nonce: &str) -> String {
+  let key = URL_SAFE_NO_PAD.encode(Sha256::digest(nonce));
+  let grant = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("fixture-grant:{nonce}")));
+  let tag = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("fixture-status:{nonce}")));
+  format!("{key}.{grant}.{tag}")
 }
 
 async fn exchange(
@@ -92,7 +99,7 @@ async fn exchange(
     grant.challenge,
     URL_SAFE_NO_PAD.encode(Sha256::digest(&form["code_verifier"]))
   );
-  let reference = URL_SAFE_NO_PAD.encode(Sha256::digest(&grant.nonce));
+  let reference = session_reference(&grant.nonce);
   fixture.sessions.lock().await.insert(reference.clone(), grant.subject.clone());
   let now = Utc::now().timestamp();
   let mut header = Header::new(Algorithm::RS256);
@@ -468,7 +475,7 @@ async fn verified_sign_in_and_explicit_account_linking() {
   let other = start(&app, &fixture, false, None).await;
   let other_sign_in = finish(&app, &fixture, &other, "existing", &existing_email, true, None).await;
   let other_session = session_cookie(&other_sign_in).unwrap();
-  let ended = URL_SAFE_NO_PAD.encode(Sha256::digest(&retry.nonce));
+  let ended = session_reference(&retry.nonce);
   fixture.sessions.lock().await.remove(&ended);
   assert_eq!(send(&app, get("/v1/auth/me", Some(&current))).await.status(), StatusCode::UNAUTHORIZED);
   let live = send(&app, get("/v1/auth/me", Some(&other_session))).await;

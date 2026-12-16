@@ -12,7 +12,6 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const PROVIDER: &str = "artcraft";
-const SESSION_STATUS_CLIENT: &str = "craft-tokencraft";
 const PRODUCTION_ISSUER: &str = "https://auth.craft.ing/realms/artcraft";
 pub const CALLBACK: &str = "/v1/auth/craft/callback";
 
@@ -174,9 +173,7 @@ impl ArtcraftAuth {
       ("code_challenge", &challenge),
       ("code_challenge_method", "S256"),
     ]);
-    if self.tracks_sessions() {
-      url.query_pairs_mut().append_pair("claims", r#"{"id_token":{"artcraft_session_ref":{"essential":true}}}"#);
-    }
+    url.query_pairs_mut().append_pair("claims", r#"{"id_token":{"artcraft_session_ref":{"essential":true}}}"#);
     if reauthenticate {
       url.query_pairs_mut().extend_pairs([("max_age", "0"), ("prompt", "login")]);
     }
@@ -260,13 +257,12 @@ impl ArtcraftAuth {
       !claims.sub.is_empty() && claims.sub.len() <= 255 && claims.sub.bytes().all(|byte| byte.is_ascii_graphic()),
       "invalid ArtCraft ID token subject"
     );
-    let session = if self.tracks_sessions() {
-      let reference = claims.artcraft_session_ref.filter(|reference| {
-        URL_SAFE_NO_PAD.decode(reference).is_ok_and(|bytes| bytes.len() == 32)
-      }).ok_or_else(|| anyhow!("missing or invalid ArtCraft session reference"))?;
-      Some(ArtcraftSession { issuer: self.issuer.to_string(), subject: claims.sub.clone(), reference })
-    } else {
-      None
+    let session = match claims.artcraft_session_ref {
+      Some(reference) if valid_session_reference(&reference) => Some(ArtcraftSession {
+        issuer: self.issuer.to_string(), subject: claims.sub.clone(), reference,
+      }),
+      None if self.issuer.as_str() != PRODUCTION_ISSUER => None,
+      _ => return Err(anyhow!("missing or invalid ArtCraft session reference")),
     };
     let email = claims.email.filter(|email| {
       email.len() <= 254
@@ -300,19 +296,19 @@ impl ArtcraftAuth {
     })
   }
 
-  pub(crate) fn tracks_sessions(&self) -> bool {
-    self.client_id == SESSION_STATUS_CLIENT
-  }
-
   pub(crate) async fn session_active(&self, session: &ArtcraftSession) -> Result<bool> {
-    if !self.tracks_sessions() || self.issuer.as_str() != session.issuer {
+    if self.issuer.as_str() != session.issuer {
       return Ok(false);
     }
     let status: SessionStatus = read_json(
       self.http
         .post(self.endpoint("session/check")?)
-        .basic_auth(&self.client_id, Some(&self.secret))
-        .form(&[("subject", &session.subject), ("reference", &session.reference)])
+        .form(&[
+          ("client_id", &self.client_id),
+          ("client_secret", &self.secret),
+          ("subject", &session.subject),
+          ("reference", &session.reference),
+        ])
         .send()
         .await,
     ).await?;
@@ -330,6 +326,13 @@ impl ArtcraftAuth {
 
 fn setting(key: &str) -> Option<String> {
   std::env::var(key).ok().filter(|value| !value.trim().is_empty())
+}
+
+fn valid_session_reference(value: &str) -> bool {
+  let mut parts = value.split('.');
+  (0..3).all(|_| parts.next().is_some_and(|part| {
+    URL_SAFE_NO_PAD.decode(part).is_ok_and(|bytes| bytes.len() == 32)
+  })) && parts.next().is_none()
 }
 
 fn parse_url(value: &str, hosted: bool) -> Result<Url> {

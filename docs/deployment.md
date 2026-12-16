@@ -256,7 +256,7 @@ The hosted console opens the shared ArtCraft ID screen for sign-in and onboardin
 
 TokenCraft creates a personal workspace for a new, verified ArtCraft identity. If the identity’s email matches an unlinked TokenCraft account, the console opens the sign-in form for that account. Existing TokenCraft users can also open `/login?method=tokencraft` directly. Sign in with the existing account credentials and choose **User settings → Connected sign-in methods → ArtCraft ID**. The gateway resolves the identity using the issuer and subject and checks the existing TokenCraft session before linking.
 
-For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` with the issuer. The client ID `craft-tokencraft` requires the ArtCraft ID session status endpoint. Leaving all three settings unset disables the option.
+For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` with the issuer. The gateway checks signed session references from any configured issuer that supports the ArtCraft ID contract. The production ArtCraft ID issuer must supply a reference. Leaving all three settings unset disables the option.
 
 ### Import input assets from Storage Craft
 
