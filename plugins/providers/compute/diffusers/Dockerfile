@@ -1,13 +1,30 @@
-FROM pytorch/pytorch:2.10.0-cuda12.8-cudnn9-runtime@sha256:b85566342b86d13a67712e9315d40cdc2dad7f8d86df1aff3831f80835edbcca
+FROM dhi.io/debian-base:trixie-debian13-dev@sha256:d372d0778e3edf15cf6db8d8ff1c3e81e5a527361e961dabeb74fd56245e87ba AS ffmpeg
 
+# The runtime image has no shell or package manager. Bundle FFmpeg with the libraries it loads
+# and point every object at that directory, since some carry their own search path.
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y ffmpeg python3-venv \
+    && apt-get install --no-install-recommends -y ffmpeg patchelf \
     && rm -rf /var/lib/apt/lists/* \
-    && python -m venv --system-site-packages /opt/tokencraft-venv
-ENV PATH="/opt/tokencraft-venv/bin:$PATH"
+    && mkdir -p /opt/ffmpeg/bin /opt/ffmpeg/lib /out/state /out/cache \
+    && cp /usr/bin/ffmpeg /usr/bin/ffprobe /opt/ffmpeg/bin/ \
+    && ldd /usr/bin/ffmpeg /usr/bin/ffprobe | awk '$3 ~ "^/" {print $3}' | sort -u \
+        | grep -Ev '/(ld-linux-x86-64|libc|libm|libdl|libpthread|librt|libresolv|libutil)\.so' \
+        | xargs cp -Lt /opt/ffmpeg/lib \
+    && patchelf --set-rpath /opt/ffmpeg/lib /opt/ffmpeg/bin/* /opt/ffmpeg/lib/* \
+    && /opt/ffmpeg/bin/ffmpeg -version > /dev/null
+
+FROM dhi.io/pytorch:2.11.0-cuda12.8-cudnn9-debian13@sha256:1ab3c0b66cc67dc342809e2a7f85399746617491ad93a9edd3cdeec6d4b9ebf0
+
+COPY --from=ffmpeg /opt/ffmpeg/ /opt/ffmpeg/
+# New volumes at these paths take the ownership of the unprivileged runtime user.
+COPY --from=ffmpeg --chown=65532:65532 /out/state/ /state/
+COPY --from=ffmpeg --chown=65532:65532 /out/cache/ /cache/
+ENV PATH="/opt/ffmpeg/bin:$PATH"
 WORKDIR /app
 COPY plugins/providers/compute/diffusers/requirements.txt .
-RUN python -m pip install --no-cache-dir -r requirements.txt
+USER 0
+RUN ["python", "-m", "pip", "install", "--no-cache-dir", "-r", "requirements.txt"]
+USER 65532:65532
 
 COPY plugins/tools/media/ media/
 COPY plugins/providers/compute/diffusers/*.py .

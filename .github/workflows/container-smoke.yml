@@ -21,6 +21,8 @@ concurrency:
 
 jobs:
   container:
+    # Fork pull requests receive no registry credentials for the hardened base images.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
@@ -44,6 +46,14 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm run build
+      - name: Authenticate to Docker Hardened Images
+        env:
+          DHI_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          : "${DHI_USERNAME:?Configure DOCKERHUB_USERNAME for this repository}"
+          : "${DHI_TOKEN:?Configure DOCKERHUB_TOKEN for this repository}"
+          printf '%s' "$DHI_TOKEN" | docker login dhi.io -u "$DHI_USERNAME" --password-stdin
       - name: Build both images
         shell: bash
         run: |
