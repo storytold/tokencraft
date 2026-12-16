@@ -9,7 +9,7 @@ ENV CARGO_HOME=/tmp/tokencraft-cargo \
 # The hardened Rust image installs the toolchain under /usr/local without rustup.
 COPY --from=rust-toolchain /usr/local/ /usr/local/
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gcc jq libc6-dev openssl python3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl gcc gzip jq libc6-dev openssl python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src

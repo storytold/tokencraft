@@ -2,7 +2,9 @@ FROM dhi.io/debian-base:trixie-debian13-dev@sha256:d372d0778e3edf15cf6db8d8ff1c3
 
 # The runtime image has no shell or package manager. Bundle FFmpeg with the libraries it loads
 # and point every object at that directory, since some carry their own search path.
+# x11-common, an FFmpeg dependency, configures itself with update-rc.d from init-system-helpers.
 RUN apt-get update \
+    && apt-get install --no-install-recommends -y init-system-helpers \
     && apt-get install --no-install-recommends -y ffmpeg patchelf \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /opt/ffmpeg/bin /opt/ffmpeg/lib /out/state /out/cache \
