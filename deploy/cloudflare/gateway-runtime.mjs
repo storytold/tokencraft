@@ -1,6 +1,7 @@
 export const gatewayPort = 4000;
 export const journalHost = "tokencraft-provider-state.invalid";
 export const walletHost = "tokencraft-wallet.invalid";
+export const craftAuthHost = "tokencraft-craft-auth.invalid";
 
 export const stripeCheckoutSecrets = [
   "TOKENCRAFT_CHECKOUT_DATABASE_URL",
@@ -74,14 +75,11 @@ function identityRuntime(env) {
   if (!origin || !issuer || !/^[A-Za-z0-9_-]{43}$/.test(secret ?? "") || !service?.fetch || !serviceId) {
     throw new Error("TokenCraft Craft Auth VPC binding and identity settings are incomplete");
   }
-  const target = craftAuthPrivateOrigin(origin);
+  craftAuthPrivateOrigin(origin);
   return {
-    // The container uses the intercepted HTTPS hostname on the standard port.
-    // The Worker addresses the private service using its configured origin and port.
-    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: `https://${target.hostname}`,
+    // Cloudflare delivers this local request directly to the Worker entrypoint.
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: `http://${craftAuthHost}`,
     TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer,
-    TOKENCRAFT_CRAFT_IDENTITY_SECRET: secret,
-    TOKENCRAFT_CRAFT_IDENTITY_CA_FILE: "/etc/cloudflare/certs/cloudflare-containers-ca.crt",
     ...Object.fromEntries(legacyProofSettings.flatMap((name) => env[name] ? [[name, env[name]]] : [])),
   };
 }
@@ -97,7 +95,7 @@ export function forwardCraftAuth(env, request) {
   const target = craftAuthPrivateOrigin(env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN);
   const requested = new URL(request.url);
   const prefix = "/v1/products/tokencraft/";
-  if (request.method !== "POST" || requested.origin !== `https://${target.hostname}`
+  if (request.method !== "POST" || requested.origin !== `http://${craftAuthHost}`
       || requested.search || !requested.pathname.startsWith(prefix)
       || !craftAuthRoutes.has(requested.pathname.slice(prefix.length))) {
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
@@ -106,7 +104,7 @@ export function forwardCraftAuth(env, request) {
   return env.TOKENCRAFT_CRAFT_IDENTITY_SERVICE.fetch(target, {
     method: "POST",
     headers: {
-      Authorization: request.headers.get("Authorization") ?? "",
+      Authorization: `Bearer ${env.TOKENCRAFT_CRAFT_IDENTITY_SECRET}`,
       "Content-Type": "application/json",
     },
     body: request.body,
@@ -207,6 +205,7 @@ async function nameForRuntime(env) {
   const identity = encoder.encode(JSON.stringify([
     "tokencraft/cloudflare-gateway/v1", env.SOURCE_REVISION, env.TOKENCRAFT_GATEWAY_IMAGE,
     env.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID, env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, runtime,
+    runtime.processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN && env.TOKENCRAFT_CRAFT_IDENTITY_SECRET,
   ]));
   const signature = await crypto.subtle.sign("HMAC", key, identity);
   const digest = Array.from(new Uint8Array(signature, 0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");

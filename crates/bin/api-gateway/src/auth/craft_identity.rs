@@ -26,12 +26,13 @@ pub(crate) const CALLBACK: &str = "/v1/auth/craft/callback";
 pub(crate) const GITHUB_CALLBACK: &str = "/v1/auth/craft/github/callback";
 pub(crate) const GOOGLE_CALLBACK: &str = "/v1/auth/craft/google/callback";
 pub(crate) const FLOW_SECONDS: i64 = 300;
+const WORKER_RELAY_ORIGIN: &str = "http://tokencraft-craft-auth.invalid";
 
 pub struct CraftIdentity {
   http: Client,
   api: Url,
   issuer: Url,
-  secret: String,
+  secret: Option<String>,
   origin: String,
   lookup_key: hmac::Key,
   provision_key: hmac::Key,
@@ -110,8 +111,8 @@ impl CraftIdentity {
         anyhow::ensure!(trust.is_none(), "TOKENCRAFT_CRAFT_IDENTITY_CA_FILE requires Craft Identity configuration");
         return Ok(None);
       }
-      (Some(api), Some(issuer), Some(secret)) => (api, issuer, secret),
-      _ => anyhow::bail!("set all three TOKENCRAFT_CRAFT_IDENTITY settings"),
+      (Some(api), Some(issuer), secret) => (api, issuer, secret),
+      _ => anyhow::bail!("set the Craft Identity origin and issuer"),
     };
     let read = |value: std::ffi::OsString| {
       value
@@ -129,7 +130,7 @@ impl CraftIdentity {
     let mut config = Self::new_with_ca(
       &read(api)?,
       &read(issuer)?,
-      read(secret)?,
+      secret.map(read).transpose()?,
       &cfg.app_base_url,
       &cfg.session_secret,
       local,
@@ -157,24 +158,29 @@ impl CraftIdentity {
     session_secret: &str,
     local: bool,
   ) -> anyhow::Result<Self> {
-    Self::new_with_ca(api, issuer, secret, origin, session_secret, local, None)
+    Self::new_with_ca(api, issuer, Some(secret), origin, session_secret, local, None)
   }
 
   fn new_with_ca(
     api: &str,
     issuer: &str,
-    secret: String,
+    secret: Option<String>,
     origin: &str,
     session_secret: &str,
     local: bool,
     ca_bundle: Option<&[u8]>,
   ) -> anyhow::Result<Self> {
-    let api = trusted_url(api, local)?;
+    let api = if api == WORKER_RELAY_ORIGIN && secret.is_none() {
+      Url::parse(WORKER_RELAY_ORIGIN)?
+    } else {
+      anyhow::ensure!(secret.as_deref().is_some_and(is_handle), "invalid Craft Identity product secret");
+      trusted_url(api, local)?
+    };
     let issuer = trusted_url(issuer, local)?;
     let app = trusted_url(origin, local)?;
     anyhow::ensure!(
-      api.path() == "/" && app.path() == "/" && !issuer.path().ends_with('/') && is_handle(&secret),
-      "invalid Craft Identity origin, issuer, or product secret"
+      api.path() == "/" && app.path() == "/" && !issuer.path().ends_with('/'),
+      "invalid Craft Identity origin or issuer"
     );
     let mut http = Client::builder()
       .redirect(reqwest::redirect::Policy::none())
@@ -247,14 +253,11 @@ impl CraftIdentity {
       .api
       .join(&format!("v1/products/tokencraft/{route}"))
       .map_err(|_| unavailable())?;
-    let mut response = self
-      .http
-      .post(url)
-      .bearer_auth(&self.secret)
-      .json(&input)
-      .send()
-      .await
-      .map_err(|_| unavailable())?;
+    let mut request = self.http.post(url).json(&input);
+    if let Some(secret) = &self.secret {
+      request = request.bearer_auth(secret);
+    }
+    let mut response = request.send().await.map_err(|_| unavailable())?;
     let status = response.status();
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
@@ -525,7 +528,19 @@ pub(crate) fn invalid_session() -> ApiError {
 
 #[cfg(test)]
 mod tests {
-  use super::{new_handle, trusted_url, CraftIdentity, Engine, URL_SAFE_NO_PAD};
+  use super::{new_handle, trusted_url, CraftIdentity, Engine, URL_SAFE_NO_PAD, WORKER_RELAY_ORIGIN};
+
+  #[test]
+  fn only_the_worker_relay_can_omit_the_product_secret() {
+    let client = |api, secret| CraftIdentity::new_with_ca(
+      api, "https://identity.fixture.test/realms/example", secret,
+      "https://tokencraft.fixture.test", "fixture", false, None,
+    );
+    assert!(client(WORKER_RELAY_ORIGIN, None).is_ok());
+    assert!(client("https://bingo.fixture.test", None).is_err());
+    assert!(client("http://other.fixture.test", None).is_err());
+    assert!(client(WORKER_RELAY_ORIGIN, Some(new_handle())).is_err());
+  }
 
   #[test]
   fn rejects_userinfo_in_configured_identity_urls() {

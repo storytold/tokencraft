@@ -1,6 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { gatewayRoutes } from "./production-routes.mjs";
-import { forwardCraftAuth, gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout, walletHost } from "./gateway-runtime.mjs";
+import { craftAuthHost, forwardCraftAuth, gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout, walletHost } from "./gateway-runtime.mjs";
 import { forwardWalletRead } from "./wallet-outbound.mjs";
 
 export { ProviderJobState, ProviderStateOutbound } from "./provider-job-state.mjs";
@@ -25,8 +25,15 @@ function gatewayUnavailable() {
 }
 
 export class CraftAuthOutbound extends WorkerEntrypoint {
-  fetch(request) {
-    return forwardCraftAuth(this.env, request);
+  async fetch(request) {
+    try {
+      const response = await forwardCraftAuth(this.env, request);
+      if (response.status >= 500) console.error("Craft Auth VPC service returned an error", { status: response.status });
+      return response;
+    } catch {
+      console.error("Craft Auth VPC service request failed");
+      return new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
   }
 }
 
@@ -44,8 +51,7 @@ export class Gateway extends DurableObject {
     }
     if (!container.running) {
       if (processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN) {
-        const identity = new URL(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN);
-        await container.interceptOutboundHttps(identity.hostname, this.ctx.exports.CraftAuthOutbound);
+        await container.interceptOutboundHttp(craftAuthHost, this.ctx.exports.CraftAuthOutbound);
       }
       container.start({
         image: container.images.gateway,

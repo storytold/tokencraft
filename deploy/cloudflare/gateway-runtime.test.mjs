@@ -131,8 +131,8 @@ test("the Wallet VPC binding enables billing reads without hosted checkout", asy
 
 test("Craft Auth fails closed without the private binding and keeps identity inputs out of unrelated variables", () => {
   const { processEnv } = gatewayRuntime(runtime);
-  assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, runtime.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN);
-  assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_SECRET, runtime.TOKENCRAFT_CRAFT_IDENTITY_SECRET);
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, "http://tokencraft-craft-auth.invalid");
+  assert.equal(Object.hasOwn(processEnv, "TOKENCRAFT_CRAFT_IDENTITY_SECRET"), false);
   assert.equal(Object.hasOwn(processEnv, "TOKENCRAFT_CRAFT_IDENTITY_SERVICE"), false);
   assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_SERVICE: undefined }), /Craft Auth VPC binding/);
   assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "http://bingo.example.test" }), /exact HTTPS origin/);
@@ -147,17 +147,17 @@ test("Craft Auth egress forwards a scoped session check to the configured privat
         assert.equal(target.href, "https://bingo.example.test:8443/v1/products/tokencraft/sessions/check");
         assert.equal(options.redirect, "error");
         assert.equal(options.cache, "no-store");
-        assert.equal(options.headers.Authorization, "Bearer fixture");
+        assert.equal(options.headers.Authorization, `Bearer ${runtime.TOKENCRAFT_CRAFT_IDENTITY_SECRET}`);
         assert.deepEqual(await new Response(options.body).json(), { session: "fixture" });
         return Response.json({ localAccountId: "fixture" });
       },
     },
   };
-  assert.equal(gatewayRuntime(env).processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, "https://bingo.example.test");
-  const check = new Request("https://bingo.example.test/v1/products/tokencraft/sessions/check", {
+  assert.equal(gatewayRuntime(env).processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, "http://tokencraft-craft-auth.invalid");
+  const check = new Request("http://tokencraft-craft-auth.invalid/v1/products/tokencraft/sessions/check", {
     method: "POST", body: JSON.stringify({ session: "fixture" }), headers: { Authorization: "Bearer fixture" },
   });
   assert.equal((await forwardCraftAuth(env, check)).status, 200);
-  const unrelated = new Request("https://bingo.example.test/v1/products/craft-hub/sessions/check", { method: "POST" });
+  const unrelated = new Request("http://tokencraft-craft-auth.invalid/v1/products/craft-hub/sessions/check", { method: "POST" });
   assert.equal((await forwardCraftAuth(env, unrelated)).status, 403);
 });
