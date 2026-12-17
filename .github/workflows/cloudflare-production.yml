@@ -9,7 +9,7 @@ on:
     inputs:
       gateway_image:
         description: Digest-pinned TokenCraft gateway image in the Storyteller registry
-        required: true
+        required: false
         type: string
       gateway_revision:
         description: Full source revision of the verified gateway image for a console-only release
@@ -24,6 +24,14 @@ on:
         description: Successful Cloudflare auth staging workflow run for this revision
         required: false
         type: string
+      identity_cutover_without_staging:
+        description: Run the first Craft Auth cutover directly in production
+        type: boolean
+        default: false
+      identity_preflight_only:
+        description: Check production Craft Auth Worker prerequisites without deploying
+        type: boolean
+        default: false
       inference_profile:
         description: Keep the active profile, or explicitly select which inference routes to enable
         type: choice
@@ -52,10 +60,39 @@ permissions:
   contents: read
 
 jobs:
+  identity-preflight:
+    if: github.repository == 'storytold/tokencraft' && github.event_name == 'workflow_dispatch' && inputs.identity_preflight_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check production bindings
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: 396ddf89dc0e00d773764ac6baa669bd
+          CLOUDFLARE_API_TOKEN: ${{ secrets.TOKENCRAFT_PRODUCTION_CLOUDFLARE_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          CRAFT_AUTH_VPC_SERVICE_ID: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID }}
+          CRAFT_AUTH_ORIGIN: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN }}
+          ARTCRAFT_ID_ISSUER: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ISSUER }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          secrets=$(npx --yes wrangler@4.172.0 secret list --name tokencraft-console --format json)
+          if ! jq -e 'any(.[]; .name == "TOKENCRAFT_CRAFT_IDENTITY_SECRET" and .type == "secret_text")' <<< "$secrets" >/dev/null; then
+            echo '::error::The production Worker needs the encrypted TOKENCRAFT_CRAFT_IDENTITY_SECRET binding.'
+            exit 1
+          fi
+          test -n "$CRAFT_AUTH_VPC_SERVICE_ID"
+          test -n "$CRAFT_AUTH_ORIGIN"
+          test "$ARTCRAFT_ID_ISSUER" = 'https://auth.craft.ing/realms/artcraft'
+          echo 'The production Worker has a Craft Auth product credential and the repository has its private service settings.'
   verify:
     if: >-
       github.repository == 'storytold/tokencraft' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
+      ((github.event_name == 'workflow_dispatch' && !inputs.identity_preflight_only) ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main'))
@@ -162,6 +199,7 @@ jobs:
           MANUAL_GATEWAY_REVISION: ${{ inputs.gateway_revision }}
           MANUAL_DISABLE_BYOK_AND_WORKFLOWS: ${{ inputs.disable_byok_and_workflows }}
           TOKENCRAFT_IDENTITY_REHEARSAL_CONFIRMED: ${{ inputs.identity_rehearsal_passed == true }}
+          TOKENCRAFT_IDENTITY_CUTOVER_WITHOUT_STAGING: ${{ inputs.identity_cutover_without_staging == true }}
           TOKENCRAFT_CRAFT_IDENTITY_ENABLED: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ENABLED == 'true' }}
           TOKENCRAFT_STAGING_CONSOLE_ORIGIN: ${{ vars.TOKENCRAFT_STAGING_CONSOLE_ORIGIN }}
         run: |

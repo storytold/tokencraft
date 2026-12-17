@@ -39,7 +39,7 @@ export function activeGateway(version, accountId) {
   return { revision, image, disabled: disabled === "true" };
 }
 
-export function cutoverStagingOrigin(version, { enabled, event, confirmed, releaseRevision, gatewayRevision, origin }) {
+export function cutoverStagingOrigin(version, { enabled, event, confirmed, withoutStaging, releaseRevision, gatewayRevision, origin }) {
   const activeOrigin = plainBinding(version, "TOKENCRAFT_CRAFT_IDENTITY_ORIGIN");
   const activeIssuer = plainBinding(version, "TOKENCRAFT_CRAFT_IDENTITY_ISSUER");
   const activeService = plainBinding(version, "TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID");
@@ -48,13 +48,13 @@ export function cutoverStagingOrigin(version, { enabled, event, confirmed, relea
     return undefined;
   }
   if (!enabled && !activeOrigin && !activeIssuer && !activeService) return undefined;
-  if (event !== "workflow_dispatch" || confirmed !== "true") {
-    throw new Error("Dispatch the first Craft Auth cutover manually after completing the authenticated staging rehearsal");
+  if (event !== "workflow_dispatch" || (confirmed !== "true" && !withoutStaging)) {
+    throw new Error("Dispatch the first Craft Auth cutover manually and select the verification path");
   }
   if (!/^[a-f0-9]{40}$/.test(releaseRevision ?? "") || gatewayRevision !== releaseRevision) {
     throw new Error("The first Craft Auth cutover must use the same source revision for the console and gateway");
   }
-  return stagingConsole(origin).origin;
+  return withoutStaging ? undefined : stagingConsole(origin).origin;
 }
 
 export function productionProfile(mode, version) {
@@ -119,6 +119,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
         enabled: process.env.TOKENCRAFT_CRAFT_IDENTITY_ENABLED === "true",
         event: process.env.GITHUB_EVENT_NAME,
         confirmed: process.env.TOKENCRAFT_IDENTITY_REHEARSAL_CONFIRMED,
+        withoutStaging: process.env.TOKENCRAFT_IDENTITY_CUTOVER_WITHOUT_STAGING === "true",
         releaseRevision: process.env.RELEASE_REVISION,
         gatewayRevision: process.argv[3],
         origin: process.env.TOKENCRAFT_STAGING_CONSOLE_ORIGIN,

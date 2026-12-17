@@ -30,7 +30,8 @@ def verify(gateway, directory, settings, owner_session, account, project, *, own
 
         schema, _ = call(port, "/openapi.json", 200)
         endpoint = schema["paths"]["/v1/organizations/{account}/credential-inventory"]["get"]
-        assert endpoint["security"] == [{"session_cookie": []}] and "post" not in schema["paths"]["/v1/organizations/{account}/credential-inventory"]
+        assert endpoint["security"] == [{"session_cookie": []}, {"craft_session_cookie": []}]
+        assert "post" not in schema["paths"]["/v1/organizations/{account}/credential-inventory"]
         for name in ("kind", "status", "review"):
             param = next(param for param in endpoint["parameters"] if param["name"] == name)
             component = param["schema"].get("$ref")

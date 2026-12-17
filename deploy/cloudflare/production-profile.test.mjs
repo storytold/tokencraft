@@ -19,13 +19,20 @@ test("the first Craft Auth cutover requires a manual rehearsal confirmation and 
   assert.equal(cutoverStagingOrigin(legacy, { ...approved, enabled: false }), undefined);
   assert.equal(cutoverStagingOrigin(legacy, approved), origin);
   assert.throws(() => cutoverStagingOrigin(legacy, { ...approved, event: "workflow_run" }), /manually/);
-  assert.throws(() => cutoverStagingOrigin(legacy, { ...approved, confirmed: "false" }), /authenticated staging rehearsal/);
+  assert.throws(() => cutoverStagingOrigin(legacy, { ...approved, confirmed: "false" }), /select the verification path/);
   assert.throws(() => cutoverStagingOrigin(legacy, { ...approved, gatewayRevision: "e".repeat(40) }), /same source revision/);
   assert.throws(() => cutoverStagingOrigin(legacy, { ...approved, origin: undefined }), /exact HTTPS staging console/);
   assert.throws(() => cutoverStagingOrigin(legacy, { ...approved, origin: "https://tokencraft-console.brandon-396.workers.dev" }),
     /exact HTTPS staging console/);
 });
 
+test("a direct production cutover still requires a manual release and matching source", () => {
+  const live = worker(gateway);
+  const release = { enabled: true, event: "workflow_dispatch", withoutStaging: true, releaseRevision: revision, gatewayRevision: revision };
+  assert.equal(cutoverStagingOrigin(live, release), undefined);
+  assert.throws(() => cutoverStagingOrigin(live, { ...release, event: "workflow_run" }), /manually/);
+  assert.throws(() => cutoverStagingOrigin(live, { ...release, gatewayRevision: "e".repeat(40) }), /same source revision/);
+});
 test("routine Craft Auth releases require complete, unambiguous live identity metadata", () => {
   const bingo = [
     plain("TOKENCRAFT_CRAFT_IDENTITY_ORIGIN", "https://bingo.bingo.svc.cluster.local:8443"),

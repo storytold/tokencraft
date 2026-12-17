@@ -279,7 +279,7 @@ For the first Craft Auth cutover, use the same tested revision and image for the
 | `TOKENCRAFT_CRAFT_IDENTITY_SECRET` | Encrypted Worker secret for the `tokencraft` product credential. |
 | `TOKENCRAFT_STAGING_CONSOLE_ORIGIN` | The staged console that qualified the gateway. |
 
-Apply the same additive migrations and grants. Dispatch **Cloudflare production** manually with the verified image, `identity_rehearsal_passed`, and the successful authenticated `identity_staging_run_id` for that revision. Keep a compatible Craft Auth-enabled rollback image that honors existing links. The production release workflow requires the staging artifact and rechecks the staging console before it publishes.
+Apply the same additive migrations and grants. Dispatch **Cloudflare production** manually with the verified image and either `identity_rehearsal_passed` with a matching `identity_staging_run_id`, or the explicitly approved `identity_cutover_without_staging` option. Keep a compatible Craft Auth-enabled rollback image that honors existing links. The workflow checks the live gateway after publishing. Sign in with an approved account and verify that the same workspace access persists.
 
 Existing users sign in again at cutover. A prior ArtCraft ID connection proves ownership through fresh sign-in with the same issuer and subject. For an older native account, use its existing password or configured provider proof and confirm the link. A matching email alone cannot claim a TokenCraft profile. Linking keeps the existing user ID, workspace memberships, and project roles. The original profile keeps its data. Revocation and account-link conflicts fail closed. Existing MCP clients whose grants predate a new link reconnect under that linked account.
 

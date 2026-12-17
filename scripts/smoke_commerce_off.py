@@ -5,6 +5,7 @@ from base64 import urlsafe_b64encode
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from hashlib import sha256
 import hmac
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -111,8 +112,9 @@ def bingo_session(call):
     call("/v1/auth/signup", 403, method="POST", body=credentials)
     assert not call("/v1/auth/craft", 200)[0]["legacy_sign_in"]
     started, headers = call("/v1/auth/craft/start", 200, method="POST", body={"action": "sign_in"})
-    browser = fixture_cookie(headers, "__Host-tokencraft-shared-browser").split(";", 1)[0]
     state = parse_qs(urlsplit(started["authorization_url"]).query)["state"][0]
+    browser_name = "__Host-tokencraft-shared-browser-" + sha256(state.encode()).hexdigest()[:24]
+    browser = fixture_cookie(headers, browser_name).split(";", 1)[0]
     _, callback = call("/v1/auth/craft/callback?" + urlencode({"code": "synthetic-code", "state": state}),
                        303, headers={"Cookie": browser})
     provision = fixture_cookie(callback, "__Host-tokencraft-shared-provision").split(";", 1)[0]
