@@ -327,8 +327,8 @@ jobs:
           npm --prefix frontend ci --ignore-scripts
           npm --prefix frontend run build
           node scripts/console_security_headers.mjs --cloudflare > frontend/dist/_headers
-          node deploy/cloudflare/production-config.mjs "$GATEWAY_IMAGE" "$RELEASE_REVISION" \
-            "$TOKENCRAFT_GATEWAY_SOURCE_REVISION" > "$RUNNER_TEMP/wrangler.json"
+          node deploy/cloudflare/production-config.mjs "$RUNNER_TEMP/wrangler.json" \
+            "$GATEWAY_IMAGE" "$RELEASE_REVISION" "$TOKENCRAFT_GATEWAY_SOURCE_REVISION"
           npx --yes "wrangler@$WRANGLER_VERSION" deploy --config "$RUNNER_TEMP/wrangler.json" \
             --containers-rollout "$CONTAINERS_ROLLOUT" --dry-run
       - name: Verify the rehearsed Craft Auth release in staging

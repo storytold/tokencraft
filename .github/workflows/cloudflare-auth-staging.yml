@@ -83,7 +83,7 @@ jobs:
           npm --prefix frontend ci --ignore-scripts
           npm --prefix frontend run build
           node scripts/console_security_headers.mjs --cloudflare --noindex > frontend/dist/_headers
-          node deploy/cloudflare/production-config.mjs --staging "$gateway_image" "$GITHUB_SHA" > "$RUNNER_TEMP/staging-wrangler.json"
+          node deploy/cloudflare/production-config.mjs --staging "$RUNNER_TEMP/staging-wrangler.json" "$gateway_image" "$GITHUB_SHA"
           npx --yes "wrangler@$WRANGLER_VERSION" deploy --config "$RUNNER_TEMP/staging-wrangler.json" \
             --dry-run --outdir "$RUNNER_TEMP/staging-worker-bundle"
       - name: Deploy the auth staging Worker

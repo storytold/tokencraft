@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gatewayRoutes } from "./production-routes.mjs";
 import { stagesStripeCheckout } from "./gateway-runtime.mjs";
@@ -170,7 +170,9 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const args = process.argv.slice(2);
   const staging = args[0] === "--staging";
-  const [image, revision, gatewayRevision] = staging ? args.slice(1) : args;
+  const [outputPath, image, revision, gatewayRevision] = staging ? args.slice(1) : args;
+  if (!outputPath) throw new Error("Pass the Wrangler configuration output path");
   const release = JSON.parse(readFileSync(new URL("release.json", assets), "utf8"));
-  console.log(JSON.stringify(renderHostedConfig({ image, revision, gatewayRevision, staging }, process.env, release), null, 2));
+  const config = renderHostedConfig({ image, revision, gatewayRevision, staging }, process.env, release);
+  writeFileSync(outputPath, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
 }
