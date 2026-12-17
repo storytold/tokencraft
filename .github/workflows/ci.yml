@@ -48,7 +48,7 @@ jobs:
       - name: Verify the console and gateway release check
         run: |
           python3 -B -m unittest discover -s scripts -p test_smoke_hosted_console.py
-          node --test deploy/cloudflare/{cutover-evidence,gateway-runtime,production-profile,production-release}.test.mjs
+          node --test deploy/cloudflare/{gateway-runtime,production-config,production-profile,production-release}.test.mjs
       - name: Install Rust and verify PostgreSQL tools
         run: |
           rustup show

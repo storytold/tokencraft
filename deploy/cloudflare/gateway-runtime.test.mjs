@@ -134,6 +134,14 @@ test("Craft Auth fails closed without the private binding and keeps identity inp
   assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, "http://tokencraft-craft-auth.invalid");
   assert.equal(Object.hasOwn(processEnv, "TOKENCRAFT_CRAFT_IDENTITY_SECRET"), false);
   assert.equal(Object.hasOwn(processEnv, "TOKENCRAFT_CRAFT_IDENTITY_SERVICE"), false);
+  const legacyOnly = Object.fromEntries(Object.entries(runtime).filter(([name]) => !name.startsWith("TOKENCRAFT_CRAFT_IDENTITY_")));
+  Object.assign(legacyOnly, {
+    TOKENCRAFT_ARTCRAFT_ISSUER: "https://old.example.test/realms/legacy",
+    TOKENCRAFT_ARTCRAFT_CLIENT_ID: "unused-legacy-client",
+    TOKENCRAFT_ARTCRAFT_CLIENT_SECRET: "unused-fixture-secret",
+  });
+  assert.throws(() => gatewayRuntime(legacyOnly), /Craft Auth VPC binding/);
+  assert.deepEqual(gatewayRuntime({ ...legacyOnly, ...runtime }).processEnv, processEnv);
   assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_SERVICE: undefined }), /Craft Auth VPC binding/);
   assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "http://bingo.example.test" }), /exact HTTPS origin/);
 });

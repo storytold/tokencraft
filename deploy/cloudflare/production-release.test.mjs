@@ -7,7 +7,6 @@ test("reuses the active gateway for console, documentation, and release tooling"
   assert.equal(releasePlan([
     "frontend/src/App.tsx", "docs/deployment.md", ".github/workflows/cloudflare-production.yml",
     ".github/workflows/release-cutover.yml", ".github/workflows/cloudflare-auth-staging.yml",
-    "deploy/cloudflare/cutover-evidence.mjs", "deploy/cloudflare/cutover-evidence.test.mjs",
     "deploy/cloudflare/production-profile.mjs", "deploy/cloudflare/production-profile.test.mjs",
   ]), "reuse");
 });

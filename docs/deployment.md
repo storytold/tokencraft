@@ -269,19 +269,17 @@ Dispatch [Cloudflare auth staging](https://github.com/storytold/tokencraft/blob/
 
 ### ArtCraft ID in production
 
-For the first Craft Auth cutover, use the same tested revision and image for the console and gateway. Register the `tokencraft` product in Craft Auth with the existing `craft-tokencraft` ArtCraft ID client, its `client_secret_post` authentication method, and the exact production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback`. Keep the production issuer and subject stable for existing users.
+Hosted TokenCraft requires Craft Auth. Craft Auth holds the credential for the `craft-tokencraft` ArtCraft ID client, which uses `client_secret_post` and the production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback`. Keep the production issuer and subject stable for existing users.
 
 | Setting | Value |
 | --- | --- |
-| `TOKENCRAFT_CRAFT_IDENTITY_ENABLED` | Set to `true` when ready for the manual first cutover. |
 | `TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID`, `TOKENCRAFT_CRAFT_IDENTITY_ORIGIN` | Private Craft Auth HTTPS VPC service and its exact service origin. The Worker verifies the upstream TLS connection and only forwards TokenCraft identity operations. |
 | `TOKENCRAFT_CRAFT_IDENTITY_ISSUER` | `https://auth.craft.ing/realms/artcraft`. |
 | `TOKENCRAFT_CRAFT_IDENTITY_SECRET` | Encrypted Worker secret for the `tokencraft` product credential. |
-| `TOKENCRAFT_STAGING_CONSOLE_ORIGIN` | The staged console that qualified the gateway. |
 
-Apply the same additive migrations and grants. Dispatch **Cloudflare production** manually with the verified image and either `identity_rehearsal_passed` with a matching `identity_staging_run_id`, or the explicitly approved `identity_cutover_without_staging` option. Keep a compatible Craft Auth-enabled rollback image that honors existing links. The workflow checks the live gateway after publishing. Sign in with an approved account and verify that the same workspace access persists.
+Apply the identity migrations and runtime grants before deploying to a new database. The production deploy credential needs access to bind the Craft Auth VPC service. The release workflow checks that the live gateway starts a Craft Auth sign-in. For a manual account check, sign in with an approved account and verify the same workspace access. Roll back to a compatible release that supports existing Craft Auth links. [Cloudflare Workers VPC roles](https://developers.cloudflare.com/workers-vpc/reference/troubleshooting/#permission-errors)
 
-Existing users sign in again at cutover. A prior ArtCraft ID connection proves ownership through fresh sign-in with the same issuer and subject. For an older native account, use its existing password or configured provider proof and confirm the link. A matching email alone cannot claim a TokenCraft profile. Linking keeps the existing user ID, workspace memberships, and project roles. The original profile keeps its data. Revocation and account-link conflicts fail closed. Existing MCP clients whose grants predate a new link reconnect under that linked account.
+An existing ArtCraft ID connection proves ownership through fresh sign-in with the same issuer and subject. For an older native account, use its existing password or configured provider proof and confirm the link. A matching email alone cannot claim a TokenCraft profile. Linking keeps the existing user ID, workspace memberships, and project roles. The original profile keeps its data. Revocation and account-link conflicts fail closed. Existing MCP clients whose grants predate a new link reconnect under that linked account.
 
 For a self-hosted same-origin deployment that signs in directly, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` and register the same callback with the issuer. The gateway checks signed session references from an issuer that supports the ArtCraft ID session contract.
 

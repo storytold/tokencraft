@@ -11,12 +11,7 @@ function isStagingHost(url) {
   return url?.hostname.split(/[.-]/).includes("staging") ?? false;
 }
 
-export function isStagingOrigin(value) {
-  const url = typeof value === "string" ? URL.parse(value) : null;
-  return isStagingHost(url) && url.protocol === "https:" && url.origin === value && !url.port;
-}
-
-export function stagingConsole(value) {
+function stagingConsole(value) {
   const url = URL.parse(value ?? "");
   if (!isStagingHost(url) || url.protocol !== "https:" || url.username || url.password ||
       url.port || url.pathname !== "/" || url.search || url.hash) {
@@ -55,18 +50,17 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
     throw new Error("Build the same-origin hosted console from the gateway revision");
   }
 
-  const brokered = staging || env.TOKENCRAFT_CRAFT_IDENTITY_ENABLED === "true";
-  const privateUrl = brokered ? URL.parse(identityOrigin ?? "") : null;
-  const issuer = brokered ? URL.parse(identityIssuer ?? "") : null;
-  if (brokered && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(identityService ?? "")) {
+  const privateUrl = URL.parse(identityOrigin ?? "");
+  const issuer = URL.parse(identityIssuer ?? "");
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(identityService ?? "")) {
     throw new Error("Set TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID to the Craft Auth HTTPS VPC Service ID");
   }
-  if (brokered && (![privateUrl, issuer].every((url) =>
+  if (![privateUrl, issuer].every((url) =>
     url?.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash
-  ) || privateUrl.pathname !== "/" || !/^\/realms\/[^/]+$/.test(issuer.pathname))) {
+  ) || privateUrl.pathname !== "/" || !/^\/realms\/[^/]+$/.test(issuer.pathname)) {
     throw new Error("Set the private Craft Auth HTTPS origin and full public ArtCraft ID issuer");
   }
-  const portal = brokered && artcraftPortal ? new URL(artcraftPortal) : undefined;
+  const portal = artcraftPortal ? new URL(artcraftPortal) : undefined;
   if (portal && (portal.protocol !== "https:" || portal.username || portal.password || portal.search ||
       portal.hash || portal.pathname !== "/auth/craft")) {
     throw new Error("Set the exact HTTPS ArtCraft account migration portal URL");
@@ -79,8 +73,8 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
         new Set(origins.map((url) => url.hostname)).size !== origins.length) {
       throw new Error("Use distinct staging hostnames for TokenCraft, ArtCraft ID and the private Craft Auth service");
     }
-  } else if (brokered && (issuer.href !== "https://auth.craft.ing/realms/artcraft" ||
-      [issuer, privateUrl, portal].some(isStagingHost))) {
+  } else if (issuer.href !== "https://auth.craft.ing/realms/artcraft" ||
+      [issuer, privateUrl, portal].some(isStagingHost)) {
     throw new Error("Use production identity endpoints for a production Worker");
   }
 
@@ -125,24 +119,19 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
       TOKENCRAFT_PROVIDER_CATALOG: catalog,
       TOKENCRAFT_ARTCRAFT_INFERENCE: artcraft ? "true" : undefined,
       TOKENCRAFT_STRIPE_CHECKOUT: stripe ? "paused" : undefined,
-      ...(brokered ? {
-        TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: privateUrl.origin,
-        TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer.href,
-        TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: identityService,
-        TOKENCRAFT_ARTCRAFT_PORTAL_URL: portal?.href,
-      } : {
-        TOKENCRAFT_ARTCRAFT_ISSUER: "https://auth.craft.ing/realms/artcraft",
-        TOKENCRAFT_ARTCRAFT_CLIENT_ID: "craft-tokencraft",
-      }),
+      TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: privateUrl.origin,
+      TOKENCRAFT_CRAFT_IDENTITY_ISSUER: issuer.href,
+      TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: identityService,
+      TOKENCRAFT_ARTCRAFT_PORTAL_URL: portal?.href,
       TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: disableByokAndWorkflows ? "true" : undefined,
       TOKENCRAFT_MCP_CLIENTS: JSON.stringify(mcpClients),
       TOKENCRAFT_STORAGE_CRAFT_ORIGIN: env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN || undefined,
       TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID: walletServiceId ?? "",
     },
-    ...((brokered || walletServiceId) && { vpc_services: [
-      ...(brokered ? [{ binding: "TOKENCRAFT_CRAFT_IDENTITY_SERVICE", service_id: identityService }] : []),
+    vpc_services: [
+      { binding: "TOKENCRAFT_CRAFT_IDENTITY_SERVICE", service_id: identityService },
       ...(walletServiceId ? [{ binding: "CRAFT_WALLET", service_id: walletServiceId }] : []),
-    ] }),
+    ],
     triggers: { crons: busyGateway ? ["* * * * *"] : [] },
     ...((busyGateway || staging) && { observability: { enabled: true, logs: { invocation_logs: false } } }),
     assets: {

@@ -125,8 +125,6 @@ export function gatewayRuntime(env) {
     throw new Error("Craft Wallet read-only billing requires the private binding and app key");
   }
   const staging = env.TOKENCRAFT_CLOUDFLARE_PROFILE === "staging";
-  const brokered = staging || Boolean(env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN ||
-    env.TOKENCRAFT_CRAFT_IDENTITY_ISSUER || env.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID);
   if (!DATABASE_URL || !SESSION_SECRET || !TOKENCRAFT_DEMO_PAYLOAD_KEY || !CONSOLE_ORIGIN) {
     throw new Error("TokenCraft gateway settings are missing");
   }
@@ -167,11 +165,7 @@ export function gatewayRuntime(env) {
         TOKENCRAFT_CRAFT_WALLET_KEY: env.TOKENCRAFT_CRAFT_WALLET_KEY,
         TOKENCRAFT_CRAFT_WALLET_READ_ONLY: "true",
       }),
-      ...(brokered ? identityRuntime(env) : env.TOKENCRAFT_ARTCRAFT_CLIENT_SECRET ? {
-        TOKENCRAFT_ARTCRAFT_ISSUER: env.TOKENCRAFT_ARTCRAFT_ISSUER,
-        TOKENCRAFT_ARTCRAFT_CLIENT_ID: env.TOKENCRAFT_ARTCRAFT_CLIENT_ID,
-        TOKENCRAFT_ARTCRAFT_CLIENT_SECRET: env.TOKENCRAFT_ARTCRAFT_CLIENT_SECRET,
-      } : {}),
+      ...identityRuntime(env),
       ...(env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS === "true" && {
         TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: "true",
       }),
@@ -205,7 +199,7 @@ async function nameForRuntime(env) {
   const identity = encoder.encode(JSON.stringify([
     "tokencraft/cloudflare-gateway/v1", env.SOURCE_REVISION, env.TOKENCRAFT_GATEWAY_IMAGE,
     env.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID, env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, runtime,
-    ...(runtime.processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN ? [env.TOKENCRAFT_CRAFT_IDENTITY_SECRET] : []),
+    env.TOKENCRAFT_CRAFT_IDENTITY_SECRET,
   ]));
   const signature = await crypto.subtle.sign("HMAC", key, identity);
   const digest = Array.from(new Uint8Array(signature, 0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");

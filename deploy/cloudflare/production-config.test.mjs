@@ -75,7 +75,7 @@ test("auth staging rejects mismatched deployment and product inputs", () => {
     /same-origin hosted console/);
 });
 
-test("auth staging rejects live integration settings and production rejects staging identity endpoints", () => {
+test("auth staging rejects live integration settings", () => {
   for (const overrides of [
     { TOKENCRAFT_PROVIDER_PILOT: "true" },
     { TOKENCRAFT_ARTCRAFT_INFERENCE: "true" },
@@ -86,21 +86,33 @@ test("auth staging rejects live integration settings and production rejects stag
   ]) {
     assert.throws(() => renderHostedConfig(stage, { ...staging, ...overrides }, release), /auth staging/);
   }
+});
+
+test("production requires Craft Auth and ignores direct issuer settings", () => {
   const production = { image, revision };
-  const direct = renderHostedConfig(production, staging, release);
-  assert.equal(direct.vars.TOKENCRAFT_ARTCRAFT_CLIENT_ID, "craft-tokencraft");
-  assert.equal(direct.vars.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, undefined);
-  const enabled = { ...staging, TOKENCRAFT_CRAFT_IDENTITY_ENABLED: "true" };
-  assert.throws(() => renderHostedConfig(production, enabled, release), /production identity endpoints/);
-  const config = renderHostedConfig(production, {
-    ...enabled,
+  const bindings = {
+    ...staging,
     TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.bingo.svc.cluster.local:8443",
     TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth.craft.ing/realms/artcraft",
     TOKENCRAFT_ARTCRAFT_PORTAL_URL: "https://app.getartcraft.com/auth/craft",
+  };
+  assert.throws(() => renderHostedConfig(production, staging, release), /production identity endpoints/);
+  for (const name of ["TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID", "TOKENCRAFT_CRAFT_IDENTITY_ORIGIN", "TOKENCRAFT_CRAFT_IDENTITY_ISSUER"]) {
+    assert.throws(() => renderHostedConfig(production, { ...bindings, [name]: undefined }, release), /Craft Auth/);
+  }
+  const config = renderHostedConfig(production, {
+    ...bindings,
+    TOKENCRAFT_ARTCRAFT_CLIENT_ID: "unused-legacy-client",
+    TOKENCRAFT_ARTCRAFT_ISSUER: "https://old.example.test/realms/legacy",
   }, release);
   assert.equal(config.name, "tokencraft-console");
   assert.equal(config.vars.CONSOLE_ORIGIN, "https://tokencraft-console.brandon-396.workers.dev");
   assert.equal(config.vars.TOKENCRAFT_CLOUDFLARE_PROFILE, undefined);
   assert.equal(config.vars.TOKENCRAFT_ARTCRAFT_CLIENT_ID, undefined);
+  assert.equal(config.vars.TOKENCRAFT_ARTCRAFT_ISSUER, undefined);
   assert.equal(config.vars.TOKENCRAFT_CRAFT_IDENTITY_ISSUER, "https://auth.craft.ing/realms/artcraft");
+  assert.deepEqual(config.vpc_services, [{
+    binding: "TOKENCRAFT_CRAFT_IDENTITY_SERVICE",
+    service_id: bindings.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID,
+  }]);
 });
