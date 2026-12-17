@@ -570,7 +570,7 @@ mod tests {
   fn rejects_missing_certificates_and_plaintext_origins_when_a_private_ca_is_configured() {
     let configure = |api, ca| {
       CraftIdentity::new_with_ca(api, "https://auth-staging.example/realms/craft-staging",
-        new_handle(), "https://tokencraft-staging.example", "fixture-session-secret", true, Some(ca))
+        Some(new_handle()), "https://tokencraft-staging.example", "fixture-session-secret", true, Some(ca))
     };
     let error = configure("https://bingo-staging.example", b"").err().expect("empty bundle");
     assert!(error.to_string().contains("must contain a certificate"));
