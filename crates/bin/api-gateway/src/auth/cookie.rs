@@ -26,14 +26,18 @@ pub(crate) enum SessionCookie<'a> {
 
 /// Read the single session cookie across all Cookie fields.
 pub(crate) fn session_cookie(headers: &HeaderMap) -> SessionCookie<'_> {
+  read_cookie(headers, COOKIE_NAME)
+}
+
+pub(crate) fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> SessionCookie<'a> {
   let mut session = None;
   for header in headers.get_all(axum::http::header::COOKIE).iter() {
     let Ok(header) = header.to_str() else {
       return SessionCookie::Invalid;
     };
     for pair in header.split(';') {
-      if let Some((name, value)) = pair.trim().split_once('=') {
-        if name == COOKIE_NAME && (value.is_empty() || session.replace(value).is_some()) {
+      if let Some((key, value)) = pair.trim().split_once('=') {
+        if key == name && (value.is_empty() || session.replace(value).is_some()) {
           return SessionCookie::Invalid;
         }
       }

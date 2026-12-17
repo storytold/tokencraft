@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { gatewayName, gatewayRuntime, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
+import { forwardCraftAuth, gatewayName, gatewayRuntime, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
 
 const runtime = {
   CONSOLE_ORIGIN: "https://console.example.test",
@@ -13,9 +13,11 @@ const runtime = {
   TOKENCRAFT_ARTCRAFT_INFERENCE: "true",
   TOKENCRAFT_PROVIDER_CREDENTIAL_KEY: "fixture-vault-key",
   FAL_KEY: "fixture-fal-key",
-  TOKENCRAFT_ARTCRAFT_ISSUER: "https://identity.example.test/realms/example",
-  TOKENCRAFT_ARTCRAFT_CLIENT_ID: "fixture-client",
-  TOKENCRAFT_ARTCRAFT_CLIENT_SECRET: "fixture-identity-secret",
+  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.example.test",
+  TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://identity.example.test/realms/example",
+  TOKENCRAFT_CRAFT_IDENTITY_SECRET: "s".repeat(43),
+  TOKENCRAFT_CRAFT_IDENTITY_SERVICE: { fetch() {} },
+  TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: "00000000-0000-0000-0000-000000000001",
 };
 
 test("a console-only release uses the same gateway name with inference enabled", async () => {
@@ -28,8 +30,10 @@ test("a console-only release uses the same gateway name with inference enabled",
 
 test("changes to shipped runtime inputs select a fresh gateway", async () => {
   const existing = await gatewayName(runtime);
-  for (const key of Object.keys(runtime)) {
-    assert.notEqual(await gatewayName({ ...runtime, [key]: `${runtime[key]}-changed` }), existing, key);
+  for (const [key, value] of Object.entries(runtime)) {
+    if (key === "TOKENCRAFT_CRAFT_IDENTITY_SERVICE") continue;
+    const changed = key === "TOKENCRAFT_CRAFT_IDENTITY_SECRET" ? "t".repeat(43) : `${value}-changed`;
+    assert.notEqual(await gatewayName({ ...runtime, [key]: changed }), existing, key);
   }
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_PROVIDER_CATALOG: undefined }), existing);
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_ARTCRAFT_INFERENCE: undefined }), existing);
@@ -123,4 +127,37 @@ test("the Wallet VPC binding enables billing reads without hosted checkout", asy
   assert.notEqual(await gatewayName(enabled), await gatewayName({
     ...enabled, TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID: "replacement",
   }));
+});
+
+test("Craft Auth fails closed without the private binding and keeps identity inputs out of unrelated variables", () => {
+  const { processEnv } = gatewayRuntime(runtime);
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, runtime.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN);
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_SECRET, runtime.TOKENCRAFT_CRAFT_IDENTITY_SECRET);
+  assert.equal(Object.hasOwn(processEnv, "TOKENCRAFT_CRAFT_IDENTITY_SERVICE"), false);
+  assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_SERVICE: undefined }), /Craft Auth VPC binding/);
+  assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "http://bingo.example.test" }), /exact HTTPS origin/);
+});
+
+test("Craft Auth egress forwards a scoped session check to the configured private port", async () => {
+  const env = {
+    ...runtime,
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.example.test:8443",
+    TOKENCRAFT_CRAFT_IDENTITY_SERVICE: {
+      async fetch(target, options) {
+        assert.equal(target.href, "https://bingo.example.test:8443/v1/products/tokencraft/sessions/check");
+        assert.equal(options.redirect, "error");
+        assert.equal(options.cache, "no-store");
+        assert.equal(options.headers.Authorization, "Bearer fixture");
+        assert.deepEqual(await new Response(options.body).json(), { session: "fixture" });
+        return Response.json({ localAccountId: "fixture" });
+      },
+    },
+  };
+  assert.equal(gatewayRuntime(env).processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, "https://bingo.example.test");
+  const check = new Request("https://bingo.example.test/v1/products/tokencraft/sessions/check", {
+    method: "POST", body: JSON.stringify({ session: "fixture" }), headers: { Authorization: "Bearer fixture" },
+  });
+  assert.equal((await forwardCraftAuth(env, check)).status, 200);
+  const unrelated = new Request("https://bingo.example.test/v1/products/craft-hub/sessions/check", { method: "POST" });
+  assert.equal((await forwardCraftAuth(env, unrelated)).status, 403);
 });

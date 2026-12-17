@@ -63,6 +63,9 @@ class ConsoleFixture(BaseHTTPRequestHandler):
             status, content_type, data = self.server.console_assets[route]
             headers["Content-Encoding"] = "gzip"
             data = compress(data)
+        elif route == "/v1/auth/craft" and self.server.bingo_availability is not None:
+            headers = self.server.bingo_headers.copy()
+            data = json.dumps(self.server.bingo_availability).encode()
         elif route in {"/v1/rate-limits", "/v1/auth/me"}:
             status = 401
             headers = {"Cache-Control": "private, no-store"}
@@ -92,13 +95,16 @@ def release_gate(console_ready, gateway_ready, revision=REVISION, *, console_ses
                  console_route_revisions=None, console_html=CONSOLE_HTML, console_type="text/html; charset=utf-8",
                  release_headers=None, asset_responses=None, asset_digests=None, build_manifest=None,
                  separate_api=False, cross_origin_allowed=True, stamped_api_origin=None,
-                 static_preview=False, preview_headers=None, gateway_revision=None):
+                 static_preview=False, preview_headers=None, gateway_revision=None,
+                 require_bingo=False, bingo_availability=None, bingo_headers=None):
     with ExitStack() as stack:
         servers = []
         for responses in (console_ready, gateway_ready):
             server = stack.enter_context(serve(ThreadingHTTPServer(("127.0.0.1", 0), ConsoleFixture)))
             server.ready_calls = 0
             server.ready_responses = responses
+            server.bingo_availability = bingo_availability
+            server.bingo_headers = {"Cache-Control": "no-store"} if bingo_headers is None else bingo_headers
             server.session_age = console_session_age if not servers else None
             server.route_revisions = (console_route_revisions or {}) if not servers else {}
             server.gateway_origin = bool(servers)
@@ -117,6 +123,8 @@ def release_gate(console_ready, gateway_ready, revision=REVISION, *, console_ses
         manifest = {"source_revision": REVISION, "index_sha256": sha256(CONSOLE_HTML).hexdigest(),
                     "assets_sha256": servers[0].console_digests}
         args = ["bash", str(ROOT / "scripts/smoke_hosted_console.sh")]
+        if require_bingo:
+            args.append("--require-craft-auth")
         if separate_api:
             args.append("--separate-api")
             manifest["api_origin"] = stamped_api_origin or origins[1]
@@ -148,6 +156,32 @@ def release_gate(console_ready, gateway_ready, revision=REVISION, *, console_ses
 
 class HostedConsoleReadinessTest(unittest.TestCase):
     fresh = {"TokenCraft-Source-Revision": REVISION, "Cache-Control": "no-store"}
+
+    def test_bingo_gate_requires_a_fresh_response_with_legacy_sign_in_disabled(self):
+        cases = [
+            ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store"}, 0),
+            ({"enabled": True, "legacy_sign_in": False},
+             {"Cache-Control": "no-store", "CF-Cache-Status": "DYNAMIC", "CDN-Cache-Control": "no-store"}, 0),
+            ({"enabled": True}, {"Cache-Control": "no-store"}, 1),
+            ({"enabled": True, "legacy_sign_in": True}, {"Cache-Control": "no-store"}, 1),
+            ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store", "Age": "10"}, 1),
+            ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store", "Age": "0"}, 1),
+            ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store", "CF-Cache-Status": "HIT"}, 1),
+            ({"enabled": True, "legacy_sign_in": False},
+             {"Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "public, max-age=60"}, 1),
+            ({"enabled": True, "legacy_sign_in": False},
+             {"Cache-Control": "no-store", "CDN-Cache-Control": 'private="header, no-store, header"'}, 1),
+            ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": 'private="header, no-store, header"'}, 1),
+        ]
+        for availability, headers, expected in cases:
+            with self.subTest(availability=availability, headers=headers):
+                observed, _ = release_gate([(True, self.fresh)], [(True, self.fresh)], require_bingo=True,
+                                           bingo_availability=availability, bingo_headers=headers)
+                self.assertEqual(observed.returncode, expected, observed.stdout + observed.stderr)
+                if expected:
+                    self.assertIn("must report fresh Craft Auth sign-in", observed.stderr)
+                else:
+                    self.assertIn("PASS gateway /v1/auth/craft and Craft Auth sign-in", observed.stdout)
 
     def test_static_preview_verifies_navigation_without_calling_the_gateway(self):
         headers = {"Content-Security-Policy": "default-src 'none'", "X-Robots-Tag": "noindex"}

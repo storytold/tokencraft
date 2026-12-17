@@ -7,8 +7,8 @@ export function useArtcraftAvailability(check = true) {
   useEffect(() => {
     if (!check || !gatewayEnabled) return;
     const controller = new AbortController();
-    void api.artcraftAvailability(controller.signal)
-      .then((status) => setEnabled(status.enabled === true))
+    void api.craftAvailability(controller.signal)
+      .then((status) => setEnabled(status.direct === true))
       .catch(() => {});
     return () => controller.abort();
   }, [check]);

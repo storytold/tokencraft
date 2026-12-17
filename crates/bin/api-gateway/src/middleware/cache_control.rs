@@ -16,6 +16,7 @@ pub(crate) async fn apply(mut response: Response) -> Response {
     let headers = response.headers_mut();
     // Keep a competing CDN directive from overriding the selected policy.
     for name in [
+        "cloudflare-cdn-cache-control",
         "cdn-cache-control",
         "vercel-cdn-cache-control",
         "surrogate-control",
@@ -36,6 +37,7 @@ mod tests {
         let response = (
             [
                 (CACHE_CONTROL.as_str(), "public, max-age=60"),
+                ("cloudflare-cdn-cache-control", "max-age=60"),
                 ("cdn-cache-control", "max-age=60"),
                 ("vercel-cdn-cache-control", "max-age=60"),
                 ("surrogate-control", "max-age=60"),
@@ -49,6 +51,7 @@ mod tests {
         assert_eq!(headers[CACHE_CONTROL], "private, no-store");
         assert_eq!(headers[ETAG], "\"stable\"");
         for name in [
+            "cloudflare-cdn-cache-control",
             "cdn-cache-control",
             "vercel-cdn-cache-control",
             "surrogate-control",

@@ -178,7 +178,10 @@ pub(super) async fn submit(
         }
     }
     let code = oauth::generate_token();
-    gateway_mcp::create_grant(&state.pool, NewGrant {
+    let mut tx = state.pool.begin().await?;
+    // Cutover retires the native session and records the link under the same user lock.
+    auth.lock_live_identity(&mut tx).await?;
+    gateway_mcp::create_grant(&mut *tx, NewGrant {
         id: &GatewayMcpGrantId::generate(),
         user: &auth.user.id,
         session_version: auth.user.session_version,
@@ -192,6 +195,7 @@ pub(super) async fn submit(
         challenge: &request.code_challenge,
         code_hash: &sha256_hex(&code),
     }).await?;
+    tx.commit().await?;
     Ok(request.redirect(&settings, "code", &code)?.into_response())
 }
 

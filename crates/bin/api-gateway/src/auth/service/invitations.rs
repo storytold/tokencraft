@@ -120,14 +120,37 @@ pub async fn create_invitation(
 
 /// Resolve an invitation from its code or magic-link token, for the join page.
 pub async fn resolve_invitation(pool: &db::PgPool, code_or_token: &str) -> ApiResult<Invitation> {
+  let invitation = lookup_invitation(pool, code_or_token).await?;
+  ensure_invitation_open(&invitation)?;
+  Ok(invitation)
+}
+
+/// A used invitation can start sign-in so its recipient can recover an interrupted join.
+pub(crate) async fn resolve_invitation_for_sign_in(pool: &db::PgPool, code_or_token: &str) -> ApiResult<Invitation> {
+  let invitation = lookup_invitation(pool, code_or_token).await?;
+  if invitation.accepted_by_user_id.is_none() || invitation.revoked_at.is_some() {
+    ensure_invitation_open(&invitation)?;
+  }
+  Ok(invitation)
+}
+
+async fn lookup_invitation(pool: &db::PgPool, code_or_token: &str) -> ApiResult<Invitation> {
   // Try the short code first, then the token (hashed).
   let by_code = invitations::find_invitation_by_code(pool, code_or_token).await?;
-  let inv = match by_code {
-    Some(i) => i,
+  match by_code {
+    Some(invitation) => Ok(invitation),
     None => invitations::find_invitation_by_token_hash(pool, &sha256_hex(code_or_token))
       .await?
-      .ok_or_else(|| ApiError::NotFound("invitation not found".into()))?,
-  };
+      .ok_or_else(|| ApiError::NotFound("invitation not found".into())),
+  }
+}
+
+pub(crate) async fn resolve_invitation_code(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  code: &str,
+) -> ApiResult<Invitation> {
+  let inv = invitations::find_invitation_by_code(&mut **tx, code).await?
+    .ok_or_else(|| ApiError::NotFound("invitation not found".into()))?;
   ensure_invitation_open(&inv)?;
   Ok(inv)
 }

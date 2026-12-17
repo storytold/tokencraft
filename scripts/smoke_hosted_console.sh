@@ -3,6 +3,11 @@ set -euo pipefail
 
 separate_api=0
 static_preview=0
+require_craft_auth=0
+if [[ ${1:-} == --require-craft-auth || ${1:-} == --require-bingo ]]; then
+  require_craft_auth=1
+  shift
+fi
 if [[ ${1:-} == --separate-api ]]; then
   separate_api=1
   shift
@@ -12,9 +17,13 @@ elif [[ ${1:-} == --static-preview && $# == 4 ]]; then
 fi
 if (( $# < 2 || $# > 4 )) || [[ ${1:-} == --* ]]; then
   cat >&2 <<'USAGE'
-Usage: bash scripts/smoke_hosted_console.sh [--separate-api] CONSOLE_ORIGIN GATEWAY_ORIGIN [SOURCE_REVISION [BUILD_MANIFEST]]
+Usage: bash scripts/smoke_hosted_console.sh [--require-craft-auth] [--separate-api] CONSOLE_ORIGIN GATEWAY_ORIGIN [SOURCE_REVISION [BUILD_MANIFEST]]
        bash scripts/smoke_hosted_console.sh --static-preview CONSOLE_ORIGIN SOURCE_REVISION BUILD_MANIFEST
 USAGE
+  exit 2
+fi
+if (( require_craft_auth && static_preview )); then
+  echo "--require-craft-auth needs a live gateway, not a static preview." >&2
   exit 2
 fi
 if (( separate_api && $# != 4 )); then
@@ -103,14 +112,19 @@ check_headers() {
       sub(/[ \t\r]+$/, "", line)
       return line
     }
+    function cache_policy_value(line, value) {
+      value = tolower(header_value(line))
+      gsub(/"([^"\\]|\\.)*"/, "\"\"", value)
+      return value
+    }
     /^HTTP\// {
       status = ($2 + 0 == expected_status)
       policies = private = no_store = stamps = matching_stamp = ages = acceptable_age = 0
-      content_types = matching_type = 0
+      content_types = matching_type = cached = storable_cdn_policy = 0
     }
     tolower($0) ~ /^cache-control:/ {
       policies++
-      count = split(tolower(header_value($0)), directives, ",")
+      count = split(cache_policy_value($0), directives, ",")
       for (i = 1; i <= count; i++) {
         gsub(/^[ \t]+|[ \t]+$/, "", directives[i])
         if (directives[i] == "private") private = 1
@@ -126,6 +140,13 @@ check_headers() {
       value = header_value($0)
       acceptable_age = (value ~ /^0+$/ || (expected_policy == "static-no-store" && value ~ /^[0-9]+$/))
     }
+    tolower($0) ~ /^cf-cache-status:/ {
+      if (tolower(header_value($0)) !~ /^(dynamic|bypass|none(\/unknown)?)$/) cached = 1
+    }
+    tolower($0) ~ /^(cloudflare-cdn-cache-control|cdn-cache-control|surrogate-control|vercel-cdn-cache-control):/ {
+      value = cache_policy_value($0)
+      if (value !~ /(^|,)[[:space:]]*no-store[[:space:]]*(,|$)/) storable_cdn_policy = 1
+    }
     tolower($0) ~ /^content-type:/ {
       content_types++
       value = tolower(header_value($0))
@@ -139,6 +160,7 @@ check_headers() {
         valid = valid && policies == 1 && no_store && (ages == 0 || (ages == 1 && acceptable_age))
       }
       if (expected_policy == "private") valid = valid && private
+      if (expected_policy == "auth-no-store") valid = valid && !cached && !ages && !storable_cdn_policy
       if (expected_type != "") valid = valid && content_types == 1 && matching_type
       exit !valid
     }
@@ -164,6 +186,17 @@ check_session_cache_policy() {
     return 1
   fi
   printf 'PASS %s session cache policy\n' "$target"
+}
+
+check_craft_auth_sign_in() {
+  local origin=$1 target=$2
+  if ! request application/json --fail --output "$probe_body" --dump-header "$probe_headers" -- "$origin/v1/auth/craft" ||
+    ! check_headers 200 "$gateway_revision" auth-no-store application/json <"$probe_headers" ||
+    ! jq -es 'length == 1 and .[0].enabled == true and .[0].legacy_sign_in == false' "$probe_body" >/dev/null; then
+    printf 'FAIL %s /v1/auth/craft must report fresh Craft Auth sign-in with legacy sign-in disabled\n' "$target" >&2
+    return 1
+  fi
+  printf 'PASS %s /v1/auth/craft and Craft Auth sign-in\n' "$target"
 }
 
 check_separate_origin() {
@@ -340,5 +373,11 @@ if [[ -n "$revision" ]]; then
   check_session_cache_policy "$gateway" gateway || result=1
   if (( ! separate_api )); then check_session_cache_policy "$console" console || result=1; fi
   check_console_release || result=1
+fi
+if (( require_craft_auth )); then
+  check_craft_auth_sign_in "$gateway" gateway || result=1
+  if (( ! separate_api )) && [[ "$console" != "$gateway" ]]; then
+    check_craft_auth_sign_in "$console" console || result=1
+  fi
 fi
 exit "$result"

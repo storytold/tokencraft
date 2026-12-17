@@ -55,6 +55,7 @@ BEGIN
           AND c.relname NOT IN ('gateway_credit_accounts', 'gateway_credit_holds', 'gateway_credit_postings',
                                 'gateway_credit_admission_control', 'gateway_craft_wallet_jobs')
           AND c.relname NOT LIKE 'gateway_checkout_%'
+          AND c.relname NOT LIKE 'craft_identity_%'
     LOOP
         CASE relation.relkind
             WHEN 'S' THEN
@@ -141,6 +142,38 @@ BEGIN
         EXECUTE format('GRANT SELECT, INSERT ON public.gateway_craft_wallet_jobs TO %I', runtime_name);
         EXECUTE format('GRANT UPDATE (state, updated_at, retry_after, lease)
                         ON public.gateway_craft_wallet_jobs TO %I', runtime_name);
+    END IF;
+
+    FOREACH metadata_name IN ARRAY ARRAY['craft_identity_accounts', 'craft_identity_sessions',
+                                         'craft_identity_browser_flows', 'craft_identity_confirms',
+                                         'craft_identity_github_proofs', 'craft_identity_provider_proofs',
+                                         'craft_identity_provision_attempts', 'craft_identity_provisioned',
+                                         'craft_identity_provision_cancellations']
+    LOOP
+        metadata := to_regclass(format('public.%I', metadata_name));
+        CONTINUE WHEN metadata IS NULL;
+        IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = metadata AND relowner = migration_owner) THEN
+            RAISE EXCEPTION 'The migration role must own public.%', metadata_name;
+        END IF;
+        EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, %I', metadata_name, runtime_name);
+    END LOOP;
+
+    IF to_regclass('public.craft_identity_accounts') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT ON public.craft_identity_accounts TO %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE (session_version) ON public.craft_identity_sessions TO %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_browser_flows,
+                       public.craft_identity_confirms TO %I', runtime_name);
+    END IF;
+    IF to_regclass('public.craft_identity_github_proofs') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_github_proofs TO %I', runtime_name);
+    END IF;
+    IF to_regclass('public.craft_identity_provider_proofs') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_provider_proofs TO %I', runtime_name);
+    END IF;
+    IF to_regclass('public.craft_identity_provision_attempts') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT ON public.craft_identity_provision_attempts,
+                       public.craft_identity_provisioned TO %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_provision_cancellations TO %I', runtime_name);
     END IF;
 
     IF to_regclass('public.gateway_credit_accounts') IS NOT NULL THEN

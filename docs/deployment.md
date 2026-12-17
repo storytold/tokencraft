@@ -160,7 +160,7 @@ export TOKENCRAFT_SOURCE_REVISION="$(git rev-parse HEAD)"
 export TOKENCRAFT_REQUIRE_SOURCE_REVISION=1
 VITE_TOKENCRAFT_STATIC_PREVIEW=true VITE_API_BASE_URL='' npm --prefix frontend run build
 node scripts/console_security_headers.mjs --cloudflare --noindex > frontend/dist/_headers
-npx --yes wrangler@4.170.0 deploy --config deploy/cloudflare/wrangler.preview.toml --dry-run
+npx --yes wrangler@4.172.0 deploy --config deploy/cloudflare/wrangler.preview.toml --dry-run
 ```
 
 For a manual deployment, select the intended Cloudflare account with `CLOUDFLARE_ACCOUNT_ID` and remove `--dry-run`. Use the same checkout and build manifest for the public check. On the preview, `/login` displays a status message and takes no credentials. [Workers Static Assets billing](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/) · [workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)
@@ -248,17 +248,42 @@ receipt, result and funding record. Keep the same bindings and credential key
 while draining outstanding requests. Use the [consumer BYOK rollout](consumer-provider-connections.md#funding-and-release)
 to pause new provider-account work.
 
+### Rehearse ArtCraft ID in staging
+
+Use a separate TokenCraft Worker and PostgreSQL writer, a private Craft Auth staging service, and a staging ArtCraft ID issuer. Register `tokencraft` in Craft Auth with a dedicated product credential. Register a confidential ArtCraft ID client that uses `client_secret_basic`, S256 PKCE, and the exact staging console callback `/v1/auth/craft/callback`. Keep the OIDC secret on Craft Auth. Use a distinct issuer hostname for staging. [Craft Auth onboarding](https://github.com/storytold/craft-auth/blob/main/service/README.md#provision-craft-auth)
+
+Set `TOKENCRAFT_STAGING_CONSOLE_ORIGIN` to `https://tokencraft-console-staging.<account-subdomain>.workers.dev` or an approved HTTPS staging custom domain. Configure the other inputs in the GitHub `auth-staging` environment on `main`.
+
+| Inputs | Purpose |
+| --- | --- |
+| `TOKENCRAFT_STAGING_CLOUDFLARE_ACCOUNT_ID`, `TOKENCRAFT_STAGING_CLOUDFLARE_TOKEN` | Cloudflare account and staging deployment credential. The account must contain the tested gateway image. |
+| `TOKENCRAFT_STAGING_CRAFT_AUTH_VPC_SERVICE_ID`, `TOKENCRAFT_STAGING_CRAFT_AUTH_ORIGIN`, `TOKENCRAFT_STAGING_ARTCRAFT_ID_ISSUER` | Private HTTPS VPC binding, exact Craft Auth origin, and full staging ArtCraft ID issuer URL. |
+| `TOKENCRAFT_STAGING_DATABASE_URL`, `TOKENCRAFT_STAGING_SESSION_SECRET`, `TOKENCRAFT_STAGING_DEMO_PAYLOAD_KEY`, `TOKENCRAFT_STAGING_CRAFT_AUTH_PRODUCT_SECRET` | TLS-verified staging writer and independent staging secrets. |
+| `TOKENCRAFT_STAGING_FIXTURE_USER_ID`, `TOKENCRAFT_STAGING_FIXTURE_MEMBERSHIPS` | Original synthetic TokenCraft user ID and pre-cutover JSON array of `{ "account_id": "…", "role": "…" }`. Include a workspace where the fixture has `member` access. |
+| `TOKENCRAFT_STAGING_FIXTURE_EMAIL`, `TOKENCRAFT_STAGING_FIXTURE_PASSWORD` | Secrets for the disposable ArtCraft ID that has an existing TokenCraft OIDC connection. An existing Craft Auth product link also works for repeat runs. |
+| `TOKENCRAFT_STAGING_ARTCRAFT_PORTAL_URL`, staging GitHub or Google OAuth credentials | Optional migration portal and legacy proof routes. Register `/v1/auth/craft/github/callback` or `/v1/auth/craft/google/callback` on the staging console when enabling those proofs. |
+
+Apply migrations `0210` through `0215` and the [runtime grants](../deploy/postgres/grant-runtime.sql). Preserve the bytes and versions of all shipped migrations, including Wallet migrations `0206` and `0207`. Reconcile any database that applied prototype migrations before running the cutover. Schedule [expired identity row cleanup](../deploy/postgres/purge-craft-identity.sql) on the writer.
+
+Dispatch [Cloudflare auth staging](https://github.com/storytold/tokencraft/blob/main/.github/workflows/cloudflare-auth-staging.yml) from `main` with the successful Container smoke run that published its gateway image. The workflow validates the staging config, deploys only the staging Worker, verifies the console and gateway release, then exercises the existing account using the real issuer. It checks overlapping browser starts, exact user and membership IDs and roles, a member's denied admin request, issuer revocation, and fresh sign-in. The fixture may explicitly link the original TokenCraft profile on the first run.
+
 ### ArtCraft ID in production
 
-Save the confidential ArtCraft ID client secret for `craft-tokencraft` as the Worker secret `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. The production config supplies the public issuer and client ID. Enable the authorization code flow with S256 PKCE, RS256 ID tokens, and the optional `email` scope. Register the exact redirect URI `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback` for this client. The gateway connects to the public ArtCraft realm over HTTPS.
+For the first Craft Auth cutover, use the same tested revision and image for the console and gateway. Register a brokered confidential client for `tokencraft` with `client_secret_basic` and the exact production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback`. Keep the production issuer and subject stable for existing users. A separate brokered OIDC client lets the current direct client keep its registered authentication method until the rollout.
 
-Deploy ArtCraft ID with issuer migration 0010 and the session status endpoint before releasing the TokenCraft gateway. Sessions created with `craft-tokencraft` require an active issuer session and an existing TokenCraft connection. Older TokenCraft SSO cookies require a fresh sign-in because they lack a session binding. TokenCraft gateway migration 150 supplies the temporary OIDC flow table used by the callback.
+| Setting | Value |
+| --- | --- |
+| `TOKENCRAFT_CRAFT_IDENTITY_ENABLED` | Set to `true` when ready for the manual first cutover. |
+| `TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID`, `TOKENCRAFT_CRAFT_IDENTITY_ORIGIN` | Private Craft Auth HTTPS VPC service and its exact service origin. The Worker verifies the upstream TLS connection and only forwards TokenCraft identity operations. |
+| `TOKENCRAFT_CRAFT_IDENTITY_ISSUER` | `https://auth.craft.ing/realms/artcraft`. |
+| `TOKENCRAFT_CRAFT_IDENTITY_SECRET` | Encrypted Worker secret for the `tokencraft` product credential. |
+| `TOKENCRAFT_STAGING_CONSOLE_ORIGIN` | The staged console that qualified the gateway. |
 
-The hosted console opens the shared ArtCraft ID screen for sign-in and onboarding, then returns users to the TokenCraft page they requested. ArtCraft ID can reuse an active session and shows the available providers and **Register** when sign-in is required. After a failed or cancelled handoff, the console offers a fresh sign-in, registration, and the original TokenCraft sign-in.
+Apply the same additive migrations and grants. Dispatch **Cloudflare production** manually with the verified image, `identity_rehearsal_passed`, and the successful authenticated `identity_staging_run_id` for that revision. Keep a compatible Craft Auth-enabled rollback image that honors existing links. The production release workflow requires the staging artifact and rechecks the staging console before it publishes.
 
-TokenCraft creates a personal workspace for a new, verified ArtCraft identity. If the identity’s email matches an unlinked TokenCraft account, the console opens the sign-in form for that account. Existing TokenCraft users can also open `/login?method=tokencraft` directly. Sign in with the existing account credentials and choose **User settings → Connected sign-in methods → ArtCraft ID**. The gateway resolves the identity using the issuer and subject and checks the existing TokenCraft session before linking.
+Existing users sign in again at cutover. A prior ArtCraft ID connection proves ownership through fresh sign-in with the same issuer and subject. For an older native account, use its existing password or configured provider proof and confirm the link. A matching email alone cannot claim a TokenCraft profile. Linking keeps the existing user ID, workspace memberships, and project roles. The original profile keeps its data. Revocation and account-link conflicts fail closed. Existing MCP clients whose grants predate a new link reconnect under that linked account.
 
-For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` with the issuer. The gateway checks signed session references from any configured issuer that supports the ArtCraft ID contract. The production ArtCraft ID issuer must supply a reference. Leaving all three settings unset disables the option.
+For a self-hosted same-origin deployment that signs in directly, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` and register the same callback with the issuer. The gateway checks signed session references from an issuer that supports the ArtCraft ID session contract.
 
 ### Import input assets from Storage Craft
 
@@ -316,7 +341,7 @@ npm --prefix frontend ci --ignore-scripts
 npm --prefix frontend run build
 node scripts/console_security_headers.mjs --cloudflare --api-origin "$VITE_API_BASE_URL" \
   > frontend/dist/_headers
-npx --yes wrangler@4.170.0 deploy --config deploy/cloudflare/wrangler.toml --dry-run
+npx --yes wrangler@4.172.0 deploy --config deploy/cloudflare/wrangler.toml --dry-run
 ```
 
 Remove `--dry-run` to publish the reviewed console and attach its custom domain in Cloudflare. The profile disables workers.dev and preview URLs. Use the separate API check against the staged domains before promotion.

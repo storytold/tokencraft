@@ -19,8 +19,8 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
-use api_gateway::auth::artcraft::{ArtcraftAuth, CALLBACK};
-use common::{body_json, delete, get, post, post_empty, put, session_cookie, test_state, unique_email, JWT_SECRET};
+use api_gateway::auth::artcraft::{state_digest, ArtcraftAuth, CALLBACK};
+use common::{body_json, callback_after_flow_expiry, delete, get, post, post_empty, put, session_cookie, test_state, unique_email, JWT_SECRET};
 
 const CONSOLE: &str = "http://localhost:3000";
 const CLIENT: &str = "fixture-console";
@@ -121,6 +121,7 @@ async fn exchange(
 struct Attempt {
   callback: String,
   binding: String,
+  digest: Vec<u8>,
   nonce: String,
   challenge: String,
 }
@@ -164,9 +165,11 @@ async fn start_action(app: &Router, fixture: &Fixture, link: bool, verify: bool,
   assert_eq!(params.get("max_age").map(String::as_str), (link || verify).then_some("0"));
   assert_eq!(params.get("prompt").map(String::as_str), (link || verify).then_some("login"));
   assert_eq!(params.get("kc_action").map(String::as_str), verify.then_some("VERIFY_EMAIL"));
+  let digest = state_digest(&params["state"], binding.split_once('=').unwrap().1);
   Attempt {
     callback: format!("{CALLBACK}?state={}&code=fixture-code", params["state"]),
     binding,
+    digest,
     nonce: params["nonce"].clone(),
     challenge: params["code_challenge"].clone(),
   }
@@ -277,6 +280,26 @@ async fn verified_sign_in_and_explicit_account_linking() {
   assert!(session_cookie(&cancelled).is_none());
 
   let email = unique_email();
+  let expired = start(&app, &fixture, false, None).await;
+  *fixture.grant.lock().await = Some(Grant {
+    nonce: expired.nonce.clone(),
+    challenge: expired.challenge.clone(),
+    subject: "expired".into(),
+    email: email.clone(),
+    verified: true,
+  });
+  let response = callback_after_flow_expiry(
+    &pool,
+    "UPDATE artcraft_oidc_flows SET expires_at = clock_timestamp() + interval '2 seconds' WHERE state_digest = $1",
+    "SELECT expires_at FROM artcraft_oidc_flows WHERE state_digest = $1 FOR UPDATE",
+    &expired.digest,
+    &app,
+    get(&expired.callback, Some(&expired.binding)),
+  ).await;
+  assert!(fixture.grant.lock().await.take().is_some(), "expired flow reached Keycloak");
+  assert_eq!(response.headers()[header::LOCATION], "/login?artcraft=expired");
+  assert!(session_cookie(&response).is_none());
+
   let first = start(&app, &fixture, false, None).await;
   let no_cookie = send(&app, get(&first.callback, None)).await;
   assert!(no_cookie.headers()[header::LOCATION]

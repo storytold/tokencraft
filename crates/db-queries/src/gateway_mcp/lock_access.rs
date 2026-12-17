@@ -20,6 +20,8 @@ pub async fn lock_access(
            WHERE g.id = $1 AND g.access_hash = $2 AND g.user_id = $3 AND g.account_id = $4 AND g.project_id = $5
              AND g.access_expires_at IS NOT NULL AND g.revoked_at IS NULL AND u.deleted_at IS NULL
              AND $6 = ANY(g.scopes)
+             AND NOT EXISTS (SELECT 1 FROM craft_identity_accounts link
+                             WHERE link.user_id = g.user_id AND link.linked_at >= g.created_at)
            FOR SHARE OF g, u"#,
         id.as_str(), access_hash, user.as_str(), scope.account.as_str(), scope.project.as_str(), permission,
     )
