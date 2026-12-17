@@ -32,7 +32,7 @@ export async function startArtcraftSignIn(
   const loopback = import.meta.env.DEV && destination.protocol === "http:"
     && ["localhost", "127.0.0.1", "[::1]"].includes(destination.hostname);
   if ((destination.protocol !== "https:" && !loopback) || destination.username || destination.password || destination.hash) {
-    throw new Error("The ArtCraft ID sign-in link was invalid. Try again.");
+    throw new Error("The Craft ID sign-in link was invalid. Try again.");
   }
   if (options.replace) window.location.replace(destination.href);
   else window.location.assign(destination.href);
@@ -41,14 +41,14 @@ export async function startArtcraftSignIn(
 export function artcraftNotice(status: string | null) {
   switch (status) {
     case null: return null;
-    case "connected": return "ArtCraft ID connected.";
-    case "cancelled": return "ArtCraft ID sign-in was cancelled.";
-    case "expired": return "That ArtCraft ID sign-in expired. Try again.";
-    case "verify_email": return "Verify your email in ArtCraft ID, then try again.";
-    case "email_required": return "Add an email address to your ArtCraft ID, then try again.";
-    case "link_required": return "Sign in with your existing TokenCraft method, then connect ArtCraft ID in User settings.";
-    case "already_linked": return "This ArtCraft ID is already connected to a TokenCraft account, or your account has another ArtCraft ID connected.";
-    case "failed": return "ArtCraft ID sign-in failed. Try again.";
+    case "connected": return "Craft ID connected.";
+    case "cancelled": return "Craft ID sign-in was cancelled.";
+    case "expired": return "That Craft ID sign-in expired. Try again.";
+    case "verify_email": return "Verify your email in Craft ID, then try again.";
+    case "email_required": return "Add an email address to your Craft ID, then try again.";
+    case "link_required": return "Sign in with your existing TokenCraft method, then connect Craft ID in User settings.";
+    case "already_linked": return "This Craft ID is already connected to a TokenCraft account, or your account has another Craft ID connected.";
+    case "failed": return "Craft ID sign-in failed. Try again.";
     default: return null;
   }
 }

@@ -16,9 +16,9 @@ export function EmailVerificationPrompt({ sectionRef }: { sectionRef?: Ref<HTMLE
   const status = params.get("artcraft");
   const artcraft = direct && status !== "verification_account";
   const result = notice ?? (
-    status === "verification_pending" ? { message: "Finish verifying your email in ArtCraft ID." }
+    status === "verification_pending" ? { message: "Finish verifying your email in Craft ID." }
       : status === "verification_account" ? {
-        message: "ArtCraft ID returned a different account or email. Verify this TokenCraft address directly.",
+        message: "Craft ID returned a different account or email. Verify this TokenCraft address directly.",
         error: true,
       }
       : status === "cancelled" ? { message: "Email verification was cancelled." }
@@ -57,7 +57,7 @@ export function EmailVerificationPrompt({ sectionRef }: { sectionRef?: Ref<HTMLE
           <p className="text-sm text-muted">Confirm {user.email}.</p>
         </div>
         <Button type="button" variant="outline" size="sm" onClick={send} disabled={busy}>
-          {busy ? "Starting verification…" : artcraft ? "Verify with ArtCraft ID" : "Send verification email"}
+          {busy ? "Starting verification…" : artcraft ? "Verify with Craft ID" : "Send verification email"}
         </Button>
       </div>
       {result && (

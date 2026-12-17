@@ -248,28 +248,28 @@ receipt, result and funding record. Keep the same bindings and credential key
 while draining outstanding requests. Use the [consumer BYOK rollout](consumer-provider-connections.md#funding-and-release)
 to pause new provider-account work.
 
-### Rehearse ArtCraft ID in staging
+### Rehearse Craft ID in staging
 
-Use a separate TokenCraft Worker and PostgreSQL writer, a private Craft Auth staging service, and a staging ArtCraft ID issuer. Register `tokencraft` in Craft Auth with a dedicated product credential. Register a confidential ArtCraft ID client that uses `client_secret_basic`, S256 PKCE, and the exact staging console callback `/v1/auth/craft/callback`. Keep the OIDC secret on Craft Auth. Use a distinct issuer hostname for staging. [Craft Auth onboarding](https://github.com/storytold/craft-auth/blob/main/service/README.md#provision-craft-auth)
+Use a separate TokenCraft Worker and PostgreSQL writer, a private Craft Auth staging service, and a staging Craft ID issuer. Register `tokencraft` in Craft Auth with a dedicated product credential. Register a confidential Craft ID client that uses `client_secret_basic`, S256 PKCE, and the exact staging console callback `/v1/auth/craft/callback`. Keep the OIDC secret on Craft Auth. Use a distinct issuer hostname for staging. [Craft Auth onboarding](https://github.com/storytold/craft-auth/blob/main/service/README.md#provision-craft-auth)
 
 Set `TOKENCRAFT_STAGING_CONSOLE_ORIGIN` to `https://tokencraft-console-staging.<account-subdomain>.workers.dev` or an approved HTTPS staging custom domain. Configure the other inputs in the GitHub `auth-staging` environment on `main`.
 
 | Inputs | Purpose |
 | --- | --- |
 | `TOKENCRAFT_STAGING_CLOUDFLARE_ACCOUNT_ID`, `TOKENCRAFT_STAGING_CLOUDFLARE_TOKEN` | Cloudflare account and staging deployment credential. The account must contain the tested gateway image. |
-| `TOKENCRAFT_STAGING_CRAFT_AUTH_VPC_SERVICE_ID`, `TOKENCRAFT_STAGING_CRAFT_AUTH_ORIGIN`, `TOKENCRAFT_STAGING_ARTCRAFT_ID_ISSUER` | Private HTTPS VPC binding, exact Craft Auth origin, and full staging ArtCraft ID issuer URL. |
+| `TOKENCRAFT_STAGING_CRAFT_AUTH_VPC_SERVICE_ID`, `TOKENCRAFT_STAGING_CRAFT_AUTH_ORIGIN`, `TOKENCRAFT_STAGING_ARTCRAFT_ID_ISSUER` | Private HTTPS VPC binding, exact Craft Auth origin, and full staging Craft ID issuer URL. |
 | `TOKENCRAFT_STAGING_DATABASE_URL`, `TOKENCRAFT_STAGING_SESSION_SECRET`, `TOKENCRAFT_STAGING_DEMO_PAYLOAD_KEY`, `TOKENCRAFT_STAGING_CRAFT_AUTH_PRODUCT_SECRET` | TLS-verified staging writer and independent staging secrets. |
 | `TOKENCRAFT_STAGING_FIXTURE_USER_ID`, `TOKENCRAFT_STAGING_FIXTURE_MEMBERSHIPS` | Original synthetic TokenCraft user ID and pre-cutover JSON array of `{ "account_id": "…", "role": "…" }`. Include a workspace where the fixture has `member` access. |
-| `TOKENCRAFT_STAGING_FIXTURE_EMAIL`, `TOKENCRAFT_STAGING_FIXTURE_PASSWORD` | Secrets for the disposable ArtCraft ID that has an existing TokenCraft OIDC connection. An existing Craft Auth product link also works for repeat runs. |
+| `TOKENCRAFT_STAGING_FIXTURE_EMAIL`, `TOKENCRAFT_STAGING_FIXTURE_PASSWORD` | Secrets for the disposable Craft ID that has an existing TokenCraft OIDC connection. An existing Craft Auth product link also works for repeat runs. |
 | `TOKENCRAFT_STAGING_ARTCRAFT_PORTAL_URL`, staging GitHub or Google OAuth credentials | Optional migration portal and legacy proof routes. Register `/v1/auth/craft/github/callback` or `/v1/auth/craft/google/callback` on the staging console when enabling those proofs. |
 
 Apply migrations `0210` through `0215` and the [runtime grants](../deploy/postgres/grant-runtime.sql). Preserve the bytes and versions of all shipped migrations, including Wallet migrations `0206` and `0207`. Reconcile any database that applied prototype migrations before running the cutover. Schedule [expired identity row cleanup](../deploy/postgres/purge-craft-identity.sql) on the writer.
 
 Dispatch [Cloudflare auth staging](https://github.com/storytold/tokencraft/blob/main/.github/workflows/cloudflare-auth-staging.yml) from `main` with the successful Container smoke run that published its gateway image. The workflow validates the staging config, deploys only the staging Worker, verifies the console and gateway release, then exercises the existing account using the real issuer. It checks overlapping browser starts, exact user and membership IDs and roles, a member's denied admin request, issuer revocation, and fresh sign-in. The fixture may explicitly link the original TokenCraft profile on the first run.
 
-### ArtCraft ID in production
+### Craft ID in production
 
-Hosted TokenCraft requires Craft Auth. Craft Auth holds the credential for the `craft-tokencraft` ArtCraft ID client, which uses `client_secret_post` and the production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback`. Keep the production issuer and subject stable for existing users.
+Hosted TokenCraft requires Craft Auth. Craft Auth holds the credential for the `craft-tokencraft` Craft ID client, which uses `client_secret_post` and the production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback`. Keep the production issuer and subject stable for existing users.
 
 | Setting | Value |
 | --- | --- |
@@ -279,15 +279,15 @@ Hosted TokenCraft requires Craft Auth. Craft Auth holds the credential for the `
 
 Apply the identity migrations and runtime grants before deploying to a new database. The production deploy credential needs access to bind the Craft Auth VPC service. The release workflow checks that the live gateway starts a Craft Auth sign-in. For a manual account check, sign in with an approved account and verify the same workspace access. Roll back to a compatible release that supports existing Craft Auth links. [Cloudflare Workers VPC roles](https://developers.cloudflare.com/workers-vpc/reference/troubleshooting/#permission-errors)
 
-An existing ArtCraft ID connection proves ownership through fresh sign-in with the same issuer and subject. For an older native account, use its existing password or configured provider proof and confirm the link. A matching email alone cannot claim a TokenCraft profile. Linking keeps the existing user ID, workspace memberships, and project roles. The original profile keeps its data. Revocation and account-link conflicts fail closed. Existing MCP clients whose grants predate a new link reconnect under that linked account.
+An existing Craft ID connection proves ownership through fresh sign-in with the same issuer and subject. For an older native account, use its existing password or configured provider proof and confirm the link. A matching email alone cannot claim a TokenCraft profile. Linking keeps the existing user ID, workspace memberships, and project roles. The original profile keeps its data. Revocation and account-link conflicts fail closed. Existing MCP clients whose grants predate a new link reconnect under that linked account.
 
-For a self-hosted same-origin deployment that signs in directly, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` and register the same callback with the issuer. The gateway checks signed session references from an issuer that supports the ArtCraft ID session contract.
+For a self-hosted same-origin deployment that signs in directly, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` and register the same callback with the issuer. The gateway checks signed session references from an issuer that supports the Craft ID session contract.
 
 ### Import input assets from Storage Craft
 
-Apply migration 204 and the runtime grants. Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, set the origin as a repository variable and store the credentials as Worker secrets. Leave the origin unset until the preview and ArtCraft ID sign-in are available.
+Apply migration 204 and the runtime grants. Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, set the origin as a repository variable and store the credentials as Worker secrets. Leave the origin unset until the preview and Craft ID sign-in are available.
 
-Open **Requests → Library → Input assets** in a project as an administrator or developer with a linked ArtCraft ID. **Import from Storage Craft** lets the user approve a selection of supported files totaling up to 16 MiB. Imports become private input assets in the selected project and client scope with the normal one-hour expiry. Check that a different ArtCraft ID, a revoked project role, and retrying a consumed callback cannot import a file.
+Open **Requests → Library → Input assets** in a project as an administrator or developer with a linked Craft ID. **Import from Storage Craft** lets the user approve a selection of supported files totaling up to 16 MiB. Imports become private input assets in the selected project and client scope with the normal one-hour expiry. Check that a different Craft ID, a revoked project role, and retrying a consumed callback cannot import a file.
 
 ### Start one cell and scale by tier
 

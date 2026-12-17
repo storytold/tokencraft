@@ -47,7 +47,7 @@ pub enum CraftAvailabilityResponse {
 
 #[utoipa::path(get, path = "/v1/auth/craft", tag = "auth", responses(
   (status = 200, body = CraftAvailabilityResponse),
-  (status = 503, description = "ArtCraft ID is temporarily unavailable")
+  (status = 503, description = "Craft ID is temporarily unavailable")
 ))]
 pub async fn craft_available(State(state): State<AppState>) -> ApiResult<Response> {
   let enterprise_sso = match state.craft_identity.as_ref() {
@@ -140,7 +140,7 @@ pub async fn craft_start(
       invitation: None, organization: None, return_to: input.return_to,
       intent: input.intent, reauthenticate: input.reauthenticate,
     },
-    CraftStartRequest::Direct(_) => return Err(ApiError::BadRequest("Manage sign-in methods in ArtCraft ID.".into())),
+    CraftStartRequest::Direct(_) => return Err(ApiError::BadRequest("Manage sign-in methods in Craft ID.".into())),
   };
   let return_to = input.return_to().map(|path| return_path(client, path)).transpose()?;
   let return_to = return_to.as_deref();
@@ -260,7 +260,7 @@ pub struct CraftCallback {
 }
 
 #[utoipa::path(get, path = "/v1/auth/craft/github/callback", tag = "auth", params(CraftCallback),
-  responses((status = 303, description = "Continue to fresh ArtCraft ID sign-in after proving existing GitHub ownership")))]
+  responses((status = 303, description = "Continue to fresh Craft ID sign-in after proving existing GitHub ownership")))]
 pub async fn craft_github_callback(
   State(state): State<AppState>,
   headers: HeaderMap,
@@ -270,7 +270,7 @@ pub async fn craft_github_callback(
 }
 
 #[utoipa::path(get, path = "/v1/auth/craft/google/callback", tag = "auth", params(CraftCallback),
-  responses((status = 303, description = "Continue to fresh ArtCraft ID sign-in after proving existing Google ownership")))]
+  responses((status = 303, description = "Continue to fresh Craft ID sign-in after proving existing Google ownership")))]
 pub async fn craft_google_callback(
   State(state): State<AppState>,
   headers: HeaderMap,
@@ -568,7 +568,7 @@ async fn create_shared_profile(
   meta: &ReqMeta,
 ) -> ApiResult<UserId> {
   let email = attempt.verified_email.as_deref()
-    .ok_or_else(|| ApiError::Forbidden("verify your email in ArtCraft ID, then sign in again".into()))?;
+    .ok_or_else(|| ApiError::Forbidden("verify your email in Craft ID, then sign in again".into()))?;
   let canonical = canonicalize(email);
   let invitation = match attempt.invitation_code.as_deref() {
     Some(code) => {

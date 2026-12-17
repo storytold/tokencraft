@@ -52,7 +52,7 @@ function endpoint(value, name) {
 
 export async function smokeCraftAuth({ consoleOrigin, issuer, email, password, userId, memberships }) {
   const app = endpoint(consoleOrigin, "TokenCraft origin");
-  const id = endpoint(issuer, "ArtCraft ID issuer");
+  const id = endpoint(issuer, "Craft ID issuer");
   assert.equal(app.pathname, "/");
   assert.match(id.pathname, /^\/realms\/[^/]+$/);
   assert.notEqual(id.origin, app.origin);

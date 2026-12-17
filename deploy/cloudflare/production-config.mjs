@@ -58,7 +58,7 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
   if (![privateUrl, issuer].every((url) =>
     url?.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash
   ) || privateUrl.pathname !== "/" || !/^\/realms\/[^/]+$/.test(issuer.pathname)) {
-    throw new Error("Set the private Craft Auth HTTPS origin and full public ArtCraft ID issuer");
+    throw new Error("Set the private Craft Auth HTTPS origin and full public Craft ID issuer");
   }
   const portal = artcraftPortal ? new URL(artcraftPortal) : undefined;
   if (portal && (portal.protocol !== "https:" || portal.username || portal.password || portal.search ||
@@ -71,7 +71,7 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
     const origins = [consoleOrigin, issuer, privateUrl, ...(portal ? [portal] : [])];
     if (issuer.port || portal?.port || !origins.every(isStagingHost) ||
         new Set(origins.map((url) => url.hostname)).size !== origins.length) {
-      throw new Error("Use distinct staging hostnames for TokenCraft, ArtCraft ID and the private Craft Auth service");
+      throw new Error("Use distinct staging hostnames for TokenCraft, Craft ID and the private Craft Auth service");
     }
   } else if (issuer.href !== "https://auth.craft.ing/realms/artcraft" ||
       [issuer, privateUrl, portal].some(isStagingHost)) {

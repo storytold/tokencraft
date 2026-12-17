@@ -37,7 +37,7 @@ pub struct LinkSsoBody {
   params(("provider" = String, Path, description = "`google` or `github`")),
   request_body = LinkSsoBody,
   responses(
-    (status = 403, description = "Manage linked sign-in methods in ArtCraft ID"),
+    (status = 403, description = "Manage linked sign-in methods in Craft ID"),
     (status = 200, description = "Connected (idempotent if already linked here); the updated list", body = LoginMethodsResponse),
     (status = 400, description = "Unsupported/unconfigured provider or missing proof"),
     (status = 401, description = "The credential/code failed verification"),
@@ -52,7 +52,7 @@ pub async fn link_sso_handler(
   Json(body): Json<LinkSsoBody>,
 ) -> ApiResult<Json<LoginMethodsResponse>> {
   if auth.shared {
-    return Err(ApiError::Forbidden("manage your sign-in methods in ArtCraft ID".into()));
+    return Err(ApiError::Forbidden("manage your sign-in methods in Craft ID".into()));
   }
   let verified = verify_sso_identity(
     &state,

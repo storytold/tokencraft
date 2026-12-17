@@ -207,7 +207,7 @@ async fn owner(state: &AppState, auth: AuthContext, query: ScopeQuery) -> ApiRes
     let linked_subject = db_queries::sso::artcraft_subject(&mut *connection, &auth.user.id)
         .await?
         .ok_or_else(|| {
-            ApiError::Forbidden("Connect ArtCraft ID in settings to use Craft Wallet.".into())
+            ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into())
         })?;
     Ok(Owner {
         linked_subject,
@@ -565,7 +565,7 @@ pub(super) async fn queue(
     let linked = db_queries::sso::artcraft_subject(&mut **tx, &user)
         .await?
         .ok_or_else(|| {
-            ApiError::Forbidden("Connect ArtCraft ID in settings to use Craft Wallet.".into())
+            ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into())
         })?;
     db_queries::gateway_craft_wallet::enqueue(
         &mut **tx,

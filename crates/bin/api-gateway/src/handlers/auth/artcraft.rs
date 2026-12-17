@@ -29,14 +29,14 @@ pub struct ArtcraftAvailability {
 #[serde(deny_unknown_fields)]
 pub struct ArtcraftStart {
   pub(super) return_to: Option<String>,
-  /// The entry point to open at the shared ArtCraft ID provider. Defaults to sign-in.
+  /// The entry point to open at the shared Craft ID provider. Defaults to sign-in.
   pub(super) intent: Option<ArtcraftIntent>,
   /// Require fresh authentication for sign-in.
   #[serde(default)]
   pub(super) reauthenticate: bool,
   #[serde(default)]
   pub(super) link: bool,
-  /// Verify the current account's email through its connected ArtCraft ID.
+  /// Verify the current account's email through its connected Craft ID.
   #[serde(default)]
   pub(super) verify_email: bool,
 }
@@ -62,7 +62,7 @@ pub struct ArtcraftCallback {
 }
 
 #[utoipa::path(get, path = "/v1/auth/craft", tag = "auth",
-  responses((status = 200, description = "ArtCraft ID sign-in availability", body = ArtcraftAvailability))
+  responses((status = 200, description = "Craft ID sign-in availability", body = ArtcraftAvailability))
 )]
 pub async fn artcraft_availability(State(state): State<AppState>) -> Response {
   private(
@@ -76,11 +76,11 @@ pub async fn artcraft_availability(State(state): State<AppState>) -> Response {
 #[utoipa::path(post, path = "/v1/auth/craft/start", tag = "auth",
   request_body = ArtcraftStart,
   responses(
-    (status = 200, description = "ArtCraft ID authorization URL and browser binding cookie", body = ArtcraftAuthorization),
+    (status = 200, description = "Craft ID authorization URL and browser binding cookie", body = ArtcraftAuthorization),
     (status = 400, description = "Invalid return path or incompatible sign-in options"),
     (status = 401, description = "Connecting a sign-in method requires a regular TokenCraft session"),
     (status = 403, description = "Request did not originate from the console"),
-    (status = 503, description = "ArtCraft ID sign-in is unavailable")
+    (status = 503, description = "Craft ID sign-in is unavailable")
   )
 )]
 pub async fn artcraft_start(
@@ -91,11 +91,11 @@ pub async fn artcraft_start(
   let provider = state.artcraft.as_ref().ok_or_else(unavailable)?;
   if headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()) != Some(provider.origin().as_str()) {
     return Err(ApiError::Forbidden(
-      "Open TokenCraft to start ArtCraft ID sign-in".into(),
+      "Open TokenCraft to start Craft ID sign-in".into(),
     ));
   }
   if input.link && input.verify_email {
-    return Err(ApiError::BadRequest("Choose one ArtCraft ID action".into()));
+    return Err(ApiError::BadRequest("Choose one Craft ID action".into()));
   }
   let account_action = input.link || input.verify_email;
   let registering = input.intent == Some(ArtcraftIntent::Register);
@@ -106,7 +106,7 @@ pub async fn artcraft_start(
     let auth = AuthContext::authenticate(&headers, &state).await?;
     if auth.is_impersonation() {
       return Err(ApiError::Unauthorized(
-        "Use your own TokenCraft session to connect ArtCraft ID".into(),
+        "Use your own TokenCraft session to connect Craft ID".into(),
       ));
     }
     Some(auth.session_id.to_string())
@@ -154,7 +154,7 @@ pub async fn artcraft_start(
 #[utoipa::path(get, path = "/v1/auth/craft/callback", tag = "auth", params(ArtcraftCallback),
   responses(
     (status = 303, description = "Returns to TokenCraft with a local session or a sign-in status"),
-    (status = 503, description = "ArtCraft ID sign-in is unavailable")
+    (status = 503, description = "Craft ID sign-in is unavailable")
   )
 )]
 pub async fn artcraft_callback(
@@ -226,7 +226,7 @@ async fn finish(
   let identity = match provider.exchange(&code, &flow.verifier, &flow.nonce, linking).await {
     Ok(identity) => identity,
     Err(error) => {
-      tracing::warn!(reason = %error, "ArtCraft identity exchange failed");
+      tracing::warn!(reason = %error, "Craft ID exchange failed");
       return failed("failed");
     }
   };
@@ -346,5 +346,5 @@ fn browser_binding<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a 
 }
 
 fn unavailable() -> ApiError {
-  ApiError::ServiceUnavailable("ArtCraft ID sign-in is unavailable".into())
+  ApiError::ServiceUnavailable("Craft ID sign-in is unavailable".into())
 }

@@ -1,4 +1,4 @@
-//! Confidential OpenID Connect client for ArtCraft ID.
+//! Confidential OpenID Connect client for Craft ID.
 
 use std::time::Duration;
 
@@ -110,7 +110,7 @@ impl ArtcraftAuth {
       (Some(issuer), Some(client), Some(secret)) => Some(Self::new(&issuer, client, secret, console, hosted)?),
       _ => {
         return Err(anyhow!(
-          "ArtCraft sign-in requires an issuer, client ID and client secret"
+          "Craft ID sign-in requires an issuer, client ID and client secret"
         ))
       }
     })
@@ -121,11 +121,11 @@ impl ArtcraftAuth {
     let console = parse_url(console, hosted)?;
     ensure!(
       console.path() == "/",
-      "ArtCraft sign-in requires APP_BASE_URL to be the console origin"
+      "Craft ID sign-in requires APP_BASE_URL to be the console origin"
     );
     ensure!(
       issuer.path() != "/",
-      "ArtCraft sign-in requires a realm issuer URL"
+      "Craft ID sign-in requires a realm issuer URL"
     );
     let http = Client::builder()
       .redirect(reqwest::redirect::Policy::none())
@@ -197,14 +197,14 @@ impl ArtcraftAuth {
         .await,
     )
     .await?;
-    let header = decode_header(&token.id_token).map_err(|_| anyhow!("invalid ArtCraft ID token header"))?;
+    let header = decode_header(&token.id_token).map_err(|_| anyhow!("invalid Craft ID token header"))?;
     let kid = header
       .kid
       .filter(|value| !value.is_empty())
       .ok_or_else(|| anyhow!("missing ArtCraft signing key ID"))?;
     ensure!(
       header.alg == Algorithm::RS256,
-      "unexpected ArtCraft ID token signing algorithm"
+      "unexpected Craft ID token signing algorithm"
     );
     let jwks: Jwks = read_json(self.http.get(self.endpoint("certs")?).send().await).await?;
     let key = jwks
@@ -230,7 +230,7 @@ impl ArtcraftAuth {
     validation.set_audience(&[&self.client_id]);
     validation.leeway = 15;
     let claims = decode::<Claims>(&token.id_token, &key, &validation)
-      .map_err(|_| anyhow!("ArtCraft ID token validation failed"))?
+      .map_err(|_| anyhow!("Craft ID token validation failed"))?
       .claims;
     let audience_ok = match &claims.aud {
       Audience::One(id) => id == &self.client_id,
@@ -238,12 +238,12 @@ impl ArtcraftAuth {
     };
     ensure!(
       audience_ok && claims.azp.as_ref().is_none_or(|azp| azp == &self.client_id),
-      "invalid ArtCraft ID token audience"
+      "invalid Craft ID token audience"
     );
     let now = Utc::now().timestamp();
     ensure!(
       (now - 615..=now + 15).contains(&claims.iat) && claims.nonce == nonce,
-      "invalid ArtCraft ID token flow"
+      "invalid Craft ID token flow"
     );
     if linking {
       ensure!(
@@ -255,7 +255,7 @@ impl ArtcraftAuth {
     }
     ensure!(
       !claims.sub.is_empty() && claims.sub.len() <= 255 && claims.sub.bytes().all(|byte| byte.is_ascii_graphic()),
-      "invalid ArtCraft ID token subject"
+      "invalid Craft ID token subject"
     );
     let session = match claims.artcraft_session_ref {
       Some(reference) if valid_session_reference(&reference) => Some(ArtcraftSession {
@@ -346,27 +346,27 @@ fn parse_url(value: &str, hosted: bool) -> Result<Url> {
       && url.password().is_none()
       && url.query().is_none()
       && url.fragment().is_none(),
-    "ArtCraft sign-in requires a trusted HTTPS issuer and console origin"
+    "Craft ID sign-in requires a trusted HTTPS issuer and console origin"
   );
   Ok(url)
 }
 
 async fn read_json<T: DeserializeOwned>(response: reqwest::Result<reqwest::Response>) -> Result<T> {
-  let unavailable = || anyhow!("ArtCraft identity endpoint was unavailable");
+  let unavailable = || anyhow!("Craft ID endpoint was unavailable");
   let mut response = response.map_err(|_| unavailable())?;
   ensure!(
     response.status().is_success(),
-    "ArtCraft identity endpoint rejected the request"
+    "Craft ID endpoint rejected the request"
   );
   let mut bytes = Vec::new();
   while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
     ensure!(
       bytes.len() + chunk.len() <= 128 * 1024,
-      "ArtCraft identity response was too large"
+      "Craft ID response was too large"
     );
     bytes.extend_from_slice(&chunk);
   }
-  serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid ArtCraft identity response"))
+  serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid Craft ID response"))
 }
 
 pub fn random_parameter() -> String {

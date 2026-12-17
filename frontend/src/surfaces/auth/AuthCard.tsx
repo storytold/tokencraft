@@ -71,7 +71,7 @@ export function ArtCraftSignIn({ options, invitation, returnTo, disabled, reauth
       const result = await api.craftSignIn({ invitation, organization: domain, return_to: returnTo, reauthenticate, intent });
       openCraftAuthorization(result.authorization_url);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "ArtCraft ID is temporarily unavailable.");
+      setError(err instanceof ApiError ? err.message : "Craft ID is temporarily unavailable.");
       setBusy(false);
     }
   };
@@ -79,7 +79,7 @@ export function ArtCraftSignIn({ options, invitation, returnTo, disabled, reauth
   return (
     <div className="space-y-3">
       <Button type="button" className="w-full" disabled={busy || disabled} onClick={() => void start()}>
-        {busy ? "Opening ArtCraft ID…" : register ? "Create an ArtCraft ID" : "Continue with ArtCraft ID"}
+        {busy ? "Opening Craft ID…" : register ? "Create a Craft ID" : "Continue with Craft ID"}
       </Button>
       {options.enterprise_sso && <form className="space-y-2" onSubmit={(event: FormEvent) => {
         event.preventDefault();

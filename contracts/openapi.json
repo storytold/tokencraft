@@ -2166,7 +2166,7 @@
           "media"
         ],
         "summary": "Open the Storage Craft picker for a project",
-        "description": "Creates a single-use picker attempt for a browser session. Requires a linked ArtCraft ID and permission to submit and read requests in the project.",
+        "description": "Creates a single-use picker attempt for a browser session. Requires a linked Craft ID and permission to submit and read requests in the project.",
         "operationId": "startStorageCraftAssetImport",
         "parameters": [
           {
@@ -3464,7 +3464,7 @@
             }
           },
           "503": {
-            "description": "ArtCraft ID is temporarily unavailable"
+            "description": "Craft ID is temporarily unavailable"
           }
         }
       }
@@ -3592,7 +3592,7 @@
         ],
         "responses": {
           "303": {
-            "description": "Continue to fresh ArtCraft ID sign-in after proving existing GitHub ownership"
+            "description": "Continue to fresh Craft ID sign-in after proving existing GitHub ownership"
           }
         }
       }
@@ -3640,7 +3640,7 @@
         ],
         "responses": {
           "303": {
-            "description": "Continue to fresh ArtCraft ID sign-in after proving existing Google ownership"
+            "description": "Continue to fresh Craft ID sign-in after proving existing Google ownership"
           }
         }
       }
@@ -3942,7 +3942,7 @@
             "description": "Invalid email or password"
           },
           "403": {
-            "description": "ArtCraft ID is required for hosted sign-in"
+            "description": "Craft ID is required for hosted sign-in"
           },
           "503": {
             "description": "Password processing capacity is busy",
@@ -4041,7 +4041,7 @@
             "description": "The credential/code failed verification"
           },
           "403": {
-            "description": "Manage linked sign-in methods in ArtCraft ID"
+            "description": "Manage linked sign-in methods in Craft ID"
           },
           "409": {
             "description": "That provider account is already connected to a different user"
@@ -4214,7 +4214,7 @@
             "description": "The credential/code failed verification"
           },
           "403": {
-            "description": "ArtCraft ID is required for hosted sign-in"
+            "description": "Craft ID is required for hosted sign-in"
           },
           "409": {
             "description": "Email exists without this SSO link — log in to link"
@@ -4553,7 +4553,7 @@
             "description": "Password too short, dead invitation, or invitation email mismatch"
           },
           "403": {
-            "description": "ArtCraft ID is required for hosted sign-in"
+            "description": "Craft ID is required for hosted sign-in"
           },
           "409": {
             "description": "Email already registered (with a different password)"
@@ -23603,7 +23603,7 @@
               },
               {
                 "$ref": "#/components/schemas/ArtcraftIntent",
-                "description": "The entry point to open at the shared ArtCraft ID provider. Defaults to sign-in."
+                "description": "The entry point to open at the shared Craft ID provider. Defaults to sign-in."
               }
             ]
           },
@@ -23622,7 +23622,7 @@
           },
           "verify_email": {
             "type": "boolean",
-            "description": "Verify the current account's email through its connected ArtCraft ID."
+            "description": "Verify the current account's email through its connected Craft ID."
           }
         },
         "additionalProperties": false

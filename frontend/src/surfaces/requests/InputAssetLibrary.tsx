@@ -23,7 +23,7 @@ const mediaTypes = "image/png,image/jpeg,image/webp,image/gif,audio/wav,audio/mp
 const expiryFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
 const importIssues: Record<string, string> = {
   expired: "The Storage Craft picker expired. Start a new import.",
-  different_identity: "Use the ArtCraft ID connected to this TokenCraft account.",
+  different_identity: "Use the Craft ID connected to this TokenCraft account.",
   unsupported_selection: "Choose supported input files totaling up to 16 MiB.",
   unavailable: "Storage Craft could not complete the import. Check the file selection and try again.",
   busy: "Storage Craft import is busy. Try again shortly.",

@@ -31,7 +31,7 @@ async function expectHandoff(page: Page, starts: unknown[], prompt?: "login" | "
 }
 
 for (const entry of ["/login", "/signup"]) {
-  test(`${entry} takes the visitor directly to the matching ArtCraft ID form`, async ({ page }) => {
+  test(`${entry} takes the visitor directly to the matching Craft ID form`, async ({ page }) => {
     const starts = await mockIdentity(page);
     const availability: string[] = [];
     page.on("request", request => {
@@ -62,7 +62,7 @@ test("a Bingo signup opens registration with the requested destination and expos
   await expectHandoff(page, starts, "create");
 
   await page.goto(`/login?craft=cancelled&${redirectQuery}`);
-  await expect(page.getByRole("status").filter({ hasText: "ArtCraft ID sign-in was cancelled." })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Craft ID sign-in was cancelled." })).toBeVisible();
   await expect(page.getByRole("button", { name: "Connect an existing TokenCraft account" })).toBeVisible();
   await expect(page.getByLabel("Password", { exact: true })).toHaveCount(0);
   expect(starts).toHaveLength(1);
@@ -86,7 +86,7 @@ for (const { outcome, destination, invitation } of [
     const query = new URLSearchParams({ craft: invitation ? "join" : "create", attempt: "fixture-attempt", redirect_to: destination });
     await page.goto(`/login?${query}`);
     await page.getByRole("button", { name: invitation ? "Create profile and join" : "Create TokenCraft profile" }).click();
-    await expect(page.getByRole("alert")).toContainText("Sign in again with the same ArtCraft ID");
+    await expect(page.getByRole("alert")).toContainText("Sign in again with the same Craft ID");
     await page.getByRole("button", { name: "Sign in again", exact: true }).click();
     await expect(page).toHaveURL(authorizationUrl);
     expect(attempts).toEqual([{ confirmed: true, attempt: "fixture-attempt" }]);
@@ -106,7 +106,7 @@ test("a slow handoff does not show an interstitial", async ({ page }) => {
   await request;
   try {
     await expect(page.getByRole("heading", { name: "Sign in to TokenCraft" })).toHaveCount(0);
-    await expect(page.getByText("Opening ArtCraft ID", { exact: false })).toHaveCount(0);
+    await expect(page.getByText("Opening Craft ID", { exact: false })).toHaveCount(0);
   } finally {
     resolve();
   }
@@ -132,7 +132,7 @@ for (const { button, prompt } of [
   test(`a cancelled sign-in waits for ${button}`, async ({ page }) => {
     const starts = await mockIdentity(page);
     await page.goto(`/login?artcraft=cancelled&${redirectQuery}`);
-    await expect(page.getByRole("alert")).toContainText("ArtCraft ID sign-in was cancelled.");
+    await expect(page.getByRole("alert")).toContainText("Craft ID sign-in was cancelled.");
     expect(starts).toEqual([]);
 
     await page.getByRole("button", { name: button }).click();
@@ -156,7 +156,7 @@ test("the local signup form stays available when shared sign-in is disabled", as
   expect(starts).toEqual([{ return_to: returnTo, link: false, intent: "register" }]);
 });
 
-test("an unverified ArtCraft user reaches onboarding and can start email verification", async ({ page }) => {
+test("a Craft ID user with an unverified email reaches onboarding and can start verification", async ({ page }) => {
   const starts = await mockIdentity(page);
   const email = "new-craft@example.test";
   await page.route("**/v1/auth/me", route => route.fulfill({
@@ -172,7 +172,7 @@ test("an unverified ArtCraft user reaches onboarding and can start email verific
   await expect(page.getByRole("heading", { name: "Get your API key" })).toBeVisible();
   await expect(page.getByText(/fixture requests incur no charges/i)).toHaveCount(0);
   await expect(page.getByText(`Confirm ${email}.`)).toBeVisible();
-  await page.getByRole("button", { name: "Verify with ArtCraft ID" }).click();
+  await page.getByRole("button", { name: "Verify with Craft ID" }).click();
   await expect(page).toHaveURL(authorizationUrl + "&prompt=login");
   expect(starts).toEqual([{ return_to: returnTo, link: false, verify_email: true }]);
 });

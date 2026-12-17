@@ -245,6 +245,27 @@ test("the compact billing workspace keeps checkout and charge receipt links scop
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
+test("Craft Wallet shows the Craft ID sign-in link with either gateway version", async ({ page }) => {
+  await mockWorkspace(page);
+  await page.route("**/v1/commerce", route => route.fulfill({ json: {
+    managed_credits: false, checkout: false, craft_wallet: true,
+  } }));
+  await page.route("**/v1/billing/craft-wallet/options?*", route => route.fulfill({ json: {
+    packs: [], providers: [],
+  } }));
+  let gatewayName = "";
+  await page.route("**/v1/billing/craft-wallet?*", route => route.fulfill({
+    status: 403, json: { error: { code: "forbidden", message: `Connect ${gatewayName} in settings to use Craft Wallet.` } },
+  }));
+  for (const name of ["ArtCraft ID", "Craft ID"]) {
+    gatewayName = name;
+    await page.goto(`${workspace}/billing?project_id=${project}`);
+    await expect(page.getByRole("alert")).toHaveText("Connect Craft ID in settings to use Craft Wallet.");
+    await expect(page.getByRole("link", { name: "Open sign-in settings" }))
+      .toHaveAttribute("href", "/dashboard/user/settings?view=security");
+  }
+});
+
 test("Craft Wallet keeps cents and every significant digit on a narrow billing screen", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await mockWorkspace(page);

@@ -48,7 +48,7 @@ function SignupForm({ destination, hasRequestedDestination }: { destination: str
 
   if (!options || !options.legacy_sign_in) {
     return (
-      <AuthCard title="Create your TokenCraft profile" subtitle="Use your ArtCraft ID to get started." footer={null}>
+      <AuthCard title="Create your TokenCraft profile" subtitle="Use your Craft ID to get started." footer={null}>
         {options?.enabled ? <ArtCraftSignIn options={options} returnTo={destination} register />
           : <CraftSignInStatus unavailable={unavailable || options !== undefined} />}
       </AuthCard>

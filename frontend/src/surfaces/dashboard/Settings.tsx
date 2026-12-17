@@ -82,7 +82,7 @@ export default function Settings() {
           {options?.legacy_sign_in && <><ChangePasswordCard /><LoginMethodsCard /></>}
           {options?.enabled && !options.legacy_sign_in && options.sign_in_methods_url && (
             <Card className="p-card">
-              <h2 className="font-display font-semibold">ArtCraft ID</h2>
+              <h2 className="font-display font-semibold">Craft ID</h2>
               <p className="mt-1 text-sm text-muted">Manage the providers and credentials you use across Craft apps.</p>
               <a className="mt-3 inline-block text-sm font-medium text-brand hover:underline" href={options.sign_in_methods_url}>
                 Manage sign-in methods
@@ -714,7 +714,7 @@ function LoginMethodsCard() {
       <div className="mt-4 space-y-2">
         {(connection("artcraft") || (artcraftEnabled && methods)) && row(
           "artcraft",
-          "ArtCraft ID",
+          "Craft ID",
           <Button variant="outline" size="sm" disabled={busy !== null}
             onClick={async () => {
               setBusy("artcraft-connect");
@@ -722,11 +722,11 @@ function LoginMethodsCard() {
               try {
                 await startArtcraftSignIn("/dashboard/user/settings", true);
               } catch (error) {
-                setNotice({ tone: "err", text: error instanceof Error ? error.message : "Couldn't connect ArtCraft ID." });
+                setNotice({ tone: "err", text: error instanceof Error ? error.message : "Couldn't connect Craft ID." });
                 setBusy(null);
               }
             }}>
-            {busy === "artcraft-connect" ? "Opening ArtCraft ID…" : "Connect"}
+            {busy === "artcraft-connect" ? "Opening Craft ID…" : "Connect"}
           </Button>,
         )}
         {row(

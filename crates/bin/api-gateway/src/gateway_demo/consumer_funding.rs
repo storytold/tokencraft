@@ -449,7 +449,7 @@ pub(super) async fn credits(
     if let Some(wallet) = shared {
         let user = access::parse_id(&access.actor_id, "user")?;
         let subject = db_queries::sso::artcraft_subject(&mut *tx, &user).await?
-            .ok_or_else(|| ApiError::Forbidden("Connect ArtCraft ID in settings to use Craft Wallet.".into()))?;
+            .ok_or_else(|| ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into()))?;
         tx.commit().await?;
         let shared = super::craft_wallet::linked_balance(&wallet, user.as_str(), subject).await?;
         return Ok(Json(CreditSummary {

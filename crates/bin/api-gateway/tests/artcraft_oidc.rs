@@ -1,4 +1,4 @@
-//! Direct ArtCraft ID login against a disposable database and a signed issuer fixture.
+//! Direct Craft ID login against a disposable database and a signed issuer fixture.
 
 mod common;
 

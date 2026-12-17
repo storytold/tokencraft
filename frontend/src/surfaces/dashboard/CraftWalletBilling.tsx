@@ -81,11 +81,14 @@ export function CraftWalletBilling({ account }: { account: string }) {
     }
   }
 
+  const needsLinkedCraftId = error !== undefined
+    && /^Connect (?:Art)?Craft ID in settings to use Craft Wallet\.$/.test(error);
+
   return <section className="mx-auto max-w-7xl space-y-5">
     <WorkspaceHeader title="Billing" />
     {error && <Card className="space-y-2 p-card">
-        <p className="text-sm" role="alert">{error}</p>
-        {error.includes("Connect ArtCraft ID") && <Link className="mr-3 text-sm text-brand hover:underline"
+        <p className="text-sm" role="alert">{needsLinkedCraftId ? "Connect Craft ID in settings to use Craft Wallet." : error}</p>
+        {needsLinkedCraftId && <Link className="mr-3 text-sm text-brand hover:underline"
           to="/dashboard/user/settings?view=security">Open sign-in settings</Link>}
         <Button type="button" variant="outline" onClick={refreshWallet}>Refresh wallet</Button>
     </Card>}

@@ -82,7 +82,7 @@ pub async fn artcraft_login(
   }
   let connection = sso::find_sso_by_provider_sub(pool, ARTCRAFT, &identity.subject)
     .await?
-    .ok_or_else(|| ApiError::Forbidden("Add an email address to your ArtCraft ID before creating an account".into()))?;
+    .ok_or_else(|| ApiError::Forbidden("Add an email address to your Craft ID before creating an account".into()))?;
   sign_in_connected(pool, jwt, connection, None, identity.session.as_ref(), meta).await
 }
 
@@ -119,12 +119,12 @@ pub async fn verify_artcraft_email(
   ip: Option<&str>,
 ) -> ApiResult<()> {
   let email = canonicalize(identity.verified_email()
-    .ok_or_else(|| ApiError::Forbidden("Finish verifying your email in ArtCraft ID".into()))?);
+    .ok_or_else(|| ApiError::Forbidden("Finish verifying your email in Craft ID".into()))?);
   let mut tx = pool.begin().await?;
   let user = auth.lock_live_identity(&mut tx).await?;
   let connected = sso::find_sso_by_provider_sub(&mut *tx, ARTCRAFT, &identity.subject).await?;
   if !connected.is_some_and(|connection| connection.user_id == auth.user.id) || user.email != email {
-    return Err(ApiError::Conflict("Use the ArtCraft ID and email connected to this account".into()));
+    return Err(ApiError::Conflict("Use the Craft ID and email connected to this account".into()));
   }
   record_artcraft_verification(&mut tx, &auth.user.id, &email, ip).await?;
   tx.commit().await?;
@@ -279,7 +279,7 @@ pub async fn unlink_sso(
     .ok_or_else(|| ApiError::NotFound("connection not found".into()))?;
 
   if conn.provider == ARTCRAFT && identity.password_hash.is_none() {
-    return Err(ApiError::Forbidden("Set a TokenCraft password before disconnecting ArtCraft ID".into()));
+    return Err(ApiError::Forbidden("Set a TokenCraft password before disconnecting Craft ID".into()));
   }
   if identity.password_hash.is_none() && identity.email_verified_at.is_none() {
     return Err(ApiError::Forbidden(

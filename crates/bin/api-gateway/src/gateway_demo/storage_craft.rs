@@ -185,7 +185,7 @@ async fn identity_id<'e>(
     };
     identity.ok_or_else(|| {
         ApiError::Forbidden(
-            "Connect ArtCraft ID in TokenCraft settings to import from Storage Craft.".into(),
+            "Connect Craft ID in TokenCraft settings to import from Storage Craft.".into(),
         )
     })
 }
@@ -218,7 +218,7 @@ pub(super) struct PickerStart {
 #[utoipa::path(
     post, path = "/v1/assets/import/storage-craft", operation_id = "startStorageCraftAssetImport", tag = "media",
     summary = "Open the Storage Craft picker for a project",
-    description = "Creates a single-use picker attempt for a browser session. Requires a linked ArtCraft ID and permission to submit and read requests in the project.",
+    description = "Creates a single-use picker attempt for a browser session. Requires a linked Craft ID and permission to submit and read requests in the project.",
     security(("session_cookie" = [])),
     params(ScopeQuery, ("X-TokenCraft-Client-Ref" = Option<String>, Header, description = "Authorized client reference.")),
     responses((status = 200, body = PickerStart, description = "Storage Craft consent URL."),
