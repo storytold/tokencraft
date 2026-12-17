@@ -101,17 +101,17 @@ export function forwardCraftAuth(env, request) {
     return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
   }
   target.pathname = requested.pathname;
-  return env.TOKENCRAFT_CRAFT_IDENTITY_SERVICE.fetch(target, {
+  return env.TOKENCRAFT_CRAFT_IDENTITY_SERVICE.fetch(new Request(target, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.TOKENCRAFT_CRAFT_IDENTITY_SECRET}`,
       "Content-Type": "application/json",
+      "Cache-Control": "no-store",
     },
     body: request.body,
-    signal: request.signal,
-    redirect: "error",
-    cache: "no-store",
-  });
+    duplex: "half",
+    redirect: "manual",
+  }));
 }
 
 export function gatewayRuntime(env) {

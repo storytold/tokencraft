@@ -143,12 +143,12 @@ test("Craft Auth egress forwards a scoped session check to the configured privat
     ...runtime,
     TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.example.test:8443",
     TOKENCRAFT_CRAFT_IDENTITY_SERVICE: {
-      async fetch(target, options) {
-        assert.equal(target.href, "https://bingo.example.test:8443/v1/products/tokencraft/sessions/check");
-        assert.equal(options.redirect, "error");
-        assert.equal(options.cache, "no-store");
-        assert.equal(options.headers.Authorization, `Bearer ${runtime.TOKENCRAFT_CRAFT_IDENTITY_SECRET}`);
-        assert.deepEqual(await new Response(options.body).json(), { session: "fixture" });
+      async fetch(request) {
+        assert.equal(request.url, "https://bingo.example.test:8443/v1/products/tokencraft/sessions/check");
+        assert.equal(request.redirect, "manual");
+        assert.equal(request.headers.get("Cache-Control"), "no-store");
+        assert.equal(request.headers.get("Authorization"), `Bearer ${runtime.TOKENCRAFT_CRAFT_IDENTITY_SECRET}`);
+        assert.deepEqual(await request.json(), { session: "fixture" });
         return Response.json({ localAccountId: "fixture" });
       },
     },
