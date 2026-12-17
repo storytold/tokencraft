@@ -401,6 +401,11 @@ jobs:
               fi
               bash scripts/smoke_hosted_console.sh "${identity_check[@]}" "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
                 "$RELEASE_REVISION" frontend/dist/release.json
+              if [[ "$TOKENCRAFT_CRAFT_IDENTITY_ENABLED" == true ]]; then
+                curl -fsS --max-time 15 -H "Origin: $PRODUCTION_ORIGIN" -H 'Content-Type: application/json' \
+                  --data '{"action":"sign_in"}' "$PRODUCTION_ORIGIN/v1/auth/craft/start" |
+                  jq -e '.authorization_url | startswith("https://auth.craft.ing/realms/artcraft/protocol/openid-connect/auth?")' >/dev/null
+              fi
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/catalog/offers" |
                 jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
                   --slurpfile profile deploy/cloudflare/artcraft-inference.json \

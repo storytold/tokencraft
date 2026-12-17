@@ -269,7 +269,7 @@ Dispatch [Cloudflare auth staging](https://github.com/storytold/tokencraft/blob/
 
 ### ArtCraft ID in production
 
-For the first Craft Auth cutover, use the same tested revision and image for the console and gateway. Register a brokered confidential client for `tokencraft` with `client_secret_basic` and the exact production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback`. Keep the production issuer and subject stable for existing users. A separate brokered OIDC client lets the current direct client keep its registered authentication method until the rollout.
+For the first Craft Auth cutover, use the same tested revision and image for the console and gateway. Register the `tokencraft` product in Craft Auth with the existing `craft-tokencraft` ArtCraft ID client, its `client_secret_post` authentication method, and the exact production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback`. Keep the production issuer and subject stable for existing users.
 
 | Setting | Value |
 | --- | --- |
