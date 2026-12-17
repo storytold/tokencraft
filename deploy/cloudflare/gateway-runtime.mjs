@@ -205,7 +205,7 @@ async function nameForRuntime(env) {
   const identity = encoder.encode(JSON.stringify([
     "tokencraft/cloudflare-gateway/v1", env.SOURCE_REVISION, env.TOKENCRAFT_GATEWAY_IMAGE,
     env.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID, env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, runtime,
-    runtime.processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN && env.TOKENCRAFT_CRAFT_IDENTITY_SECRET,
+    ...(runtime.processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN ? [env.TOKENCRAFT_CRAFT_IDENTITY_SECRET] : []),
   ]));
   const signature = await crypto.subtle.sign("HMAC", key, identity);
   const digest = Array.from(new Uint8Array(signature, 0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
