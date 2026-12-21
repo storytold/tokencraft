@@ -46815,7 +46815,7 @@
         "type": "apiKey",
         "in": "cookie",
         "name": "__Host-tokencraft-shared",
-        "description": "Opaque host-only session issued after Craft Identity sign-in"
+        "description": "Opaque host-only session issued after Craft ID sign-in"
       },
       "management_api_key": {
         "type": "http",

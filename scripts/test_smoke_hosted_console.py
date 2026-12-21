@@ -63,9 +63,9 @@ class ConsoleFixture(BaseHTTPRequestHandler):
             status, content_type, data = self.server.console_assets[route]
             headers["Content-Encoding"] = "gzip"
             data = compress(data)
-        elif route == "/v1/auth/craft" and self.server.bingo_availability is not None:
-            headers = self.server.bingo_headers.copy()
-            data = json.dumps(self.server.bingo_availability).encode()
+        elif route == "/v1/auth/craft" and self.server.craft_auth_availability is not None:
+            headers = self.server.craft_auth_headers.copy()
+            data = json.dumps(self.server.craft_auth_availability).encode()
         elif route in {"/v1/rate-limits", "/v1/auth/me"}:
             status = 401
             headers = {"Cache-Control": "private, no-store"}
@@ -96,15 +96,15 @@ def release_gate(console_ready, gateway_ready, revision=REVISION, *, console_ses
                  release_headers=None, asset_responses=None, asset_digests=None, build_manifest=None,
                  separate_api=False, cross_origin_allowed=True, stamped_api_origin=None,
                  static_preview=False, preview_headers=None, gateway_revision=None,
-                 require_bingo=False, bingo_availability=None, bingo_headers=None):
+                 require_craft_auth=False, craft_auth_availability=None, craft_auth_headers=None):
     with ExitStack() as stack:
         servers = []
         for responses in (console_ready, gateway_ready):
             server = stack.enter_context(serve(ThreadingHTTPServer(("127.0.0.1", 0), ConsoleFixture)))
             server.ready_calls = 0
             server.ready_responses = responses
-            server.bingo_availability = bingo_availability
-            server.bingo_headers = {"Cache-Control": "no-store"} if bingo_headers is None else bingo_headers
+            server.craft_auth_availability = craft_auth_availability
+            server.craft_auth_headers = {"Cache-Control": "no-store"} if craft_auth_headers is None else craft_auth_headers
             server.session_age = console_session_age if not servers else None
             server.route_revisions = (console_route_revisions or {}) if not servers else {}
             server.gateway_origin = bool(servers)
@@ -123,7 +123,7 @@ def release_gate(console_ready, gateway_ready, revision=REVISION, *, console_ses
         manifest = {"source_revision": REVISION, "index_sha256": sha256(CONSOLE_HTML).hexdigest(),
                     "assets_sha256": servers[0].console_digests}
         args = ["bash", str(ROOT / "scripts/smoke_hosted_console.sh")]
-        if require_bingo:
+        if require_craft_auth:
             args.append("--require-craft-auth")
         if separate_api:
             args.append("--separate-api")
@@ -157,7 +157,7 @@ def release_gate(console_ready, gateway_ready, revision=REVISION, *, console_ses
 class HostedConsoleReadinessTest(unittest.TestCase):
     fresh = {"TokenCraft-Source-Revision": REVISION, "Cache-Control": "no-store"}
 
-    def test_bingo_gate_requires_a_fresh_response_with_legacy_sign_in_disabled(self):
+    def test_craft_auth_gate_requires_a_fresh_response_with_legacy_sign_in_disabled(self):
         cases = [
             ({"enabled": True, "legacy_sign_in": False}, {"Cache-Control": "no-store"}, 0),
             ({"enabled": True, "legacy_sign_in": False},
@@ -175,8 +175,8 @@ class HostedConsoleReadinessTest(unittest.TestCase):
         ]
         for availability, headers, expected in cases:
             with self.subTest(availability=availability, headers=headers):
-                observed, _ = release_gate([(True, self.fresh)], [(True, self.fresh)], require_bingo=True,
-                                           bingo_availability=availability, bingo_headers=headers)
+                observed, _ = release_gate([(True, self.fresh)], [(True, self.fresh)], require_craft_auth=True,
+                                           craft_auth_availability=availability, craft_auth_headers=headers)
                 self.assertEqual(observed.returncode, expected, observed.stdout + observed.stderr)
                 if expected:
                     self.assertIn("must report fresh Craft Auth sign-in", observed.stderr)

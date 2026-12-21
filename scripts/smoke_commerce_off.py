@@ -27,8 +27,8 @@ from smoke_workflow_contract import ComputeFixture, FIXTURES, HOST, ROOT, comman
 
 
 @contextmanager
-def bingo_fixture(origin, certificate, key):
-    """A private loopback Bingo fixture; all identity, state and cookies are synthetic."""
+def craft_auth_fixture(origin, certificate, key):
+    """A loopback Craft Auth fixture with synthetic identities, state and cookies."""
     def handle(value):
         return urlsafe_b64encode(bytes([value]) * 32).decode().rstrip("=")
 
@@ -51,11 +51,13 @@ def bingo_fixture(origin, certificate, key):
             if path == "browser/options":
                 result = {"enterpriseSso": False}
             elif path == "browser/start":
+                assert data == {"intent": "sign-in", "reauthenticate": True}
                 query = urlencode({"state": handle(2), "redirect_uri": origin + "/v1/auth/craft/callback",
                                    "response_type": "code", "code_challenge_method": "S256",
+                                   "prompt": "login", "max_age": "0",
                                    "code_challenge": handle(7), "nonce": handle(8)})
                 result = {"authorizationUrl": f"{issuer}/protocol/openid-connect/auth?{query}",
-                          "browserBinding": handle(3)}
+                          "browserBinding": handle(3), "expiresIn": 900}
             elif path == "browser/finish":
                 assert data == {"state": handle(2), "code": "synthetic-code", "browserBinding": handle(3)}
                 result = {"signIn": handle(4), "linked": False, "provisioning": {
@@ -108,7 +110,7 @@ def fixture_cookie(headers, name):
     return next(value for value in headers.get_all("Set-Cookie", []) if value.startswith(name + "="))
 
 
-def bingo_session(call):
+def craft_auth_session(call):
     credentials = {"email": "legacy-denied@example.test", "password": token_hex(24)}
     call("/v1/auth/signup", 403, method="POST", body=credentials)
     assert not call("/v1/auth/craft", 200)[0]["legacy_sign_in"]
@@ -211,7 +213,7 @@ def verify(gateway, admin, folder, console):
         servers["partner"].RequestHandlerClass = KeyedProvider
         servers["partner"].fixture_key = token_hex(24)
         origin = stack.enter_context(ingress(gateway_port, console or folder, tls=(certificate, server_key)))
-        identity = stack.enter_context(bingo_fixture(origin, certificate, server_key))
+        identity = stack.enter_context(craft_auth_fixture(origin, certificate, server_key))
         env = dict(path, FOUNDATION_ENV="production", COOKIE_SECURE="true", APP_BASE_URL=origin,
                    TOKENCRAFT_CRAFT_IDENTITY_CA_FILE=str(ca), **identity,
                    DATABASE_URL=url("tokencraft_runtime", runtime_password), API_GATEWAY_PORT=str(gateway_port),
@@ -241,7 +243,7 @@ def verify(gateway, admin, folder, console):
                 connection.close()
 
         assert call("/v1/commerce", 200)[0] == {"managed_credits": False, "checkout": False}
-        session = bingo_session(call)
+        session = craft_auth_session(call)
         account = call("/v1/accounts", 200, headers=session)[0]["accounts"][0]["account_id"]
         scope = f"?account_id={account}"
         project = next(row["id"] for row in call("/v1/projects" + scope, 200, headers=session)[0] if row["is_default"])

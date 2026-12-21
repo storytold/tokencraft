@@ -26,6 +26,7 @@ pub(crate) const CALLBACK: &str = "/v1/auth/craft/callback";
 pub(crate) const GITHUB_CALLBACK: &str = "/v1/auth/craft/github/callback";
 pub(crate) const GOOGLE_CALLBACK: &str = "/v1/auth/craft/google/callback";
 pub(crate) const FLOW_SECONDS: i64 = 300;
+const MAX_SIGN_IN_SECONDS: i64 = 900;
 const WORKER_RELAY_ORIGIN: &str = "http://tokencraft-craft-auth.invalid";
 
 pub struct CraftIdentity {
@@ -45,6 +46,20 @@ pub struct CraftIdentity {
 struct BrowserStart {
   authorization_url: String,
   browser_binding: String,
+  expires_in: i64,
+}
+
+pub(crate) enum BrowserAction {
+  SignIn { fresh: bool },
+  Register,
+  Link,
+}
+
+pub(crate) struct BrowserFlow {
+  pub authorization_url: String,
+  pub state: String,
+  pub binding: String,
+  pub lifetime: i64,
 }
 
 #[derive(Deserialize)]
@@ -108,11 +123,11 @@ impl CraftIdentity {
       var_os("TOKENCRAFT_CRAFT_IDENTITY_SECRET"),
     ) {
       (None, None, None) => {
-        anyhow::ensure!(trust.is_none(), "TOKENCRAFT_CRAFT_IDENTITY_CA_FILE requires Craft Identity configuration");
+        anyhow::ensure!(trust.is_none(), "TOKENCRAFT_CRAFT_IDENTITY_CA_FILE requires Craft Auth configuration");
         return Ok(None);
       }
       (Some(api), Some(issuer), secret) => (api, issuer, secret),
-      _ => anyhow::bail!("set the Craft Identity origin and issuer"),
+      _ => anyhow::bail!("set the Craft Auth origin and issuer"),
     };
     let read = |value: std::ffi::OsString| {
       value
@@ -124,7 +139,7 @@ impl CraftIdentity {
       let mut pem = Vec::new();
       std::fs::File::open(path).context("open TOKENCRAFT_CRAFT_IDENTITY_CA_FILE")?
         .take(65_537).read_to_end(&mut pem)?;
-      anyhow::ensure!(pem.len() <= 65_536, "Craft Identity CA file exceeds 64 KiB");
+      anyhow::ensure!(pem.len() <= 65_536, "Craft Auth CA file exceeds 64 KiB");
       Ok(pem)
     }).transpose()?;
     let mut config = Self::new_with_ca(
@@ -173,14 +188,14 @@ impl CraftIdentity {
     let api = if api == WORKER_RELAY_ORIGIN && secret.is_none() {
       Url::parse(WORKER_RELAY_ORIGIN)?
     } else {
-      anyhow::ensure!(secret.as_deref().is_some_and(is_handle), "invalid Craft Identity product secret");
+      anyhow::ensure!(secret.as_deref().is_some_and(is_handle), "invalid Craft Auth product secret");
       trusted_url(api, local)?
     };
     let issuer = trusted_url(issuer, local)?;
     let app = trusted_url(origin, local)?;
     anyhow::ensure!(
       api.path() == "/" && app.path() == "/" && !issuer.path().ends_with('/'),
-      "invalid Craft Identity origin or issuer"
+      "invalid Craft Auth origin or issuer"
     );
     let mut http = Client::builder()
       .redirect(reqwest::redirect::Policy::none())
@@ -188,9 +203,9 @@ impl CraftIdentity {
       .connect_timeout(Duration::from_millis(750))
       .timeout(Duration::from_secs(2));
     if let Some(pem) = ca_bundle {
-      anyhow::ensure!(api.scheme() == "https", "Craft Identity CA requires an HTTPS origin");
-      let certificates = Certificate::from_pem_bundle(pem).context("decode Craft Identity CA file")?;
-      anyhow::ensure!(!certificates.is_empty(), "Craft Identity CA file must contain a certificate");
+      anyhow::ensure!(api.scheme() == "https", "Craft Auth CA requires an HTTPS origin");
+      let certificates = Certificate::from_pem_bundle(pem).context("decode Craft Auth CA file")?;
+      anyhow::ensure!(!certificates.is_empty(), "Craft Auth CA file must contain a certificate");
       http = http.tls_built_in_root_certs(false);
       for certificate in certificates {
         http = http.add_root_certificate(certificate);
@@ -304,11 +319,14 @@ impl CraftIdentity {
     self.call::<Options>("browser/options", json!({})).await.map(|options| options.enterprise_sso)
   }
 
-  pub(crate) async fn start(&self, reauthenticate: bool, organization: Option<&str>, register: bool) -> ApiResult<(String, String, String)> {
-    let mut input = json!({ "reauthenticate": reauthenticate });
-    if register {
-      input["intent"] = json!("register");
-    }
+  pub(crate) async fn start(&self, action: BrowserAction, organization: Option<&str>) -> ApiResult<BrowserFlow> {
+    let fresh = matches!(action, BrowserAction::SignIn { fresh: true } | BrowserAction::Link);
+    let mut input = match action {
+      BrowserAction::SignIn { fresh } => json!({ "intent": "sign-in", "reauthenticate": fresh }),
+      BrowserAction::Register => json!({ "intent": "register" }),
+      // Linking has its own short proof window, even when ordinary sign-in allows longer.
+      BrowserAction::Link => json!({ "reauthenticate": true }),
+    };
     if let Some(organization) = organization {
       if organization.len() > 255 {
         return Err(ApiError::BadRequest("Use the domain your organization provided.".into()));
@@ -338,18 +356,26 @@ impl CraftIdentity {
       || values("code_challenge_method") != ["S256"]
       || challenge.len() != 1 || !is_handle(&challenge[0])
       || nonce.len() != 1 || !is_handle(&nonce[0])
-      || (register && values("prompt") != ["create"])
+      || (matches!(action, BrowserAction::Register) && values("prompt") != ["create"])
+      || (fresh && (values("prompt") != ["login"] || values("max_age") != ["0"]))
+      || !(1..=MAX_SIGN_IN_SECONDS).contains(&result.expires_in)
       || state.len() != 1
       || !is_handle(&state[0])
       || !is_handle(&result.browser_binding)
     {
       return Err(unavailable());
     }
-    Ok((
-      url.to_string(),
-      state[0].to_string(),
-      result.browser_binding,
-    ))
+    let lifetime = if matches!(action, BrowserAction::SignIn { fresh: true }) && organization.is_none() {
+      result.expires_in
+    } else {
+      result.expires_in.min(FLOW_SECONDS)
+    };
+    Ok(BrowserFlow {
+      authorization_url: url.to_string(),
+      state: state[0].to_string(),
+      binding: result.browser_binding,
+      lifetime,
+    })
   }
 
   pub(crate) fn sign_in_methods_url(&self) -> String {
@@ -474,7 +500,7 @@ pub(crate) fn browser_cookie_name(state: &str) -> String {
 }
 
 fn trusted_url(input: &str, local: bool) -> anyhow::Result<Url> {
-  let url = Url::parse(input).map_err(|_| anyhow::anyhow!("invalid Craft Identity URL"))?;
+  let url = Url::parse(input).map_err(|_| anyhow::anyhow!("invalid Craft Auth URL"))?;
   let secure = url.scheme() == "https"
     || (local
       && url.scheme() == "http"
@@ -484,7 +510,7 @@ fn trusted_url(input: &str, local: bool) -> anyhow::Result<Url> {
       && !url.authority().contains('@')
       && url.query().is_none()
       && url.fragment().is_none(),
-    "Craft Identity URLs require HTTPS and must omit credentials, queries, and fragments"
+    "Craft Auth URLs require HTTPS and must omit credentials, queries, and fragments"
   );
   Ok(url)
 }
@@ -519,7 +545,7 @@ pub(crate) fn cookie(name: &str, value: &str, age: i64) -> String {
 }
 
 pub(crate) fn unavailable() -> ApiError {
-  ApiError::ServiceUnavailable("Craft Identity is temporarily unavailable".into())
+  ApiError::ServiceUnavailable("Craft ID is temporarily unavailable".into())
 }
 
 pub(crate) fn invalid_session() -> ApiError {
@@ -537,22 +563,22 @@ mod tests {
       "https://tokencraft.fixture.test", "fixture", false, None,
     );
     assert!(client(WORKER_RELAY_ORIGIN, None).is_ok());
-    assert!(client("https://bingo.fixture.test", None).is_err());
+    assert!(client("https://craft-auth.fixture.test", None).is_err());
     assert!(client("http://other.fixture.test", None).is_err());
     assert!(client(WORKER_RELAY_ORIGIN, Some(new_handle())).is_err());
   }
 
   #[test]
   fn rejects_userinfo_in_configured_identity_urls() {
-    assert!(trusted_url("https://bingo.fixture.test:8443", false).is_ok());
-    assert!(trusted_url("https://fixture@bingo.fixture.test:8443", false).is_err());
-    assert!(trusted_url("https://:fixture@bingo.fixture.test:8443", false).is_err());
+    assert!(trusted_url("https://craft-auth.fixture.test:8443", false).is_ok());
+    assert!(trusted_url("https://fixture@craft-auth.fixture.test:8443", false).is_err());
+    assert!(trusted_url("https://:fixture@craft-auth.fixture.test:8443", false).is_err());
   }
 
   #[test]
   fn consent_attempts_are_bound_to_the_handle_and_separate_from_lookups() {
     let configure = |session_secret| CraftIdentity::new(
-      "https://bingo.fixture.test", "https://login.fixture.test/realms/craft",
+      "https://craft-auth.fixture.test", "https://login.fixture.test/realms/craft",
       new_handle(), "https://console.fixture.test", session_secret, false,
     ).unwrap();
     let client = configure("fixture-session-secret");
@@ -572,7 +598,7 @@ mod tests {
       CraftIdentity::new_with_ca(api, "https://auth-staging.example/realms/craft-staging",
         Some(new_handle()), "https://tokencraft-staging.example", "fixture-session-secret", true, Some(ca))
     };
-    let error = configure("https://bingo-staging.example", b"").err().expect("empty bundle");
+    let error = configure("https://craft-auth-staging.example", b"").err().expect("empty bundle");
     assert!(error.to_string().contains("must contain a certificate"));
     let error = configure("http://localhost:8443", b"").err().expect("plaintext origin");
     assert!(error.to_string().contains("requires an HTTPS origin"));

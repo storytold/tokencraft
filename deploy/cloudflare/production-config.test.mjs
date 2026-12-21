@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderHostedConfig } from "./production-config.mjs";
 import { gatewayRuntime } from "./gateway-runtime.mjs";
+import { releaseManifest } from "./production-routes.mjs";
 
 const account = "a".repeat(32);
 const revision = "b".repeat(40);
@@ -12,14 +13,27 @@ const staging = {
   CLOUDFLARE_ACCOUNT_ID: account,
   TOKENCRAFT_STAGING_CONSOLE_ORIGIN: "https://tokencraft-console-staging.fixture.workers.dev",
   TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: "00000000-0000-4000-8000-000000000008",
-  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.bingo-staging.svc.cluster.local:8443",
+  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://craft-auth.staging.example.test:8443",
   TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth-staging.craft.ing/realms/artcraft",
   TOKENCRAFT_ARTCRAFT_PORTAL_URL: "https://app-staging.craft.ing/auth/craft",
 };
 
+test("the release manifest keeps the asset bytes and overrides edge revalidation", async () => {
+  const request = new Request("https://console.example.test/release.json");
+  const assets = { fetch(input) {
+    assert.equal(input, request);
+    return Response.json(release, { headers: { "Cache-Control": "public, max-age=0, must-revalidate" } });
+  } };
+  const response = await releaseManifest(assets, request);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.equal(response.headers.get("Content-Type"), "application/json");
+  assert.equal(await response.text(), JSON.stringify(release));
+});
+
 test("auth staging renders an independent Worker and runs the gateway in hosted staging mode", () => {
   const config = renderHostedConfig(stage, staging, release);
   assert.equal(config.name, "tokencraft-console-staging");
+  assert.ok(config.assets.run_worker_first.includes("/release.json"));
   assert.equal(config.workers_dev, true);
   assert.equal(config.routes, undefined);
   assert.equal(config.preview_urls, false);
@@ -63,7 +77,7 @@ test("auth staging rejects mismatched deployment and product inputs", () => {
     { TOKENCRAFT_STAGING_CONSOLE_ORIGIN: "https://auth-staging.craft.ing" },
     { TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth.craft.ing/realms/artcraft" },
     { TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth-staging.craft.ing:8443/realms/craft-staging" },
-    { TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.bingo.svc.cluster.local:8443" },
+    { TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://craft-auth.production.example.test:8443" },
     { TOKENCRAFT_ARTCRAFT_PORTAL_URL: "https://app.getartcraft.com/auth/craft" },
   ]) {
     assert.throws(() => renderHostedConfig(stage, { ...staging, ...overrides }, release),
@@ -92,7 +106,7 @@ test("production requires Craft Auth and ignores direct issuer settings", () => 
   const production = { image, revision };
   const bindings = {
     ...staging,
-    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.bingo.svc.cluster.local:8443",
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://craft-auth.production.example.test:8443",
     TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth.craft.ing/realms/artcraft",
     TOKENCRAFT_ARTCRAFT_PORTAL_URL: "https://app.getartcraft.com/auth/craft",
   };
@@ -106,6 +120,7 @@ test("production requires Craft Auth and ignores direct issuer settings", () => 
     TOKENCRAFT_ARTCRAFT_ISSUER: "https://old.example.test/realms/legacy",
   }, release);
   assert.equal(config.name, "tokencraft-console");
+  assert.ok(config.assets.run_worker_first.includes("/release.json"));
   assert.equal(config.vars.CONSOLE_ORIGIN, "https://tokencraft-console.brandon-396.workers.dev");
   assert.equal(config.vars.TOKENCRAFT_CLOUDFLARE_PROFILE, undefined);
   assert.equal(config.vars.TOKENCRAFT_ARTCRAFT_CLIENT_ID, undefined);

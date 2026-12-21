@@ -229,7 +229,7 @@ mod craft_id_vectors {
     use super::encode_uuid;
 
     #[test]
-    fn encodes_bingos_uuid_vector() {
+    fn encodes_craft_auth_uuid_vector() {
         assert_eq!(
             encode_uuid("usr", "550e8400-e29b-41d4-a716-446655440000").as_deref(),
             Some("usr_2n1t201rmv87aae5j4csam8000"),

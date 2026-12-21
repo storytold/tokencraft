@@ -52,7 +52,7 @@ test("retrying cancelled registration stays on the shared registration path", as
   await expectHandoff(page, starts, "create");
 });
 
-test("a Bingo signup opens registration with the requested destination and exposes recovery after cancellation", async ({ page }) => {
+test("a Craft Auth signup opens registration with the requested destination and exposes recovery after cancellation", async ({ page }) => {
   const starts = await mockIdentity(page);
   await page.route("**/v1/auth/craft", route => route.fulfill({
     json: { enabled: true, legacy_sign_in: false, enterprise_sso: false,
@@ -72,7 +72,7 @@ for (const { outcome, destination, invitation } of [
   { outcome: "network failure", destination: "/join?code=7F3K-QT9M", invitation: "7F3K-QT9M" },
   { outcome: "expired attempt", destination: returnTo, invitation: undefined },
 ] as const) {
-  test(`interrupted Bingo profile setup starts fresh sign-in after ${outcome}`, async ({ page }) => {
+  test(`interrupted Craft Auth profile setup starts fresh sign-in after ${outcome}`, async ({ page }) => {
     const starts = await mockIdentity(page);
     await page.route("**/v1/auth/craft", route => route.fulfill({
       json: { enabled: true, legacy_sign_in: false, enterprise_sso: false,

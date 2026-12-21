@@ -1,5 +1,5 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { gatewayRoutes } from "./production-routes.mjs";
+import { gatewayRoutes, releaseManifest, releaseManifestRoute } from "./production-routes.mjs";
 import { craftAuthHost, forwardCraftAuth, gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout, walletHost } from "./gateway-runtime.mjs";
 import { forwardWalletRead } from "./wallet-outbound.mjs";
 
@@ -122,7 +122,7 @@ export default {
 
   fetch(request, env) {
     const url = new URL(request.url);
-    // Static Assets uses the same route list for run_worker_first.
+    if (url.pathname === releaseManifestRoute) return releaseManifest(env.ASSETS, request);
     const isGatewayRoute = gatewayRoutes.some((path) =>
       path.endsWith("*") ? url.pathname.startsWith(path.slice(0, -1)) : url.pathname === path);
     if (!isGatewayRoute) return env.ASSETS.fetch(request);

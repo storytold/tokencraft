@@ -206,11 +206,12 @@ pub async fn save_browser_flow<'e>(
   proof: Option<&LocalProof>,
   invitation_code: Option<&str>,
   return_to: Option<&str>,
+  lifetime_seconds: i64,
 ) -> sqlx::Result<()> {
   sqlx::query("INSERT INTO craft_identity_browser_flows
     (state_digest, binding_digest, local_user_id, local_session_version, local_password_version, local_authenticated_at,
      local_sso_connection_id, invitation_code, return_to, expires_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + interval '5 minutes')")
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + $10::bigint * interval '1 second')")
     .bind(state)
     .bind(binding)
     .bind(proof.map(|proof| proof.local_user_id.as_str()))
@@ -220,6 +221,7 @@ pub async fn save_browser_flow<'e>(
     .bind(proof.and_then(|proof| proof.local_sso_connection_id.as_deref()))
     .bind(invitation_code)
     .bind(return_to)
+    .bind(lifetime_seconds)
     .execute(exec)
     .await?;
   Ok(())

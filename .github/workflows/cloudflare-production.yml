@@ -328,12 +328,10 @@ jobs:
               awk -v revision="$TOKENCRAFT_GATEWAY_SOURCE_REVISION" 'tolower($1) == "tokencraft-source-revision:" {sub(/\r$/, "", $2); if ($2 == revision) found = 1} END {exit !found}' \
                 "$RUNNER_TEMP/production-ready.headers" &&
               curl -fsS --max-time 20 "$PRODUCTION_ORIGIN/release.json" |
-                jq -e --arg revision "$RELEASE_REVISION" '.source_revision == $revision' >/dev/null; then
+                jq -e --arg revision "$RELEASE_REVISION" '.source_revision == $revision' >/dev/null &&
               bash scripts/smoke_hosted_console.sh --require-craft-auth "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
-                "$RELEASE_REVISION" frontend/dist/release.json
-              curl -fsS --max-time 15 -H "Origin: $PRODUCTION_ORIGIN" -H 'Content-Type: application/json' \
-                --data '{"action":"sign_in"}' "$PRODUCTION_ORIGIN/v1/auth/craft/start" |
-                jq -e '.authorization_url | startswith("https://auth.craft.ing/realms/artcraft/protocol/openid-connect/auth?")' >/dev/null
+                "$RELEASE_REVISION" frontend/dist/release.json; then
+              node scripts/smoke_craft_auth.mjs --production-start
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/catalog/offers" |
                 jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
                   --slurpfile profile deploy/cloudflare/artcraft-inference.json \

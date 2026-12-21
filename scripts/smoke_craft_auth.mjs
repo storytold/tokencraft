@@ -50,6 +50,24 @@ function endpoint(value, name) {
   return url;
 }
 
+async function startSignIn(request, app, id, clientId) {
+  const start = await request(new URL("/v1/auth/craft/start", app), post(app.origin, { action: "sign_in" }));
+  assert.equal(start.status, 200, "start the Craft Auth browser flow");
+  const authorize = new URL((await start.json()).authorization_url);
+  assert.ok(authorize.origin === id.origin && authorize.pathname === id.pathname + "/protocol/openid-connect/auth"
+    && !authorize.username && !authorize.password && !authorize.hash, "unexpected Craft ID authorization endpoint");
+  const expected = {
+    redirect_uri: new URL("/v1/auth/craft/callback", app).href,
+    response_type: "code", code_challenge_method: "S256", prompt: "login", max_age: "0",
+    ...(clientId && { client_id: clientId }),
+  };
+  for (const [name, value] of Object.entries(expected)) {
+    const values = authorize.searchParams.getAll(name);
+    assert.ok(values.length === 1 && values[0] === value, `unexpected Craft ID ${name}`);
+  }
+  return authorize;
+}
+
 export async function smokeCraftAuth({ consoleOrigin, issuer, email, password, userId, memberships }) {
   const app = endpoint(consoleOrigin, "TokenCraft origin");
   const id = endpoint(issuer, "Craft ID issuer");
@@ -66,16 +84,6 @@ export async function smokeCraftAuth({ consoleOrigin, issuer, email, password, u
   const settings = await availability.json();
   assert.equal(settings.enabled, true);
   assert.equal(settings.legacy_sign_in, false, "hosted sign-in must require Craft Auth");
-
-  async function startSignIn() {
-    const start = await request(api("/v1/auth/craft/start"), post(app.origin, { action: "sign_in", reauthenticate: true }));
-    assert.equal(start.status, 200, "start the Craft Auth browser flow");
-    const authorize = new URL((await start.json()).authorization_url);
-    assert.equal(authorize.origin, id.origin);
-    assert.equal(authorize.pathname, id.pathname + "/protocol/openid-connect/auth");
-    assert.equal(authorize.searchParams.get("redirect_uri"), api("/v1/auth/craft/callback").href);
-    return authorize;
-  }
 
   async function signIn(authorize) {
     let next = location(await request(authorize), authorize);
@@ -123,8 +131,8 @@ export async function smokeCraftAuth({ consoleOrigin, issuer, email, password, u
     }
   }
 
-  const firstAttempt = await startSignIn();
-  const secondAttempt = await startSignIn();
+  const firstAttempt = await startSignIn(request, app, id);
+  const secondAttempt = await startSignIn(request, app, id);
   await signIn(firstAttempt);
   await signIn(secondAttempt);
   await verifyExistingAccess();
@@ -137,24 +145,31 @@ export async function smokeCraftAuth({ consoleOrigin, issuer, email, password, u
   assert.equal(revoked.status, 200, "revoke the fixture issuer session");
   const denied = await request(api("/v1/auth/me"));
   assert.equal(denied.status, 401, "the same TokenCraft session must be denied after issuer revocation");
-  await signIn(await startSignIn());
+  await signIn(await startSignIn(request, app, id));
   await verifyExistingAccess();
   return { checks };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
-    const result = await smokeCraftAuth({
-      consoleOrigin: process.env.TOKENCRAFT_STAGING_CONSOLE_ORIGIN,
-      issuer: process.env.TOKENCRAFT_CRAFT_IDENTITY_ISSUER,
-      email: process.env.TOKENCRAFT_STAGING_FIXTURE_EMAIL,
-      password: process.env.TOKENCRAFT_STAGING_FIXTURE_PASSWORD,
-      userId: process.env.TOKENCRAFT_STAGING_FIXTURE_USER_ID,
-      memberships: JSON.parse(process.env.TOKENCRAFT_STAGING_FIXTURE_MEMBERSHIPS || "null"),
-    });
-    console.log(JSON.stringify(result));
+    if (process.argv[2] === "--production-start") {
+      const app = endpoint(process.env.PRODUCTION_ORIGIN, "TokenCraft origin");
+      const id = new URL("https://auth.craft.ing/realms/artcraft");
+      await startSignIn(cookieJar([app.origin]), app, id, "craft-tokencraft");
+      console.log("PASS hosted Craft Auth sign-in prompt, client, callback and PKCE");
+    } else {
+      const result = await smokeCraftAuth({
+        consoleOrigin: process.env.TOKENCRAFT_STAGING_CONSOLE_ORIGIN,
+        issuer: process.env.TOKENCRAFT_CRAFT_IDENTITY_ISSUER,
+        email: process.env.TOKENCRAFT_STAGING_FIXTURE_EMAIL,
+        password: process.env.TOKENCRAFT_STAGING_FIXTURE_PASSWORD,
+        userId: process.env.TOKENCRAFT_STAGING_FIXTURE_USER_ID,
+        memberships: JSON.parse(process.env.TOKENCRAFT_STAGING_FIXTURE_MEMBERSHIPS || "null"),
+      });
+      console.log(JSON.stringify(result));
+    }
   } catch (error) {
-    console.error(error instanceof assert.AssertionError ? error.message : "Craft Auth smoke could not reach or read the staging fixture");
+    console.error(error instanceof assert.AssertionError ? error.message : "Craft Auth smoke could not reach or read the sign-in flow");
     process.exitCode = 1;
   }
 }

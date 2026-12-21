@@ -29,7 +29,7 @@ pub async fn logout_handler(State(state): State<AppState>, headers: HeaderMap) -
     cookie::SessionCookie::Token(token) => {
       let client = state.craft_identity.as_ref().ok_or_else(craft::unavailable)?;
       client.require_origin(&headers)?;
-      // Bingo's revocation is idempotent. A retry still has the handle even if the live check would now fail.
+      // Craft Auth handles revocation idempotently. A retry still has the handle even if the live check would now fail.
       client.revoke(token).await?;
       queries::revoke_bound_session(&state.pool, &client.handle_digest(token)).await?;
       true

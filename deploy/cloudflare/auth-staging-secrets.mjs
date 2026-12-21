@@ -23,7 +23,7 @@ export function stagingWorkerSecrets(env) {
     throw new Error("Use independent staging session and payload keys");
   }
   if (!/^[A-Za-z0-9_-]{43}$/.test(TOKENCRAFT_CRAFT_IDENTITY_SECRET ?? "")) {
-    throw new Error("Configure the staging Bingo product credential");
+    throw new Error("Configure the staging Craft Auth product credential");
   }
   const secrets = { DATABASE_URL, SESSION_SECRET, TOKENCRAFT_DEMO_PAYLOAD_KEY, TOKENCRAFT_CRAFT_IDENTITY_SECRET };
   for (const [clientId, clientSecret] of legacyProviders) {

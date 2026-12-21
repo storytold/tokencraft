@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { gatewayRoutes } from "./production-routes.mjs";
+import { gatewayRoutes, releaseManifestRoute } from "./production-routes.mjs";
 import { stagesStripeCheckout } from "./gateway-runtime.mjs";
 import { compareRelease } from "./production-release.mjs";
 
@@ -138,7 +138,7 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
       directory: fileURLToPath(assets),
       binding: "ASSETS",
       not_found_handling: "single-page-application",
-      run_worker_first: gatewayRoutes,
+      run_worker_first: [...gatewayRoutes, releaseManifestRoute],
     },
     durable_objects: { bindings: [
       { name: "GATEWAY", class_name: "Gateway" },

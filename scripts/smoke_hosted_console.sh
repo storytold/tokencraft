@@ -4,7 +4,7 @@ set -euo pipefail
 separate_api=0
 static_preview=0
 require_craft_auth=0
-if [[ ${1:-} == --require-craft-auth || ${1:-} == --require-bingo ]]; then
+if [[ ${1:-} == --require-craft-auth ]]; then
   require_craft_auth=1
   shift
 fi

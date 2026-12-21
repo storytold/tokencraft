@@ -34,5 +34,5 @@ test("auth staging requires writer TLS and independent gateway credentials befor
   assert.throws(() => stagingWorkerSecrets({ ...required, SESSION_SECRET: required.TOKENCRAFT_DEMO_PAYLOAD_KEY.toUpperCase() }),
     /independent staging/u);
   assert.throws(() => stagingWorkerSecrets({ ...required, TOKENCRAFT_CRAFT_IDENTITY_SECRET: "wrong-credential" }),
-    /staging Bingo/u);
+    /staging Craft Auth/u);
 });

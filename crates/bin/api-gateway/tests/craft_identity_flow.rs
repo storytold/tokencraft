@@ -60,6 +60,8 @@ struct IdentityFixture {
   revocation_calls: usize,
   unavailable: bool,
   reauthenticated: bool,
+  expires_in: Option<i64>,
+  omit_login_prompt: bool,
   finishes: usize,
   local_proof_at: Option<chrono::DateTime<chrono::Utc>>,
   provisioning_profile: Option<Value>,
@@ -113,8 +115,12 @@ async fn identity_endpoint(
       if input["intent"] == "register" {
         assert!(!fixture.reauthenticated && organization.is_none());
         url.query_pairs_mut().append_pair("prompt", "create");
+      } else if fixture.reauthenticated && !fixture.omit_login_prompt {
+        url.query_pairs_mut().append_pair("prompt", "login").append_pair("max_age", "0");
       }
-      json!({ "authorizationUrl": url.as_str(), "browserBinding": handle(20 + fixture.started) })
+      let ordinary = input["intent"] == "sign-in" && fixture.reauthenticated && organization.is_none();
+      let expires_in = fixture.expires_in.unwrap_or(if ordinary { 900 } else { 300 });
+      json!({ "authorizationUrl": url.as_str(), "browserBinding": handle(20 + fixture.started), "expiresIn": expires_in })
     }
     "browser/finish" => {
       assert_eq!(
@@ -303,7 +309,7 @@ async fn provisions_the_invited_profile_once_and_recovers_a_lost_completion() {
     flow_digest(&expired_state).as_ref(), &app,
     get(&format!("{CALLBACK}?code=synthetic-code&state={expired_state}"), Some(&binding)),
   ).await;
-  assert_eq!(fixture.lock().unwrap().finishes, 0, "expired flow reached Bingo");
+  assert_eq!(fixture.lock().unwrap().finishes, 0, "expired flow reached Craft Auth");
   assert_eq!(expired.headers()[header::LOCATION], "/login?craft=failed");
 
   let (cookie, attempt) = start_profile(&app, Some(code), "/login?craft=join", Some("/connect")).await;
@@ -432,7 +438,7 @@ async fn connects_a_google_only_profile_with_a_recent_signed_browser_bound_ident
 
   let pool = db::test_fixtures::create_test_pool().await;
   let identity = Arc::new(Mutex::new(IdentityFixture { started: GOOGLE_FLOW_OFFSET, ..Default::default() }));
-  let (bingo, bingo_task) = listen(Router::new()
+  let (craft_auth, craft_auth_task) = listen(Router::new()
     .route("/v1/products/tokencraft/*route", route_post(identity_endpoint)).with_state(identity.clone())).await;
 
   let expected_proof = Arc::new(Mutex::new((String::new(), String::new())));
@@ -474,7 +480,7 @@ async fn connects_a_google_only_profile_with_a_recent_signed_browser_bound_ident
   state.google = Some(Arc::new(GoogleAuth::with_static_jwks(LEGACY_CLIENT_ID.into(), jwks)));
   let proof = GoogleProofAuth::with_token_endpoint(GoogleAuth::with_static_jwks(MIGRATION_CLIENT_ID.into(), jwks),
     "synthetic-google-client-secret".into(), format!("{google}/token")).unwrap();
-  state.craft_identity = Some(Arc::new(CraftIdentity::new(&bingo, ISSUER, handle(1), APP, SESSION_SECRET, true).unwrap().with_legacy_google(proof)));
+  state.craft_identity = Some(Arc::new(CraftIdentity::new(&craft_auth, ISSUER, handle(1), APP, SESSION_SECRET, true).unwrap().with_legacy_google(proof)));
   let app = api_gateway::build_router(state);
   let request = async |req| app.clone().oneshot(req).await.unwrap();
   assert_eq!(body_json(request(get("/v1/auth/craft", None)).await).await["legacy_google_proof"], true);
@@ -545,7 +551,7 @@ async fn connects_a_google_only_profile_with_a_recent_signed_browser_bound_ident
   assert_eq!(body_json(request(get("/v1/accounts", Some(&shared))).await).await, memberships);
   assert_eq!(request(get("/v1/auth/me", Some(&legacy_cookie))).await.status(), 401);
   google_task.abort();
-  bingo_task.abort();
+  craft_auth_task.abort();
 }
 
 #[tokio::test]
@@ -553,7 +559,7 @@ async fn connects_a_passwordless_github_account_only_with_current_provider_owner
   let pool = db::test_fixtures::create_test_pool().await;
   const GITHUB_FLOW_OFFSET: u8 = 80;
   let identity = Arc::new(Mutex::new(IdentityFixture { started: GITHUB_FLOW_OFFSET, ..Default::default() }));
-  let (bingo, bingo_task) = listen(Router::new()
+  let (craft_auth, craft_auth_task) = listen(Router::new()
     .route("/v1/products/tokencraft/*route", route_post(identity_endpoint)).with_state(identity.clone())).await;
 
   let challenge = Arc::new(Mutex::new(String::new()));
@@ -598,7 +604,7 @@ async fn connects_a_passwordless_github_account_only_with_current_provider_owner
     }))).await;
 
   let mut state = test_state(pool.clone());
-  state.craft_identity = Some(Arc::new(CraftIdentity::new(&bingo, ISSUER, handle(1), APP, SESSION_SECRET, true).unwrap()));
+  state.craft_identity = Some(Arc::new(CraftIdentity::new(&craft_auth, ISSUER, handle(1), APP, SESSION_SECRET, true).unwrap()));
   state.github = Some(Arc::new(GithubAuth::with_endpoints(
     "fixture-github-client".into(), "fixture-github-secret".into(), format!("{github}/login/oauth/access_token"), github,
   )));
@@ -702,7 +708,56 @@ async fn connects_a_passwordless_github_account_only_with_current_provider_owner
   assert_eq!(after, before);
   assert_eq!(request(get("/v1/auth/me", Some(&legacy_cookie))).await.status(), 401);
   github_task.abort();
-  bingo_task.abort();
+  craft_auth_task.abort();
+}
+
+#[tokio::test]
+async fn hosted_sign_in_requires_fresh_login_and_uses_the_craft_auth_deadline() {
+  let pool = db::test_fixtures::create_test_pool().await;
+  let fixture = Arc::new(Mutex::new(IdentityFixture { started: 100, ..Default::default() }));
+  let (base, task) = listen(Router::new().route("/v1/products/tokencraft/*route", route_post(identity_endpoint))
+    .with_state(fixture.clone())).await;
+  let mut state = test_state(pool.clone());
+  state.environment = config::Environment::Prod;
+  state.craft_identity = Some(Arc::new(CraftIdentity::new(&base, ISSUER, handle(1), APP, SESSION_SECRET, true).unwrap()));
+  let app = api_gateway::build_router(state);
+  let start = async |payload| app.clone().oneshot(with_origin(post("/v1/auth/craft/start", payload, None), APP)).await.unwrap();
+
+  for (payload, deadline, expected, prompt) in [
+    (json!({ "link": false, "return_to": "/dashboard" }), None, 900, "login"),
+    (json!({ "action": "sign_in", "reauthenticate": false }), Some(300), 300, "login"),
+    (json!({ "action": "sign_in" }), Some(123), 123, "login"),
+    (json!({ "action": "sign_in", "intent": "register" }), Some(900), 300, "create"),
+    (json!({ "action": "sign_in", "organization": "design.example.test" }), Some(900), 300, "login"),
+  ] {
+    fixture.lock().unwrap().expires_in = deadline;
+    let response = start(payload).await;
+    assert_eq!(response.status(), 200);
+    let binding = get_cookie(&response, BROWSER);
+    assert!(response.headers().get_all(header::SET_COOKIE).iter().any(|cookie| {
+      let cookie = cookie.to_str().unwrap();
+      cookie.starts_with(&binding) && cookie.ends_with(&format!("Max-Age={expected}"))
+    }));
+    let url = reqwest::Url::parse(body_json(response).await["authorization_url"].as_str().unwrap()).unwrap();
+    let params: HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params["prompt"], prompt);
+    let remaining: f64 = sqlx::query_scalar(
+      "SELECT extract(epoch FROM expires_at - clock_timestamp())::float8 FROM craft_identity_browser_flows WHERE state_digest = $1",
+    ).bind(flow_digest(&params["state"]).as_ref()).fetch_one(&pool).await.unwrap();
+    assert!((f64::from(expected) - 5.0..=f64::from(expected)).contains(&remaining));
+  }
+
+  for (deadline, omit_login_prompt) in [(0, false), (901, false), (300, true)] {
+    {
+      let mut service = fixture.lock().unwrap();
+      service.expires_in = Some(deadline);
+      service.omit_login_prompt = omit_login_prompt;
+    }
+    let response = start(json!({ "action": "sign_in" })).await;
+    assert_eq!(response.status(), 503);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+  }
+  task.abort();
 }
 
 #[tokio::test]
@@ -820,6 +875,10 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
   let produce_confirmation = async || {
     let begin = request(start(connect(), APP)).await;
     assert_eq!(begin.status(), 200);
+    assert!(begin.headers().get_all(header::SET_COOKIE).iter().any(|cookie| {
+      let cookie = cookie.to_str().unwrap();
+      cookie.starts_with(BROWSER) && cookie.ends_with("Max-Age=300")
+    }));
     let binding = get_cookie(&begin, BROWSER);
     let data = body_json(begin).await;
     let url = reqwest::Url::parse(data["authorization_url"].as_str().unwrap()).unwrap();

@@ -47,7 +47,7 @@ pub async fn change_password_handler(
   Json(body): Json<ChangePasswordBody>,
 ) -> ApiResult<Response> {
   if auth.shared {
-    return Err(ApiError::Forbidden("manage your password in Craft Identity".into()));
+    return Err(ApiError::Forbidden("manage your password in Craft ID".into()));
   }
   let meta = req_meta(&headers);
   let reminted = service::change_password(

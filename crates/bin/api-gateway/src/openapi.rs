@@ -185,7 +185,7 @@ impl Modify for SessionCookieSecurity {
       "craft_session_cookie",
       SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
         crate::auth::craft_identity::SESSION_COOKIE,
-        "Opaque host-only session issued after Craft Identity sign-in",
+        "Opaque host-only session issued after Craft ID sign-in",
       ))),
     );
     let legacy = SecurityRequirement::new("session_cookie", std::iter::empty::<&str>());

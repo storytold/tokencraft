@@ -13,7 +13,7 @@ const runtime = {
   TOKENCRAFT_ARTCRAFT_INFERENCE: "true",
   TOKENCRAFT_PROVIDER_CREDENTIAL_KEY: "fixture-vault-key",
   FAL_KEY: "fixture-fal-key",
-  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.example.test",
+  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://craft-auth.example.test",
   TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://identity.example.test/realms/example",
   TOKENCRAFT_CRAFT_IDENTITY_SECRET: "s".repeat(43),
   TOKENCRAFT_CRAFT_IDENTITY_SERVICE: { fetch() {} },
@@ -143,16 +143,16 @@ test("Craft Auth fails closed without the private binding and keeps identity inp
   assert.throws(() => gatewayRuntime(legacyOnly), /Craft Auth VPC binding/);
   assert.deepEqual(gatewayRuntime({ ...legacyOnly, ...runtime }).processEnv, processEnv);
   assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_SERVICE: undefined }), /Craft Auth VPC binding/);
-  assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "http://bingo.example.test" }), /exact HTTPS origin/);
+  assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "http://craft-auth.example.test" }), /exact HTTPS origin/);
 });
 
 test("Craft Auth egress forwards a scoped session check to the configured private port", async () => {
   const env = {
     ...runtime,
-    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.example.test:8443",
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://craft-auth.example.test:8443",
     TOKENCRAFT_CRAFT_IDENTITY_SERVICE: {
       async fetch(request) {
-        assert.equal(request.url, "https://bingo.example.test:8443/v1/products/tokencraft/sessions/check");
+        assert.equal(request.url, "https://craft-auth.example.test:8443/v1/products/tokencraft/sessions/check");
         assert.equal(request.redirect, "manual");
         assert.equal(request.headers.get("Cache-Control"), "no-store");
         assert.equal(request.headers.get("Authorization"), `Bearer ${runtime.TOKENCRAFT_CRAFT_IDENTITY_SECRET}`);
