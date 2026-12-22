@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Acquire;
 use utoipa::{IntoParams, ToSchema};
 
-use crate::auth::cookie::{clear_cookie, SessionCookie};
+use crate::auth::cookie::{clear_cookie, read_cookie, SessionCookie};
 use crate::auth::craft_identity::{
   self as craft, BrowserAction, CraftIdentity, Provisioning, CONFIRM_COOKIE, FLOW_SECONDS, GITHUB_PROOF_COOKIE,
   GOOGLE_PROOF_COOKIE, PROVISION_COOKIE, SESSION_COOKIE,
@@ -164,11 +164,14 @@ pub async fn craft_start(
         Some(_) => return Err(ApiError::BadRequest("invalid invitation".into())),
         None => None,
       };
-      // A Craft ID session can survive product logout. Hosted sign-in must show the login screen.
       let action = if register {
         BrowserAction::Register
       } else {
-        BrowserAction::SignIn { fresh: state.requires_craft_sign_in() || reauthenticate }
+        // Reuse the issuer session unless this browser explicitly signed out
+        // of TokenCraft or the caller needs a fresh proof.
+        let signed_out = !matches!(read_cookie(&headers, craft::SIGNED_OUT_COOKIE), SessionCookie::Missing);
+        let fresh = signed_out || reauthenticate || (organization.is_some() && state.requires_craft_sign_in());
+        BrowserAction::SignIn { fresh }
       };
       (None, code, organization, action)
     }
@@ -730,6 +733,7 @@ fn required_cookie<'a>(headers: &'a HeaderMap, name: &str) -> ApiResult<&'a str>
 
 fn signed_in(state: &AppState, mut response: Response, cookie: &str) -> Response {
   set_cookie_header(&mut response, cookie);
+  set_cookie_header(&mut response, &craft::cookie(craft::SIGNED_OUT_COOKIE, "", 0));
   set_cookie_header(&mut response, &craft::cookie(CONFIRM_COOKIE, "", 0));
   set_cookie_header(&mut response, &craft::cookie(PROVISION_COOKIE, "", 0));
   set_cookie_header(

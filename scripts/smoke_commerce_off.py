@@ -51,10 +51,9 @@ def craft_auth_fixture(origin, certificate, key):
             if path == "browser/options":
                 result = {"enterpriseSso": False}
             elif path == "browser/start":
-                assert data == {"intent": "sign-in", "reauthenticate": True}
+                assert data == {"intent": "sign-in", "reauthenticate": False}
                 query = urlencode({"state": handle(2), "redirect_uri": origin + "/v1/auth/craft/callback",
                                    "response_type": "code", "code_challenge_method": "S256",
-                                   "prompt": "login", "max_age": "0",
                                    "code_challenge": handle(7), "nonce": handle(8)})
                 result = {"authorizationUrl": f"{issuer}/protocol/openid-connect/auth?{query}",
                           "browserBinding": handle(3), "expiresIn": 900}

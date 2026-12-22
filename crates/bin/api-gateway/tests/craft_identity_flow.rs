@@ -33,6 +33,7 @@ const GOOGLE_BROWSER: &str = "__Host-tokencraft-google-proof";
 const CONFIRM: &str = "__Host-tokencraft-shared-confirm";
 const PROVISION: &str = "__Host-tokencraft-shared-provision";
 const SESSION: &str = "__Host-tokencraft-shared";
+const SIGNED_OUT: &str = "__Host-tokencraft-signed-out";
 const SESSION_SECRET: &str = "fixture-tokencraft-session-key";
 const PASSWORD: &str = "synthetic password for ownership";
 const MCP_RESOURCE: &str = "https://token.fixture.test/mcp";
@@ -118,7 +119,7 @@ async fn identity_endpoint(
       } else if fixture.reauthenticated && !fixture.omit_login_prompt {
         url.query_pairs_mut().append_pair("prompt", "login").append_pair("max_age", "0");
       }
-      let ordinary = input["intent"] == "sign-in" && fixture.reauthenticated && organization.is_none();
+      let ordinary = input["intent"] == "sign-in" && organization.is_none();
       let expires_in = fixture.expires_in.unwrap_or(if ordinary { 900 } else { 300 });
       json!({ "authorizationUrl": url.as_str(), "browserBinding": handle(20 + fixture.started), "expiresIn": expires_in })
     }
@@ -712,7 +713,7 @@ async fn connects_a_passwordless_github_account_only_with_current_provider_owner
 }
 
 #[tokio::test]
-async fn hosted_sign_in_requires_fresh_login_and_uses_the_craft_auth_deadline() {
+async fn hosted_sign_in_reuses_craft_id_unless_fresh_login_is_required_and_respects_deadlines() {
   let pool = db::test_fixtures::create_test_pool().await;
   let fixture = Arc::new(Mutex::new(IdentityFixture { started: 100, ..Default::default() }));
   let (base, task) = listen(Router::new().route("/v1/products/tokencraft/*route", route_post(identity_endpoint))
@@ -724,11 +725,12 @@ async fn hosted_sign_in_requires_fresh_login_and_uses_the_craft_auth_deadline() 
   let start = async |payload| app.clone().oneshot(with_origin(post("/v1/auth/craft/start", payload, None), APP)).await.unwrap();
 
   for (payload, deadline, expected, prompt) in [
-    (json!({ "link": false, "return_to": "/dashboard" }), None, 900, "login"),
-    (json!({ "action": "sign_in", "reauthenticate": false }), Some(300), 300, "login"),
-    (json!({ "action": "sign_in" }), Some(123), 123, "login"),
-    (json!({ "action": "sign_in", "intent": "register" }), Some(900), 300, "create"),
-    (json!({ "action": "sign_in", "organization": "design.example.test" }), Some(900), 300, "login"),
+    (json!({ "link": false, "return_to": "/dashboard" }), None, 900, None),
+    (json!({ "action": "sign_in", "reauthenticate": false }), Some(300), 300, None),
+    (json!({ "action": "sign_in" }), Some(123), 123, None),
+    (json!({ "action": "sign_in", "reauthenticate": true }), None, 900, Some("login")),
+    (json!({ "action": "sign_in", "intent": "register" }), Some(900), 300, Some("create")),
+    (json!({ "action": "sign_in", "organization": "design.example.test" }), Some(900), 300, Some("login")),
   ] {
     fixture.lock().unwrap().expires_in = deadline;
     let response = start(payload).await;
@@ -740,7 +742,8 @@ async fn hosted_sign_in_requires_fresh_login_and_uses_the_craft_auth_deadline() 
     }));
     let url = reqwest::Url::parse(body_json(response).await["authorization_url"].as_str().unwrap()).unwrap();
     let params: HashMap<_, _> = url.query_pairs().collect();
-    assert_eq!(params["prompt"], prompt);
+    assert_eq!(params.get("prompt").map(|s| s.as_ref()), prompt);
+    assert_eq!(params.get("max_age").map(|s| s.as_ref()), (prompt == Some("login")).then_some("0"));
     let remaining: f64 = sqlx::query_scalar(
       "SELECT extract(epoch FROM expires_at - clock_timestamp())::float8 FROM craft_identity_browser_flows WHERE state_digest = $1",
     ).bind(flow_digest(&params["state"]).as_ref()).fetch_one(&pool).await.unwrap();
@@ -753,7 +756,7 @@ async fn hosted_sign_in_requires_fresh_login_and_uses_the_craft_auth_deadline() 
       service.expires_in = Some(deadline);
       service.omit_login_prompt = omit_login_prompt;
     }
-    let response = start(json!({ "action": "sign_in" })).await;
+    let response = start(json!({ "action": "sign_in", "reauthenticate": omit_login_prompt })).await;
     assert_eq!(response.status(), 503);
     assert!(!response.headers().contains_key(header::SET_COOKIE));
   }
@@ -1053,6 +1056,14 @@ async fn connects_the_proven_tokencraft_user_and_checks_their_existing_access() 
     assert!(retry.headers().get_all(header::SET_COOKIE).iter().any(|cookie| {
       cookie.to_str().unwrap() == format!("{SESSION}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0")
     }));
+    assert!(retry.headers().get_all(header::SET_COOKIE).iter().any(|cookie| {
+      cookie.to_str().unwrap() == format!("{SIGNED_OUT}=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=36000")
+    }));
+    let marker = get_cookie(&retry, SIGNED_OUT);
+    let next = request(with_origin(post("/v1/auth/craft/start",
+      json!({ "action": "sign_in", "reauthenticate": false }), Some(&marker)), APP)).await;
+    assert_eq!(next.status(), 200);
+    assert!(fixture.lock().unwrap().reauthenticated);
     assert!(local_revoked().await);
   }
   task.abort();
@@ -1141,6 +1152,9 @@ async fn reconciles_a_direct_artcraft_id_profile_by_subject_after_fresh_sign_in(
   let confirmed = request(with_origin(post("/v1/auth/craft/confirm",
     json!({ "confirmed": true }), Some(&consent)), APP)).await;
   assert_eq!(confirmed.status(), 204);
+  assert!(confirmed.headers().get_all(header::SET_COOKIE).iter().any(|cookie| {
+    cookie.to_str().unwrap() == format!("{SIGNED_OUT}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0")
+  }));
   let shared = get_cookie(&confirmed, SESSION);
   let me = body_json(request(get("/v1/auth/me", Some(&shared))).await).await;
   assert_eq!(me["user"]["id"], user.as_str());

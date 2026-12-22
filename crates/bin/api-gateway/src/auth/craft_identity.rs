@@ -18,6 +18,7 @@ use super::google::GoogleProofAuth;
 use crate::error::{ApiError, ApiResult};
 
 pub(crate) const SESSION_COOKIE: &str = "__Host-tokencraft-shared";
+pub(crate) const SIGNED_OUT_COOKIE: &str = "__Host-tokencraft-signed-out";
 pub(crate) const CONFIRM_COOKIE: &str = "__Host-tokencraft-shared-confirm";
 pub(crate) const PROVISION_COOKIE: &str = "__Host-tokencraft-shared-provision";
 pub(crate) const GITHUB_PROOF_COOKIE: &str = "__Host-tokencraft-github-proof";
@@ -365,7 +366,7 @@ impl CraftIdentity {
     {
       return Err(unavailable());
     }
-    let lifetime = if matches!(action, BrowserAction::SignIn { fresh: true }) && organization.is_none() {
+    let lifetime = if matches!(action, BrowserAction::SignIn { .. }) && organization.is_none() {
       result.expires_in
     } else {
       result.expires_in.min(FLOW_SECONDS)

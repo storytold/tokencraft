@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 
 export const checks = [
   "brokered_sign_in",
+  "browser_session_reuse",
   "existing_user_and_roles",
   "non_admin_remains_restricted",
   "issuer_revocation",
@@ -58,9 +59,11 @@ async function startSignIn(request, app, id, clientId) {
     && !authorize.username && !authorize.password && !authorize.hash, "unexpected Craft ID authorization endpoint");
   const expected = {
     redirect_uri: new URL("/v1/auth/craft/callback", app).href,
-    response_type: "code", code_challenge_method: "S256", prompt: "login", max_age: "0",
+    response_type: "code", code_challenge_method: "S256",
     ...(clientId && { client_id: clientId }),
   };
+  assert.ok(!authorize.searchParams.has("prompt") && !authorize.searchParams.has("max_age"),
+    "ordinary sign-in must allow Craft ID session reuse");
   for (const [name, value] of Object.entries(expected)) {
     const values = authorize.searchParams.getAll(name);
     assert.ok(values.length === 1 && values[0] === value, `unexpected Craft ID ${name}`);
@@ -99,8 +102,13 @@ export async function smokeCraftAuth({ consoleOrigin, issuer, email, password, u
         ? form({ consent: "yes" }) : undefined;
       next = location(await request(next, method), next);
     }
+    await finishSignIn(next);
+  }
+
+  async function finishSignIn(next) {
     assert.equal(next.origin, app.origin);
     assert.equal(next.pathname, "/v1/auth/craft/callback");
+    assert.ok(next.searchParams.has("code") && !next.searchParams.has("error"), "expected an authorization code");
     const returned = await request(next);
     const destination = location(returned, next);
     assert.equal(destination.origin, app.origin);
@@ -134,7 +142,8 @@ export async function smokeCraftAuth({ consoleOrigin, issuer, email, password, u
   const firstAttempt = await startSignIn(request, app, id);
   const secondAttempt = await startSignIn(request, app, id);
   await signIn(firstAttempt);
-  await signIn(secondAttempt);
+  // The same browser should reach the app callback without a second interaction.
+  await finishSignIn(location(await request(secondAttempt), secondAttempt));
   await verifyExistingAccess();
   const sessionEndpoint = path => new URL(id.href + "/account/credentials/sessions" + path);
   const sessions = await request(sessionEndpoint(""));
@@ -156,7 +165,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       const app = endpoint(process.env.PRODUCTION_ORIGIN, "TokenCraft origin");
       const id = new URL("https://auth.craft.ing/realms/artcraft");
       await startSignIn(cookieJar([app.origin]), app, id, "craft-tokencraft");
-      console.log("PASS hosted Craft Auth sign-in prompt, client, callback and PKCE");
+      console.log("PASS hosted Craft Auth SSO parameters, client, callback and PKCE");
     } else {
       const result = await smokeCraftAuth({
         consoleOrigin: process.env.TOKENCRAFT_STAGING_CONSOLE_ORIGIN,
