@@ -1,8 +1,15 @@
-import { DurableObject } from "cloudflare:workers";
-import { gatewayRoutes } from "./production-routes.mjs";
-import { gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout } from "./gateway-runtime.mjs";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { gatewayRoutes, releaseManifest, releaseManifestRoute } from "./production-routes.mjs";
+import { craftAuthHost, forwardCraftAuth, gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout, walletHost } from "./gateway-runtime.mjs";
+import { forwardWalletRead } from "./wallet-outbound.mjs";
 
 export { ProviderJobState, ProviderStateOutbound } from "./provider-job-state.mjs";
+
+export class WalletOutbound extends WorkerEntrypoint {
+  fetch(request) {
+    return forwardWalletRead(request, this.env.CRAFT_WALLET, this.env.TOKENCRAFT_CRAFT_WALLET_KEY);
+  }
+}
 
 async function gatewayInstance(env) {
   return env.GATEWAY.getByName(await gatewayName(env), { locationHint: "enam" });
@@ -17,16 +24,35 @@ function gatewayUnavailable() {
   );
 }
 
+export class CraftAuthOutbound extends WorkerEntrypoint {
+  async fetch(request) {
+    try {
+      const response = await forwardCraftAuth(this.env, request);
+      if (response.status >= 500) console.error("Craft Auth VPC service returned an error", { status: response.status });
+      return response;
+    } catch {
+      console.error("Craft Auth VPC service request failed");
+      return new Response(null, { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
+  }
+}
+
 export class Gateway extends DurableObject {
   startup;
   ready = false;
 
   async start(container) {
-    const { usesConnectors, entrypoint, processEnv } = gatewayRuntime(this.env);
+    const { usesConnectors, walletServiceId, entrypoint, processEnv } = gatewayRuntime(this.env);
     if (usesConnectors) {
       await container.interceptOutboundHttp(journalHost, this.ctx.exports.ProviderStateOutbound);
     }
+    if (walletServiceId) {
+      await container.interceptOutboundHttp(walletHost, this.ctx.exports.WalletOutbound);
+    }
     if (!container.running) {
+      if (processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN) {
+        await container.interceptOutboundHttp(craftAuthHost, this.ctx.exports.CraftAuthOutbound);
+      }
       container.start({
         image: container.images.gateway,
         instance: "basic",
@@ -96,7 +122,7 @@ export default {
 
   fetch(request, env) {
     const url = new URL(request.url);
-    // Static Assets uses the same route list for run_worker_first.
+    if (url.pathname === releaseManifestRoute) return releaseManifest(env.ASSETS, request);
     const isGatewayRoute = gatewayRoutes.some((path) =>
       path.endsWith("*") ? url.pathname.startsWith(path.slice(0, -1)) : url.pathname === path);
     if (!isGatewayRoute) return env.ASSETS.fetch(request);

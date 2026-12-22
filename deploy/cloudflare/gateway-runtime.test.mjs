@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { gatewayName, gatewayRuntime, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
+import { forwardCraftAuth, gatewayName, gatewayRuntime, stripeCheckoutSecrets } from "./gateway-runtime.mjs";
 
 const runtime = {
   CONSOLE_ORIGIN: "https://console.example.test",
@@ -13,9 +13,11 @@ const runtime = {
   TOKENCRAFT_ARTCRAFT_INFERENCE: "true",
   TOKENCRAFT_PROVIDER_CREDENTIAL_KEY: "fixture-vault-key",
   FAL_KEY: "fixture-fal-key",
-  TOKENCRAFT_ARTCRAFT_ISSUER: "https://identity.example.test/realms/example",
-  TOKENCRAFT_ARTCRAFT_CLIENT_ID: "fixture-client",
-  TOKENCRAFT_ARTCRAFT_CLIENT_SECRET: "fixture-identity-secret",
+  TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://craft-auth.example.test",
+  TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://identity.example.test/realms/example",
+  TOKENCRAFT_CRAFT_IDENTITY_SECRET: "s".repeat(43),
+  TOKENCRAFT_CRAFT_IDENTITY_SERVICE: { fetch() {} },
+  TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: "00000000-0000-0000-0000-000000000001",
 };
 
 test("a console-only release uses the same gateway name with inference enabled", async () => {
@@ -28,8 +30,10 @@ test("a console-only release uses the same gateway name with inference enabled",
 
 test("changes to shipped runtime inputs select a fresh gateway", async () => {
   const existing = await gatewayName(runtime);
-  for (const key of Object.keys(runtime)) {
-    assert.notEqual(await gatewayName({ ...runtime, [key]: `${runtime[key]}-changed` }), existing, key);
+  for (const [key, value] of Object.entries(runtime)) {
+    if (key === "TOKENCRAFT_CRAFT_IDENTITY_SERVICE") continue;
+    const changed = key === "TOKENCRAFT_CRAFT_IDENTITY_SECRET" ? "t".repeat(43) : `${value}-changed`;
+    assert.notEqual(await gatewayName({ ...runtime, [key]: changed }), existing, key);
   }
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_PROVIDER_CATALOG: undefined }), existing);
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_ARTCRAFT_INFERENCE: undefined }), existing);
@@ -108,4 +112,60 @@ test("staged Stripe reaches the gateway with checkout purchases paused", async (
     assert.notEqual(await gatewayName({ ...staged, [key]: `${value}-rotated` }), await gatewayName(staged));
   }
   assert.throws(() => gatewayRuntime({ ...staged, TOKENCRAFT_STRIPE_CHECKOUT: "open" }), /Unknown Cloudflare Stripe/);
+});
+
+test("the Wallet VPC binding enables billing reads without hosted checkout", async () => {
+  const secret = "a".repeat(43);
+  const disabled = { ...runtime, TOKENCRAFT_CRAFT_WALLET_KEY: secret };
+  assert.equal(gatewayRuntime(disabled).processEnv.TOKENCRAFT_CRAFT_WALLET_ORIGIN, undefined);
+  const enabled = { ...disabled, TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID: "service-id", CRAFT_WALLET: { fetch() {} } };
+  const { processEnv } = gatewayRuntime(enabled);
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_WALLET_ORIGIN, "http://tokencraft-wallet.invalid");
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_WALLET_READ_ONLY, "true");
+  assert.equal(processEnv.TOKENCRAFT_CHECKOUT_PROCESSOR, undefined);
+  assert.throws(() => gatewayRuntime({ ...enabled, CRAFT_WALLET: undefined }), /private binding/);
+  assert.notEqual(await gatewayName(enabled), await gatewayName({
+    ...enabled, TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID: "replacement",
+  }));
+});
+
+test("Craft Auth fails closed without the private binding and keeps identity inputs out of unrelated variables", () => {
+  const { processEnv } = gatewayRuntime(runtime);
+  assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, "http://tokencraft-craft-auth.invalid");
+  assert.equal(Object.hasOwn(processEnv, "TOKENCRAFT_CRAFT_IDENTITY_SECRET"), false);
+  assert.equal(Object.hasOwn(processEnv, "TOKENCRAFT_CRAFT_IDENTITY_SERVICE"), false);
+  const legacyOnly = Object.fromEntries(Object.entries(runtime).filter(([name]) => !name.startsWith("TOKENCRAFT_CRAFT_IDENTITY_")));
+  Object.assign(legacyOnly, {
+    TOKENCRAFT_ARTCRAFT_ISSUER: "https://old.example.test/realms/legacy",
+    TOKENCRAFT_ARTCRAFT_CLIENT_ID: "unused-legacy-client",
+    TOKENCRAFT_ARTCRAFT_CLIENT_SECRET: "unused-fixture-secret",
+  });
+  assert.throws(() => gatewayRuntime(legacyOnly), /Craft Auth VPC binding/);
+  assert.deepEqual(gatewayRuntime({ ...legacyOnly, ...runtime }).processEnv, processEnv);
+  assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_SERVICE: undefined }), /Craft Auth VPC binding/);
+  assert.throws(() => gatewayRuntime({ ...runtime, TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "http://craft-auth.example.test" }), /exact HTTPS origin/);
+});
+
+test("Craft Auth egress forwards a scoped session check to the configured private port", async () => {
+  const env = {
+    ...runtime,
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://craft-auth.example.test:8443",
+    TOKENCRAFT_CRAFT_IDENTITY_SERVICE: {
+      async fetch(request) {
+        assert.equal(request.url, "https://craft-auth.example.test:8443/v1/products/tokencraft/sessions/check");
+        assert.equal(request.redirect, "manual");
+        assert.equal(request.headers.get("Cache-Control"), "no-store");
+        assert.equal(request.headers.get("Authorization"), `Bearer ${runtime.TOKENCRAFT_CRAFT_IDENTITY_SECRET}`);
+        assert.deepEqual(await request.json(), { session: "fixture" });
+        return Response.json({ localAccountId: "fixture" });
+      },
+    },
+  };
+  assert.equal(gatewayRuntime(env).processEnv.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, "http://tokencraft-craft-auth.invalid");
+  const check = new Request("http://tokencraft-craft-auth.invalid/v1/products/tokencraft/sessions/check", {
+    method: "POST", body: JSON.stringify({ session: "fixture" }), headers: { Authorization: "Bearer fixture" },
+  });
+  assert.equal((await forwardCraftAuth(env, check)).status, 200);
+  const unrelated = new Request("http://tokencraft-craft-auth.invalid/v1/products/craft-hub/sessions/check", { method: "POST" });
+  assert.equal((await forwardCraftAuth(env, unrelated)).status, 403);
 });

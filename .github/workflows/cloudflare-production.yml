@@ -9,12 +9,16 @@ on:
     inputs:
       gateway_image:
         description: Digest-pinned TokenCraft gateway image in the Storyteller registry
-        required: true
+        required: false
         type: string
       gateway_revision:
         description: Full source revision of the verified gateway image for a console-only release
         required: false
         type: string
+      identity_preflight_only:
+        description: Check production Craft Auth Worker prerequisites without deploying
+        type: boolean
+        default: false
       inference_profile:
         description: Keep the active profile, or explicitly select which inference routes to enable
         type: choice
@@ -43,10 +47,39 @@ permissions:
   contents: read
 
 jobs:
+  identity-preflight:
+    if: github.repository == 'storytold/tokencraft' && github.event_name == 'workflow_dispatch' && inputs.identity_preflight_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check production bindings
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: 396ddf89dc0e00d773764ac6baa669bd
+          CLOUDFLARE_API_TOKEN: ${{ secrets.TOKENCRAFT_PRODUCTION_CLOUDFLARE_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          CRAFT_AUTH_VPC_SERVICE_ID: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID }}
+          CRAFT_AUTH_ORIGIN: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN }}
+          ARTCRAFT_ID_ISSUER: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ISSUER }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          secrets=$(npx --yes wrangler@4.172.0 secret list --name tokencraft-console --format json)
+          if ! jq -e 'any(.[]; .name == "TOKENCRAFT_CRAFT_IDENTITY_SECRET" and .type == "secret_text")' <<< "$secrets" >/dev/null; then
+            echo '::error::The production Worker needs the encrypted TOKENCRAFT_CRAFT_IDENTITY_SECRET binding.'
+            exit 1
+          fi
+          test -n "$CRAFT_AUTH_VPC_SERVICE_ID"
+          test -n "$CRAFT_AUTH_ORIGIN"
+          test "$ARTCRAFT_ID_ISSUER" = 'https://auth.craft.ing/realms/artcraft'
+          echo 'The production Worker has a Craft Auth product credential and the repository has its private service settings.'
   verify:
     if: >-
       github.repository == 'storytold/tokencraft' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
+      ((github.event_name == 'workflow_dispatch' && !inputs.identity_preflight_only) ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main'))
@@ -113,7 +146,7 @@ jobs:
     env:
       CLOUDFLARE_ACCOUNT_ID: 396ddf89dc0e00d773764ac6baa669bd
       PRODUCTION_ORIGIN: https://tokencraft-console.brandon-396.workers.dev
-      WRANGLER_VERSION: 4.170.0
+      WRANGLER_VERSION: 4.172.0
       WRANGLER_SEND_METRICS: "false"
       RELEASE_REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
@@ -159,18 +192,20 @@ jobs:
           gateway_image=$MANUAL_GATEWAY_IMAGE
           disabled=$MANUAL_DISABLE_BYOK_AND_WORKFLOWS
           rollout=gradual
-          if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$INFERENCE_PROFILE" == preserve ||
-                "$STRIPE_CHECKOUT" == preserve || "$gateway_revision" != "$RELEASE_REVISION" ]]; then
-            version_file=$(mktemp)
-            trap 'rm -f "$version_file"' EXIT
-            version=$(npx --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
-              node deploy/cloudflare/production-profile.mjs active-version)
-            npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$version" --name tokencraft-console --json > "$version_file"
-            settings=$(node deploy/cloudflare/production-profile.mjs "$INFERENCE_PROFILE" "$STRIPE_CHECKOUT" < "$version_file")
-            printf 'TOKENCRAFT_EXPECTED_WORKER_VERSION=%s\n%s\n' "$version" "$settings" >> "$GITHUB_ENV"
-          else
-            node deploy/cloudflare/production-profile.mjs "$INFERENCE_PROFILE" "$STRIPE_CHECKOUT" >> "$GITHUB_ENV"
+          [[ "$gateway_revision" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            digest=${gateway_image##*@sha256:}
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            test "$gateway_image" = "registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/tokencraft-gateway@sha256:$digest"
+            [[ "$disabled" == true || "$disabled" == false ]]
           fi
+          version_file=$(mktemp)
+          trap 'rm -f "$version_file"' EXIT
+          version=$(npx --yes "wrangler@$WRANGLER_VERSION" deployments list --name tokencraft-console --json |
+            node deploy/cloudflare/production-profile.mjs active-version)
+          npx --offline --yes "wrangler@$WRANGLER_VERSION" versions view "$version" --name tokencraft-console --json > "$version_file"
+          settings=$(node deploy/cloudflare/production-profile.mjs "$INFERENCE_PROFILE" "$STRIPE_CHECKOUT" < "$version_file")
+          printf 'TOKENCRAFT_EXPECTED_WORKER_VERSION=%s\n%s\n' "$version" "$settings" >> "$GITHUB_ENV"
           if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$gateway_revision" != "$RELEASE_REVISION" ]]; then
             active_gateway=$(node deploy/cloudflare/production-profile.mjs active-gateway < "$version_file")
             live_revision=$(jq -er '.revision' <<< "$active_gateway")
@@ -218,7 +253,12 @@ jobs:
           VITE_API_BASE_URL: ""
           VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
           TOKENCRAFT_STORAGE_CRAFT_ORIGIN: ${{ vars.TOKENCRAFT_STORAGE_CRAFT_ORIGIN }}
+          TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID: ${{ vars.TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID }}
           NEEDS_IMAGE: ${{ steps.plan.outputs.needs_image }}
+          TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID }}
+          TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN }}
+          TOKENCRAFT_CRAFT_IDENTITY_ISSUER: ${{ vars.TOKENCRAFT_CRAFT_IDENTITY_ISSUER }}
+          TOKENCRAFT_ARTCRAFT_PORTAL_URL: ${{ vars.TOKENCRAFT_ARTCRAFT_PORTAL_URL }}
         run: |
           set -euo pipefail
           if [[ "$NEEDS_IMAGE" == true ]]; then
@@ -232,14 +272,15 @@ jobs:
           npm --prefix frontend ci --ignore-scripts
           npm --prefix frontend run build
           node scripts/console_security_headers.mjs --cloudflare > frontend/dist/_headers
-          node deploy/cloudflare/production-config.mjs "$GATEWAY_IMAGE" "$RELEASE_REVISION" \
-            "$TOKENCRAFT_GATEWAY_SOURCE_REVISION" > "$RUNNER_TEMP/wrangler.json"
+          node deploy/cloudflare/production-config.mjs "$RUNNER_TEMP/wrangler.json" \
+            "$GATEWAY_IMAGE" "$RELEASE_REVISION" "$TOKENCRAFT_GATEWAY_SOURCE_REVISION"
           npx --yes "wrangler@$WRANGLER_VERSION" deploy --config "$RUNNER_TEMP/wrangler.json" \
             --containers-rollout "$CONTAINERS_ROLLOUT" --dry-run
       - name: Publish and verify the production release
         if: steps.release.outputs.current == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.TOKENCRAFT_PRODUCTION_CLOUDFLARE_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          CRAFT_WALLET_SERVICE_ID: ${{ vars.TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID }}
         shell: bash
         run: |
           set -euo pipefail
@@ -256,22 +297,21 @@ jobs:
           ')
           if ! npx --offline --yes "wrangler@$WRANGLER_VERSION" secret list --format json --config "$RUNNER_TEMP/wrangler.json" |
             jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
-              --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --argjson stripeSecrets "$stripe_secrets" '
-              (["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_ARTCRAFT_CLIENT_SECRET"] +
+              --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --arg wallet "$CRAFT_WALLET_SERVICE_ID" --argjson stripeSecrets "$stripe_secrets" '
+              (["DATABASE_URL", "SESSION_SECRET", "TOKENCRAFT_DEMO_PAYLOAD_KEY", "TOKENCRAFT_CRAFT_IDENTITY_SECRET"] +
                 (if $pilot == "true" then ["FAL_KEY"] else [] end) +
                 (if $artcraft == "true" then ["TOKENCRAFT_PROVIDER_CREDENTIAL_KEY"] else [] end) +
+                (if $wallet != "" then ["TOKENCRAFT_CRAFT_WALLET_KEY"] else [] end) +
                 (if $stripe == "paused" then $stripeSecrets else [] end)) as $required |
               ($required - [.[] | select(.type == "secret_text") | .name]) == []' >/dev/null; then
             echo '::error::Unable to verify all required encrypted Worker secrets for the selected profile.'
             exit 1
           fi
-          if [[ -n "${TOKENCRAFT_EXPECTED_WORKER_VERSION:-}" ]]; then
-            version=$(npx --offline --yes "wrangler@$WRANGLER_VERSION" deployments list --config "$RUNNER_TEMP/wrangler.json" --json |
-              node deploy/cloudflare/production-profile.mjs active-version)
-            if [[ "$version" != "$TOKENCRAFT_EXPECTED_WORKER_VERSION" ]]; then
-              echo '::error::The active Worker changed during the build. Dispatch the release again to preserve its current settings.'
-              exit 1
-            fi
+          version=$(npx --offline --yes "wrangler@$WRANGLER_VERSION" deployments list --config "$RUNNER_TEMP/wrangler.json" --json |
+            node deploy/cloudflare/production-profile.mjs active-version)
+          if [[ "$version" != "$TOKENCRAFT_EXPECTED_WORKER_VERSION" ]]; then
+            echo '::error::The active Worker changed during the build. Dispatch the release again to preserve its current settings.'
+            exit 1
           fi
           flags=(--containers-rollout "$CONTAINERS_ROLLOUT")
           if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
@@ -288,9 +328,10 @@ jobs:
               awk -v revision="$TOKENCRAFT_GATEWAY_SOURCE_REVISION" 'tolower($1) == "tokencraft-source-revision:" {sub(/\r$/, "", $2); if ($2 == revision) found = 1} END {exit !found}' \
                 "$RUNNER_TEMP/production-ready.headers" &&
               curl -fsS --max-time 20 "$PRODUCTION_ORIGIN/release.json" |
-                jq -e --arg revision "$RELEASE_REVISION" '.source_revision == $revision' >/dev/null; then
-              bash scripts/smoke_hosted_console.sh "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
-                "$RELEASE_REVISION" frontend/dist/release.json
+                jq -e --arg revision "$RELEASE_REVISION" '.source_revision == $revision' >/dev/null &&
+              bash scripts/smoke_hosted_console.sh --require-craft-auth "$PRODUCTION_ORIGIN" "$PRODUCTION_ORIGIN" \
+                "$RELEASE_REVISION" frontend/dist/release.json; then
+              node scripts/smoke_craft_auth.mjs --production-start
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/catalog/offers" |
                 jq -e --arg pilot "$TOKENCRAFT_PROVIDER_PILOT" --arg artcraft "$TOKENCRAFT_ARTCRAFT_INFERENCE" \
                   --slurpfile profile deploy/cloudflare/artcraft-inference.json \
@@ -299,15 +340,14 @@ jobs:
                     (if $pilot == "true" then [$managed[0].offers[].id] else [] end) +
                     (if $artcraft == "true" then [$profile[0].offers[].id] else [] end) | sort
                   )' >/dev/null
-              curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/auth/craft" |
-                jq -e '.enabled == true' >/dev/null
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/features" |
                 jq -e --arg disabled "$TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS" '
                   ($disabled == "false") as $enabled | .byok == $enabled and .workflows == $enabled
                 ' >/dev/null
               curl -fsS --max-time 15 "$PRODUCTION_ORIGIN/v1/commerce" |
-                jq -e --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" '
+                jq -e --arg stripe "$TOKENCRAFT_STRIPE_CHECKOUT" --arg wallet "$CRAFT_WALLET_SERVICE_ID" '
                   ($stripe == "paused") as $staged | .managed_credits == $staged and .checkout == $staged
+                    and (.craft_wallet // false) == ($wallet != "")
                 ' >/dev/null
               if [[ "$TOKENCRAFT_STRIPE_CHECKOUT" == paused ]]; then
                 webhook_status=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' \

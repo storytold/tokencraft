@@ -53,7 +53,8 @@ def verify(gateway, directory, settings, session, account, project):
         stack.enter_context(start("api", port))
         schema, _ = call(port, "/openapi.json", 200, max_bytes=4 * 1024 * 1024)
         action = schema["paths"]["/v1/projects/{project}/workflows/{workflow}/runs/{run}/reviews/{node}"]["post"]
-        assert action["operationId"] == "decideWorkflowRunReview" and action["security"] == [{"session_cookie": []}]
+        assert action["operationId"] == "decideWorkflowRunReview"
+        assert action["security"] == [{"session_cookie": []}, {"craft_session_cookie": []}]
         assert {"200", "409", "default"} <= action["responses"].keys()
         project_path = f"/v1/projects/{project}"
         draft, _ = call(port, project_path + "/workflows" + used, 201, method="POST", headers=session, body=GRAPH)

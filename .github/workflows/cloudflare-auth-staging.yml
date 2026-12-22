@@ -1,0 +1,150 @@
+name: Cloudflare auth staging
+
+"on":
+  workflow_dispatch:
+    inputs:
+      container_run_id:
+        description: Successful Container smoke run that published the gateway for this main commit
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: tokencraft-cloudflare-auth-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'storytold/tokencraft' && github.ref == 'refs/heads/main'
+    environment: auth-staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.TOKENCRAFT_STAGING_CLOUDFLARE_ACCOUNT_ID }}
+      TOKENCRAFT_STAGING_CONSOLE_ORIGIN: ${{ vars.TOKENCRAFT_STAGING_CONSOLE_ORIGIN }}
+      TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: ${{ vars.TOKENCRAFT_STAGING_CRAFT_AUTH_VPC_SERVICE_ID }}
+      TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: ${{ vars.TOKENCRAFT_STAGING_CRAFT_AUTH_ORIGIN }}
+      TOKENCRAFT_CRAFT_IDENTITY_ISSUER: ${{ vars.TOKENCRAFT_STAGING_ARTCRAFT_ID_ISSUER }}
+      TOKENCRAFT_ARTCRAFT_PORTAL_URL: ${{ vars.TOKENCRAFT_STAGING_ARTCRAFT_PORTAL_URL }}
+      WRANGLER_VERSION: 4.172.0
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Verify the gateway was tested and published from this revision
+        id: gateway_run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTAINER_RUN_ID: ${{ inputs.container_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$CONTAINER_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CONTAINER_RUN_ID" |
+            jq -er --arg repository "$GITHUB_REPOSITORY" --arg revision "$GITHUB_SHA" '
+              select(.path == ".github/workflows/container-smoke.yml" and
+                .status == "completed" and .conclusion == "success" and
+                .head_repository.full_name == $repository and .head_branch == "main" and
+                .head_sha == $revision and (.event == "push" or .event == "workflow_dispatch")) |
+              .run_attempt | select(type == "number" and . >= 1 and . == floor)')
+          printf 'attempt=%s\n' "$attempt" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tokencraft-published-gateway-${{ steps.gateway_run.outputs.attempt }}
+          path: ${{ runner.temp }}/staging-gateway-release
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.container_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build and validate the staging package from this revision
+        shell: bash
+        env:
+          TOKENCRAFT_SOURCE_REVISION: ${{ github.sha }}
+          TOKENCRAFT_REQUIRE_SOURCE_REVISION: "1"
+          VITE_TOKENCRAFT_STATIC_PREVIEW: "false"
+          VITE_API_BASE_URL: ""
+        run: |
+          set -euo pipefail
+          gateway_image=$(jq -er --arg revision "$GITHUB_SHA" '
+            select(.source_revision == $revision) | .image | strings' \
+            "$RUNNER_TEMP/staging-gateway-release/published-gateway.json")
+          digest=${gateway_image##*@sha256:}
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          test "$gateway_image" = "registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/tokencraft-gateway@sha256:$digest"
+
+          npm --prefix frontend ci --ignore-scripts
+          npm --prefix frontend run build
+          node scripts/console_security_headers.mjs --cloudflare --noindex > frontend/dist/_headers
+          node deploy/cloudflare/production-config.mjs --staging "$RUNNER_TEMP/staging-wrangler.json" "$gateway_image" "$GITHUB_SHA"
+          npx --yes "wrangler@$WRANGLER_VERSION" deploy --config "$RUNNER_TEMP/staging-wrangler.json" \
+            --dry-run --outdir "$RUNNER_TEMP/staging-worker-bundle"
+      - name: Deploy the auth staging Worker
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.TOKENCRAFT_STAGING_CLOUDFLARE_TOKEN }}
+          DATABASE_URL: ${{ secrets.TOKENCRAFT_STAGING_DATABASE_URL }}
+          SESSION_SECRET: ${{ secrets.TOKENCRAFT_STAGING_SESSION_SECRET }}
+          TOKENCRAFT_DEMO_PAYLOAD_KEY: ${{ secrets.TOKENCRAFT_STAGING_DEMO_PAYLOAD_KEY }}
+          TOKENCRAFT_CRAFT_IDENTITY_SECRET: ${{ secrets.TOKENCRAFT_STAGING_CRAFT_AUTH_PRODUCT_SECRET }}
+          GITHUB_CLIENT_ID: ${{ secrets.TOKENCRAFT_STAGING_GITHUB_CLIENT_ID }}
+          GITHUB_CLIENT_SECRET: ${{ secrets.TOKENCRAFT_STAGING_GITHUB_CLIENT_SECRET }}
+          TOKENCRAFT_LEGACY_GOOGLE_CLIENT_ID: ${{ secrets.TOKENCRAFT_STAGING_GOOGLE_CLIENT_ID }}
+          TOKENCRAFT_LEGACY_GOOGLE_CLIENT_SECRET: ${{ secrets.TOKENCRAFT_STAGING_GOOGLE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo '::error::Configure TOKENCRAFT_STAGING_CLOUDFLARE_TOKEN in auth-staging.'
+            exit 1
+          fi
+          remote_main=$(git ls-remote --exit-code origin refs/heads/main)
+          read -r revision _ <<< "$remote_main"
+          if [[ "$revision" != "$GITHUB_SHA" ]]; then
+            echo '::error::Main advanced. Dispatch staging for the new revision and its verified gateway.'
+            exit 1
+          fi
+          secrets_dir=$(mktemp -d "$RUNNER_TEMP/staging-secrets.XXXXXXXX")
+          trap 'rm -f -- "$secrets_dir/worker.json"; rmdir -- "$secrets_dir"' EXIT
+          node deploy/cloudflare/auth-staging-secrets.mjs "$secrets_dir/worker.json"
+          unset DATABASE_URL SESSION_SECRET TOKENCRAFT_DEMO_PAYLOAD_KEY TOKENCRAFT_CRAFT_IDENTITY_SECRET \
+            GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET TOKENCRAFT_LEGACY_GOOGLE_CLIENT_ID TOKENCRAFT_LEGACY_GOOGLE_CLIENT_SECRET
+          npx --offline --yes "wrangler@$WRANGLER_VERSION" deploy --config "$RUNNER_TEMP/staging-wrangler.json" \
+            --secrets-file "$secrets_dir/worker.json"
+      - name: Verify the staged console and Craft Auth gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..5}; do
+            if bash scripts/smoke_hosted_console.sh --require-craft-auth "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" \
+              "$TOKENCRAFT_STAGING_CONSOLE_ORIGIN" "$GITHUB_SHA" frontend/dist/release.json; then
+              mkdir -p "$RUNNER_TEMP/staging-result"
+              cp frontend/dist/release.json "$RUNNER_TEMP/staging-result/console-release.json"
+              jq '.vars | {
+                source_revision: .SOURCE_REVISION, image: .TOKENCRAFT_GATEWAY_IMAGE,
+                staging_origin: .CONSOLE_ORIGIN, issuer: .TOKENCRAFT_CRAFT_IDENTITY_ISSUER
+              }' "$RUNNER_TEMP/staging-wrangler.json" > "$RUNNER_TEMP/staging-result/staging-release.json"
+              exit 0
+            fi
+            if (( attempt < 5 )); then sleep 5; fi
+          done
+          exit 1
+      - name: Verify existing account, workspace permissions, and revocation
+        env:
+          TOKENCRAFT_STAGING_FIXTURE_EMAIL: ${{ secrets.TOKENCRAFT_STAGING_FIXTURE_EMAIL }}
+          TOKENCRAFT_STAGING_FIXTURE_PASSWORD: ${{ secrets.TOKENCRAFT_STAGING_FIXTURE_PASSWORD }}
+          TOKENCRAFT_STAGING_FIXTURE_USER_ID: ${{ vars.TOKENCRAFT_STAGING_FIXTURE_USER_ID }}
+          TOKENCRAFT_STAGING_FIXTURE_MEMBERSHIPS: ${{ vars.TOKENCRAFT_STAGING_FIXTURE_MEMBERSHIPS }}
+        run: node scripts/smoke_craft_auth.mjs > "$RUNNER_TEMP/staging-result/authenticated.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tokencraft-auth-staging-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staging-result
+          if-no-files-found: error
+          retention-days: 14

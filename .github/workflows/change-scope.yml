@@ -1,0 +1,47 @@
+name: Classify CI changes
+on:
+  workflow_call:
+    outputs:
+      docs_only:
+        description: Whether the pull request changes only documentation
+        value: ${{ jobs.changes.outputs.docs_only }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          filter: blob:none
+          persist-credentials: false
+      - name: Classify the complete pull request diff
+        id: scope
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            echo 'docs_only=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The first parent is the base of the synthetic PR merge commit.
+          # Disable rename detection so both paths of a code-to-docs rename count.
+          python3 -B - <<'PY' >> "$GITHUB_OUTPUT"
+          import subprocess
+
+          paths = subprocess.check_output(
+              ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"]
+          ).split(b"\0")[:-1]
+          docs_only = bool(paths) and all(
+              (path.startswith(b"docs/") and path.endswith(b".md"))
+              or path.rsplit(b"/", 1)[-1] == b"README.md"
+              or path in (b"SECURITY.md", b"frontend/design-system.md")
+              for path in paths
+          )
+          print(f"docs_only={str(docs_only).lower()}")
+          PY

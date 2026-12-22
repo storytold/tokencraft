@@ -160,7 +160,7 @@ export TOKENCRAFT_SOURCE_REVISION="$(git rev-parse HEAD)"
 export TOKENCRAFT_REQUIRE_SOURCE_REVISION=1
 VITE_TOKENCRAFT_STATIC_PREVIEW=true VITE_API_BASE_URL='' npm --prefix frontend run build
 node scripts/console_security_headers.mjs --cloudflare --noindex > frontend/dist/_headers
-npx --yes wrangler@4.170.0 deploy --config deploy/cloudflare/wrangler.preview.toml --dry-run
+npx --yes wrangler@4.172.0 deploy --config deploy/cloudflare/wrangler.preview.toml --dry-run
 ```
 
 For a manual deployment, select the intended Cloudflare account with `CLOUDFLARE_ACCOUNT_ID` and remove `--dry-run`. Use the same checkout and build manifest for the public check. On the preview, `/login` displays a status message and takes no credentials. [Workers Static Assets billing](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/) · [workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)
@@ -184,9 +184,11 @@ The workflow defaults to the `preserve` inference profile. It reads the enabled 
 
 After a push to `main`, **Container smoke** verifies the gateway and publishes a digest only if the release needs a new image. **Cloudflare production** waits for **Gateway, connector, and SDKs** and **Release cutover** to pass on the same revision before deploying. If a prerequisite failed and later passes on a rerun, rerun **Cloudflare production** for that revision or dispatch a manual release using the verified image.
 
+Before merge, the gateway CI workflow runs on pull request updates. Any change outside Markdown under `docs/`, `README.md` files, `SECURITY.md`, and `frontend/design-system.md` runs the full gateway suite. The build job verifies the contracts and supplies the gateway and admin CLI from the tested revision to five parallel smoke jobs. The `example` check reports their combined result. Docs-only pull requests still run the documentation, console, and standalone SDK checks. [Gateway CI workflow](https://github.com/storytold/tokencraft/blob/main/.github/workflows/ci.yml)
+
 Store the production token in the repository's `TOKENCRAFT_PRODUCTION_CLOUDFLARE_TOKEN` Actions secret. If that secret is unset, the workflows use `CLOUDFLARE_API_TOKEN`. The production token needs **Containers Write** in the Storyteller account and **Editor** access to the `tokencraft-console` Worker. Both workflows read the active deployment and version from Cloudflare, so release planning still works when the gateway is down. Automatic releases preserve the current inference, BYOK, Workflows, and Stripe settings. Console-only releases reuse the active gateway image with Wrangler's `--containers-rollout none`. The post-deploy checks still require the expected gateway and console revisions to be ready. If a release changes SQL migrations or runtime grants, follow the [database rollout procedure](#roll-out-compatible-database-changes), then dispatch **Cloudflare production** manually after applying those changes. [Cloudflare API token permissions](https://developers.cloudflare.com/fundamentals/api/reference/permissions/) · [Worker roles](https://developers.cloudflare.com/workers/authorization/workers/)
 
-For a hosted release that can use the existing gateway binary, supply the active verified image as `gateway_image` and its full Git SHA as `gateway_revision`. For a manual release, pass that SHA as the third argument to `deploy/cloudflare/production-config.mjs` and set the active inference modes when generating the config. The generator limits revision differences to console, documentation, and specific Worker configuration and release verification files. The same gateway image, gateway revision, and container settings reuse the same instance, including when inference is enabled. Runtime changes such as credential rotation select a fresh instance. Allow database connection headroom for old and new instances during gateway updates, including the first release that uses this runtime identity. For a manual smoke check, export `TOKENCRAFT_GATEWAY_SOURCE_REVISION` with the active gateway's full SHA and pass the new console revision and build manifest to `scripts/smoke_hosted_console.sh`. This checks each component against its own revision.
+For a hosted release that can use the existing gateway binary, supply the active verified image as `gateway_image` and its full Git SHA as `gateway_revision`. For a manual release, pass the output path, image digest reference, console revision, and active gateway SHA to `deploy/cloudflare/production-config.mjs` and set the active inference modes when generating the config. The generator limits revision differences to console, documentation, and specific Worker configuration and release verification files. The same gateway image, gateway revision, and container settings reuse the same instance, including when inference is enabled. Runtime changes such as credential rotation select a fresh instance. Allow database connection headroom for old and new instances during gateway updates, including the first release that uses this runtime identity. For a manual smoke check, export `TOKENCRAFT_GATEWAY_SOURCE_REVISION` with the active gateway's full SHA and pass the new console revision and build manifest to `scripts/smoke_hosted_console.sh`. This checks each component against its own revision.
 
 ### Stage Stripe billing
 
@@ -246,23 +248,55 @@ receipt, result and funding record. Keep the same bindings and credential key
 while draining outstanding requests. Use the [consumer BYOK rollout](consumer-provider-connections.md#funding-and-release)
 to pause new provider-account work.
 
-### ArtCraft ID in production
+### Rehearse Craft ID in staging
 
-Save the confidential Keycloak client secret for `craft-tokencraft` as the Worker secret `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. The production config supplies the public issuer and client ID. Enable the authorization code flow with S256 PKCE, RS256 ID tokens, and the optional `email` scope. Register the exact redirect URI `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback` for this client. The gateway connects to the public ArtCraft realm over HTTPS.
+Use a separate TokenCraft Worker and PostgreSQL writer, a private Craft Auth staging service, and a staging Craft ID issuer. Register `tokencraft` in Craft Auth with a dedicated product credential. Register a confidential Craft ID client that uses `client_secret_basic`, S256 PKCE, and the exact staging console callback `/v1/auth/craft/callback`. Keep the OIDC secret on Craft Auth. Use a distinct issuer hostname for staging. [Craft Auth onboarding](https://github.com/storytold/craft-auth/blob/main/service/README.md#provision-craft-auth)
 
-Apply migration 150 and the runtime grants before deploying this release. The previous gateway at schema 149 can still start after the migration. The new gateway reads and consumes temporary OIDC flows in PostgreSQL and issues the same locally revocable TokenCraft sessions as its other sign-in methods.
+Set `TOKENCRAFT_STAGING_CONSOLE_ORIGIN` to `https://tokencraft-console-staging.<account-subdomain>.workers.dev` or an approved HTTPS staging custom domain. Configure the other inputs in the GitHub `auth-staging` environment on `main`.
 
-The hosted console opens the shared ArtCraft ID screen for sign-in and onboarding, then returns users to the TokenCraft page they requested. Keycloak can reuse an existing ArtCraft ID session and shows the available providers and **Register** when sign-in is required. Enable the intended identity providers and registration in Keycloak. After a failed or cancelled handoff, the console offers a fresh sign-in, registration, and the original TokenCraft sign-in.
+| Inputs | Purpose |
+| --- | --- |
+| `TOKENCRAFT_STAGING_CLOUDFLARE_ACCOUNT_ID`, `TOKENCRAFT_STAGING_CLOUDFLARE_TOKEN` | Cloudflare account and staging deployment credential. The account must contain the tested gateway image. |
+| `TOKENCRAFT_STAGING_CRAFT_AUTH_VPC_SERVICE_ID`, `TOKENCRAFT_STAGING_CRAFT_AUTH_ORIGIN`, `TOKENCRAFT_STAGING_ARTCRAFT_ID_ISSUER` | Private HTTPS VPC binding, exact Craft Auth origin, and full staging Craft ID issuer URL. |
+| `TOKENCRAFT_STAGING_DATABASE_URL`, `TOKENCRAFT_STAGING_SESSION_SECRET`, `TOKENCRAFT_STAGING_DEMO_PAYLOAD_KEY`, `TOKENCRAFT_STAGING_CRAFT_AUTH_PRODUCT_SECRET` | TLS-verified staging writer and independent staging secrets. |
+| `TOKENCRAFT_STAGING_FIXTURE_USER_ID`, `TOKENCRAFT_STAGING_FIXTURE_MEMBERSHIPS` | Original synthetic TokenCraft user ID and pre-cutover JSON array of `{ "account_id": "…", "role": "…" }`. Include a workspace where the fixture has `member` access. |
+| `TOKENCRAFT_STAGING_FIXTURE_EMAIL`, `TOKENCRAFT_STAGING_FIXTURE_PASSWORD` | Secrets for the disposable Craft ID that has an existing TokenCraft OIDC connection. An existing Craft Auth product link also works for repeat runs. |
+| `TOKENCRAFT_STAGING_ARTCRAFT_PORTAL_URL`, staging GitHub or Google OAuth credentials | Optional migration portal and legacy proof routes. Register `/v1/auth/craft/github/callback` or `/v1/auth/craft/google/callback` on the staging console when enabling those proofs. |
 
-TokenCraft creates a personal workspace for a new, verified ArtCraft identity. If the identity’s email matches an unlinked TokenCraft account, the console opens the sign-in form for that account. Existing TokenCraft users can also open `/login?method=tokencraft` directly. Sign in with the existing account credentials and choose **User settings → Connected sign-in methods → ArtCraft ID**. The gateway resolves the identity using the issuer and subject and checks the existing TokenCraft session before linking.
+Apply migrations `0210` through `0215` and the [runtime grants](../deploy/postgres/grant-runtime.sql). Preserve the bytes and versions of all shipped migrations, including Wallet migrations `0206` and `0207`. Reconcile any database that applied prototype migrations before running the cutover. Schedule [expired identity row cleanup](../deploy/postgres/purge-craft-identity.sql) on the writer.
 
-For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` on the gateway and register `APP_BASE_URL` plus `/v1/auth/craft/callback` in Keycloak. Leaving all three settings unset disables the option.
+Dispatch [Cloudflare auth staging](https://github.com/storytold/tokencraft/blob/main/.github/workflows/cloudflare-auth-staging.yml) from `main` with the successful Container smoke run that published its gateway image. The workflow validates the staging config, deploys only the staging Worker, verifies the console and gateway release, then exercises the existing account using the real issuer. It checks overlapping browser starts, exact user and membership IDs and roles, a member's denied admin request, issuer revocation, and fresh sign-in. The fixture may explicitly link the original TokenCraft profile on the first run.
+
+### Craft ID in production
+
+Hosted TokenCraft requires Craft Auth. Craft Auth holds the credential for the `craft-tokencraft` Craft ID client, which uses `client_secret_post` and the production callback `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback`. Keep the production issuer and subject stable for existing users.
+
+Keep the existing `TOKENCRAFT_CRAFT_IDENTITY_*` settings and the VPC service's registered TLS hostname. These identify the private Craft Auth service. Each product has its own client, callback, credential and host-only cookie. Ordinary sign-in reuses the active Craft ID browser session. The staging check signs in once and expects a second authorization to return directly to TokenCraft. Deploy Craft Auth first to enable the 15-minute sign-in window. TokenCraft also accepts the previous five-minute response. Registration and account linking keep their five-minute limit.
+
+| Setting | Value |
+| --- | --- |
+| `TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID`, `TOKENCRAFT_CRAFT_IDENTITY_ORIGIN` | Private Craft Auth HTTPS VPC service and its exact service origin. The Worker verifies the upstream TLS connection and only forwards TokenCraft identity operations. |
+| `TOKENCRAFT_CRAFT_IDENTITY_ISSUER` | `https://auth.craft.ing/realms/artcraft`. |
+| `TOKENCRAFT_CRAFT_IDENTITY_SECRET` | Encrypted Worker secret for the `tokencraft` product credential. |
+
+Apply the identity migrations and runtime grants before deploying to a new database. The production deploy credential needs access to bind the Craft Auth VPC service. The release workflow checks the live issuer, client, callback, S256 PKCE and fresh login prompt. Run the same check without account credentials from the repository root.
+
+```sh
+PRODUCTION_ORIGIN=https://tokencraft-console.brandon-396.workers.dev \
+  node scripts/smoke_craft_auth.mjs --production-start
+```
+
+For a manual account check, sign in with an approved account and verify the same workspace access. Roll back to a compatible release that supports existing Craft Auth links. [Cloudflare Workers VPC roles](https://developers.cloudflare.com/workers-vpc/reference/troubleshooting/#permission-errors)
+
+An existing Craft ID connection proves ownership through fresh sign-in with the same issuer and subject. For an older native account, use its existing password or configured provider proof and confirm the link. A matching email alone cannot claim a TokenCraft profile. Linking keeps the existing user ID, workspace memberships, and project roles. The original profile keeps its data. Revocation and account-link conflicts fail closed. Existing MCP clients whose grants predate a new link reconnect under that linked account.
+
+For a self-hosted same-origin deployment that signs in directly, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOKENCRAFT_ARTCRAFT_CLIENT_ID`, and `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET` and register the same callback with the issuer. The gateway checks signed session references from an issuer that supports the Craft ID session contract.
 
 ### Import input assets from Storage Craft
 
-Apply migration 204 and the runtime grants. Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, set the origin as a repository variable and store the credentials as Worker secrets. Leave the origin unset until the preview and ArtCraft ID sign-in are available.
+Apply migration 204 and the runtime grants. Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, set the origin as a repository variable and store the credentials as Worker secrets. Leave the origin unset until the preview and Craft ID sign-in are available.
 
-Open **Requests → Library → Input assets** in a project as an administrator or developer with a linked ArtCraft ID. **Import from Storage Craft** lets the user approve a selection of supported files totaling up to 16 MiB. Imports become private input assets in the selected project and client scope with the normal one-hour expiry. Check that a different ArtCraft ID, a revoked project role, and retrying a consumed callback cannot import a file.
+Open **Requests → Library → Input assets** in a project as an administrator or developer with a linked Craft ID. **Import from Storage Craft** lets the user approve a selection of supported files totaling up to 16 MiB. Imports become private input assets in the selected project and client scope with the normal one-hour expiry. Check that a different Craft ID, a revoked project role, and retrying a consumed callback cannot import a file.
 
 ### Start one cell and scale by tier
 
@@ -314,7 +348,7 @@ npm --prefix frontend ci --ignore-scripts
 npm --prefix frontend run build
 node scripts/console_security_headers.mjs --cloudflare --api-origin "$VITE_API_BASE_URL" \
   > frontend/dist/_headers
-npx --yes wrangler@4.170.0 deploy --config deploy/cloudflare/wrangler.toml --dry-run
+npx --yes wrangler@4.172.0 deploy --config deploy/cloudflare/wrangler.toml --dry-run
 ```
 
 Remove `--dry-run` to publish the reviewed console and attach its custom domain in Cloudflare. The profile disables workers.dev and preview URLs. Use the separate API check against the staged domains before promotion.

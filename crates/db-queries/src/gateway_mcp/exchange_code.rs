@@ -23,6 +23,8 @@ pub async fn exchange_code<'e, E: PgExecutor<'e>>(
                          AND u.session_version = g.session_version AND u.deleted_at IS NULL)
              AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = g.account_id
                          AND a.status = 'active' AND a.deleted_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM craft_identity_accounts link
+                             WHERE link.user_id = g.user_id AND link.linked_at >= g.created_at)
            RETURNING scopes"#,
         token.previous_hash, token.access_hash, token.refresh_hash, token.client,
         token.resource, exchange.redirect_uri, exchange.challenge,

@@ -82,14 +82,14 @@ function ArtcraftRedirect({ destination, notice, register, children }: {
       }
     >
       <p role="alert" className="text-sm text-muted">
-        {phase === "unavailable" ? "ArtCraft ID is temporarily unavailable. Try again." : notice}
+        {phase === "unavailable" ? "Craft ID is temporarily unavailable. Try again." : notice}
       </p>
       <Button type="button" className="w-full" onClick={() => retry(retryAction)}>
         {notice && !register && phase !== "unavailable" ? "Try another sign-in method" : "Try again"}
       </Button>
       {notice && (
         <Button type="button" variant="outline" className="w-full" onClick={() => retry(register ? "sign-in" : "register")}>
-          {register ? "Sign in with ArtCraft ID" : "Register a Craft account"}
+          {register ? "Sign in with Craft ID" : "Register a Craft account"}
         </Button>
       )}
     </AuthCard>

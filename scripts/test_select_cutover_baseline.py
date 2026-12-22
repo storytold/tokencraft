@@ -39,6 +39,20 @@ class CutoverBaselineTest(unittest.TestCase):
         self.commit("Update documentation")
         self.assertEqual(select(self.repo), (baseline, 111, True))
 
+    def test_a_later_migration_can_declare_compatibility_for_the_whole_bundle(self):
+        baseline = self.commit("Install schema 111", migrations=((111, None),))
+        self.commit("Install schemas 112 and 113", migrations=((112, None), (113, None)))
+        declaration = self.repo / "crates/db/migrations/0113_fixture.sql"
+        declaration.write_text(
+            "INSERT INTO public.gateway_schema_compatibility (migration_version, oldest_gateway_schema)\n"
+            "VALUES (112, 111),\n       (113, 111);\n",
+            encoding="utf-8",
+        )
+        git(self.repo, "add", "--", "crates/db/migrations")
+        # Land the bundle in the same commit as its compatibility declaration.
+        git(self.repo, "commit", "--amend", "--no-edit", "--quiet")
+        self.assertEqual(select(self.repo), (baseline, 111, True))
+
     def test_a_merge_uses_the_published_first_parent(self):
         baseline = self.commit("Install schema 111", migrations=((111, None),))
         git(self.repo, "switch", "--quiet", "-c", "feature")

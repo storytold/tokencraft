@@ -1,4 +1,4 @@
-//! Server-side client for the account-owned Craft Wallet sandbox.
+//! Server-side billing client for the account-owned Craft Wallet.
 
 use std::{sync::Arc, time::Duration};
 
@@ -7,12 +7,12 @@ use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, header},
-    routing::{get, post},
+    routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 use super::{access::ScopeQuery, consumer_funding, requests::valid_idempotency_key};
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
 };
 
 const PATH: &str = "/v1/billing/craft-wallet";
+const PRIVATE_BINDING_ORIGIN: &str = "http://tokencraft-wallet.invalid";
 
 pub(super) const UNITS_PER_NANO_USD: u128 = 10u128.pow(15);
 const UNITS_PER_USD: u128 = 10u128.pow(24);
@@ -47,19 +48,25 @@ pub(super) struct Settings {
     console: Url,
     key: String,
     http: Client,
+    read_only: bool,
 }
 
 impl Settings {
     pub(super) fn load(console: &str, development: bool) -> anyhow::Result<Option<Arc<Self>>> {
         let origin = std::env::var("TOKENCRAFT_CRAFT_WALLET_ORIGIN").ok();
         let key = std::env::var("TOKENCRAFT_CRAFT_WALLET_KEY").ok();
-        let (origin, key) = match (origin, key) {
-            (None, None) => return Ok(None),
-            (Some(origin), Some(key)) => (origin, key),
-            _ => anyhow::bail!("configure both Craft Wallet sandbox settings"),
+        let read_only = match std::env::var("TOKENCRAFT_CRAFT_WALLET_READ_ONLY").as_deref() {
+            Ok("true") => true,
+            Ok("false") | Err(std::env::VarError::NotPresent) => false,
+            _ => anyhow::bail!("set TOKENCRAFT_CRAFT_WALLET_READ_ONLY to true or false"),
+        };
+        let (origin, key) = match (origin, key, read_only) {
+            (None, None, false) => return Ok(None),
+            (Some(origin), Some(key), _) => (origin, key),
+            _ => anyhow::bail!("configure both Craft Wallet connection settings"),
         };
         ensure!(
-            development,
+            development || read_only,
             "the Craft Wallet sandbox requires the development profile"
         );
         ensure!(
@@ -68,7 +75,7 @@ impl Settings {
                 .is_ok_and(|bytes| bytes.len() == 32),
             "Craft Wallet requires a 32-byte base64url credential"
         );
-        let parse = |raw: &str| -> anyhow::Result<Url> {
+        let parse = |raw: &str, allow_loopback: bool| -> anyhow::Result<Url> {
             let url = Url::parse(raw).context("invalid Craft Wallet origin")?;
             ensure!(
                 url.has_host()
@@ -78,7 +85,7 @@ impl Settings {
                     && url.query().is_none()
                     && url.fragment().is_none()
                     && (url.scheme() == "https"
-                        || (url.scheme() == "http"
+                        || (allow_loopback && url.scheme() == "http"
                             && matches!(
                                 url.host_str(),
                                 Some("localhost" | "127.0.0.1" | "[::1]")
@@ -87,15 +94,37 @@ impl Settings {
             );
             Ok(url)
         };
+        let origin = if read_only && origin == PRIVATE_BINDING_ORIGIN {
+            Url::parse(PRIVATE_BINDING_ORIGIN)?
+        } else {
+            parse(&origin, development)?
+        };
         Ok(Some(Arc::new(Self {
-            origin: parse(&origin)?,
-            console: parse(console)?,
+            origin,
+            console: parse(console, development)?,
             key,
             http: Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(8))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
+            read_only,
         })))
+    }
+
+    pub(super) fn sandbox(&self) -> bool {
+        !self.read_only
+    }
+
+    fn prepare_receipt(&self, receipt: &mut TopupReceipt) -> ApiResult<()> {
+        if self.read_only {
+            receipt.checkout_url = None;
+        }
+        verify_checkout(receipt)
+    }
+
+    async fn billing_response<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> ApiResult<T> {
+        wallet_response_for(request, self.read_only).await
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
@@ -119,14 +148,24 @@ fn unavailable() -> ApiError {
 }
 
 async fn wallet_response<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> ApiResult<T> {
+    wallet_response_for(request, false).await
+}
+
+async fn wallet_response_for<T: DeserializeOwned>(request: reqwest::RequestBuilder, production: bool) -> ApiResult<T> {
     let response = request.send().await.map_err(|_| unavailable())?;
     if response.status().is_success() {
+        if production && response.headers().get("X-Craft-Wallet-Environment").and_then(|value| value.to_str().ok())
+            != Some("production")
+        {
+            return Err(unavailable());
+        }
         return response.json().await.map_err(|_| unavailable());
     }
     Err(match response.status().as_u16() {
-        401 | 403 => ApiError::Forbidden(
+        401 => ApiError::Forbidden(
             "This TokenCraft profile needs a matching active Craft account link.".into(),
         ),
+        403 => ApiError::Forbidden("This TokenCraft deployment is missing a required Craft Wallet permission.".into()),
         404 => ApiError::NotFound("Craft Wallet top-up not found.".into()),
         409 => {
             let reason = response.json::<Rejection>().await.ok();
@@ -168,7 +207,7 @@ async fn owner(state: &AppState, auth: AuthContext, query: ScopeQuery) -> ApiRes
     let linked_subject = db_queries::sso::artcraft_subject(&mut *connection, &auth.user.id)
         .await?
         .ok_or_else(|| {
-            ApiError::Forbidden("Connect ArtCraft ID in settings to use Craft Wallet.".into())
+            ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into())
         })?;
     Ok(Owner {
         linked_subject,
@@ -188,6 +227,55 @@ pub(super) struct WalletBalance {
     /// Held units of 10^-24 USD, as an integer string.
     pub(super) reserved_usd_units: String,
     pub(super) under_review: bool,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(super) struct WalletPageQuery {
+    account_id: Option<String>,
+    project_id: Option<String>,
+    /// Fetch records older than the prior page's next cursor.
+    before: Option<String>,
+    /// Page size from 1 to 100. Defaults to 25.
+    limit: Option<u8>,
+}
+
+impl WalletPageQuery {
+    fn scope(&self) -> ScopeQuery {
+        ScopeQuery { account_id: self.account_id.clone(), project_id: self.project_id.clone() }
+    }
+
+    fn page_request(&self, wallet: &Settings, path: &str, owner: &Owner) -> ApiResult<reqwest::RequestBuilder> {
+        let limit = self.limit.unwrap_or(25);
+        if !(1..=100).contains(&limit) {
+            return Err(ApiError::BadRequest("Supply a page size from 1 to 100.".into()));
+        }
+        let request = wallet.owner_request(Method::GET, path, owner).query(&[("limit", limit)]);
+        Ok(match &self.before {
+            Some(before) => request.query(&[("before", before)]),
+            None => request,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct WalletEntry {
+    id: String,
+    kind: String,
+    caller: String,
+    /// Request ID for TokenCraft job entries.
+    reference: Option<String>,
+    /// Signed integer string in units of 10^-24 USD.
+    delta_usd_units: String,
+    posted_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+pub(super) struct WalletHistory {
+    entries: Vec<WalletEntry>,
+    next: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize, ToSchema)]
@@ -229,10 +317,17 @@ pub(super) struct TopupReceipt {
     checkout_url: Option<String>,
     closed_at: Option<String>,
     paid_at: Option<String>,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
     expires_at: String,
     refunded_cents: u32,
     presentment_currency: Option<String>,
     presentment_amount: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+pub(super) struct WalletTopups {
+    topups: Vec<TopupReceipt>,
+    next: Option<String>,
 }
 
 fn verify_checkout(receipt: &TopupReceipt) -> ApiResult<()> {
@@ -245,6 +340,10 @@ fn verify_checkout(receipt: &TopupReceipt) -> ApiResult<()> {
         if url.origin().ascii_serialization() != origin
             || !url.username().is_empty()
             || url.password().is_some()
+            || (receipt.provider == PaymentProvider::Stripe
+                && !url.path().strip_prefix("/c/pay/cs_test_").is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                }))
             || (receipt.provider == PaymentProvider::Paypal && url.path() != "/checkoutnow")
         {
             return Err(unavailable());
@@ -259,6 +358,12 @@ fn safe_receipt_segment(id: &str) -> bool {
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
+fn safe_history_cursor(id: &str) -> bool {
+    id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.len() <= 128
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 #[utoipa::path(get, path = "/v1/billing/craft-wallet", tag = "billing", params(ScopeQuery),
     security(("session_cookie" = [])),
     responses((status = 200, description = "USD balance for the linked Craft account.", body = WalletBalance)))]
@@ -270,8 +375,52 @@ pub(super) async fn balance(
 ) -> ApiResult<Json<WalletBalance>> {
     let owner = owner(&state, auth, query).await?;
     Ok(Json(
-        wallet_response(wallet.owner_request(Method::GET, "/v2/wallet", &owner)).await?,
+        wallet.billing_response(wallet.owner_request(Method::GET, "/v2/wallet", &owner)).await?,
     ))
+}
+
+#[utoipa::path(get, path = "/v1/billing/craft-wallet/history", tag = "billing", params(WalletPageQuery),
+    security(("session_cookie" = [])),
+    responses((status = 200, description = "Posted activity for the linked Craft account.", body = WalletHistory)))]
+pub(super) async fn history(
+    State(state): State<AppState>,
+    Extension(wallet): Extension<Arc<Settings>>,
+    auth: AuthContext,
+    Query(query): Query<WalletPageQuery>,
+) -> ApiResult<Json<WalletHistory>> {
+    if query.before.as_ref().is_some_and(|before| {
+        !safe_history_cursor(before)
+    }) {
+        return Err(ApiError::BadRequest("Supply a valid wallet activity cursor.".into()));
+    }
+    let owner = owner(&state, auth, query.scope()).await?;
+    let mut history: WalletHistory = wallet.billing_response(query.page_request(&wallet, "/v2/wallet/history", &owner)?).await?;
+    for entry in &mut history.entries {
+        if entry.caller != "tokencraft" || !matches!(entry.kind.as_str(), "capture" | "job_refund") {
+            entry.reference = None;
+        }
+    }
+    Ok(Json(history))
+}
+
+#[utoipa::path(get, path = "/v1/billing/craft-wallet/topups", tag = "billing", params(WalletPageQuery),
+    security(("session_cookie" = [])),
+    responses((status = 200, description = "TokenCraft top-up receipts for the linked Craft account.", body = WalletTopups)))]
+pub(super) async fn list_topups(
+    State(state): State<AppState>,
+    Extension(wallet): Extension<Arc<Settings>>,
+    auth: AuthContext,
+    Query(query): Query<WalletPageQuery>,
+) -> ApiResult<Json<WalletTopups>> {
+    if query.before.as_deref().is_some_and(|before| !safe_receipt_segment(before)) {
+        return Err(ApiError::BadRequest("Supply a valid top-up cursor.".into()));
+    }
+    let owner = owner(&state, auth, query.scope()).await?;
+    let mut page: WalletTopups = wallet.billing_response(query.page_request(&wallet, "/v1/topups", &owner)?).await?;
+    for receipt in &mut page.topups {
+        wallet.prepare_receipt(receipt)?;
+    }
+    Ok(Json(page))
 }
 
 #[utoipa::path(get, path = "/v1/billing/craft-wallet/options", tag = "billing", params(ScopeQuery),
@@ -284,6 +433,9 @@ pub(super) async fn funding_options(
     Query(query): Query<ScopeQuery>,
 ) -> ApiResult<Json<FundingOptions>> {
     let owner = owner(&state, auth, query).await?;
+    if wallet.read_only {
+        return Ok(Json(FundingOptions { packs: vec![], providers: vec![] }));
+    }
     Ok(Json(wallet_response(wallet.owner_request(Method::GET, "/v1/topups/options", &owner)).await?))
 }
 
@@ -345,21 +497,28 @@ pub(super) async fn status(
         return Err(ApiError::NotFound("Craft Wallet top-up not found.".into()));
     }
     let owner = owner(&state, auth, query).await?;
-    let receipt =
-        wallet_response(wallet.owner_request(Method::GET, &format!("/v1/topups/{id}"), &owner))
+    let mut receipt: TopupReceipt =
+        wallet.billing_response(wallet.owner_request(Method::GET, &format!("/v1/topups/{id}"), &owner))
             .await?;
-    verify_checkout(&receipt)?;
+    if receipt.id != id {
+        return Err(unavailable());
+    }
+    wallet.prepare_receipt(&mut receipt)?;
     Ok(Json(receipt))
 }
 
 pub(super) fn routes(wallet: Arc<Settings>) -> Router<AppState> {
+    let topups = get(list_topups);
+    let topups = if wallet.sandbox() {
+        topups.post(start).layer(DefaultBodyLimit::max(2048))
+    } else {
+        topups
+    };
     Router::new()
         .route(PATH, get(balance))
+        .route("/v1/billing/craft-wallet/history", get(history))
         .route("/v1/billing/craft-wallet/options", get(funding_options))
-        .route(
-            "/v1/billing/craft-wallet/topups",
-            post(start).layer(DefaultBodyLimit::max(2048)),
-        )
+        .route("/v1/billing/craft-wallet/topups", topups)
         .route("/v1/billing/craft-wallet/topups/:id", get(status))
         .layer(Extension(wallet))
         .layer(axum::middleware::map_response(
@@ -406,7 +565,7 @@ pub(super) async fn queue(
     let linked = db_queries::sso::artcraft_subject(&mut **tx, &user)
         .await?
         .ok_or_else(|| {
-            ApiError::Forbidden("Connect ArtCraft ID in settings to use Craft Wallet.".into())
+            ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into())
         })?;
     db_queries::gateway_craft_wallet::enqueue(
         &mut **tx,
@@ -589,6 +748,7 @@ mod tests {
             origin,
             key: "fixture".into(),
             http: Client::new(),
+            read_only: false,
         };
         let mut job = db_queries::gateway_craft_wallet::Job {
             request_id: "job-fixture".into(),
@@ -719,6 +879,7 @@ mod tests {
             origin,
             key: "fixture".into(),
             http: Client::new(),
+            read_only: false,
         };
 
         assert!(advance(&pool, &wallet).await.is_err());

@@ -7,10 +7,30 @@
 
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use ids::SsoConnectionId;
 use serde::{Deserialize, Serialize};
+
+use crate::auth::artcraft::ArtcraftSession;
 
 /// Cookie session lifetime.
 pub const SESSION_TTL: Duration = Duration::days(30);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) enum SessionSource {
+  #[default]
+  Legacy,
+  Local,
+  Sso { connection_id: SsoConnectionId, artcraft: Option<ArtcraftSession> },
+}
+
+impl SessionSource {
+  pub(crate) fn connection_id(&self) -> Option<&SsoConnectionId> {
+    match self {
+      Self::Sso { connection_id, .. } => Some(connection_id),
+      _ => None,
+    }
+  }
+}
 
 /// Claims carried in the session JWT.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +41,8 @@ pub struct SessionClaims {
   pub uid: String,
   /// The user's `session_version` at mint time — the O(1) logout vector clock.
   pub sv: i32,
+  #[serde(default)]
+  pub(crate) source: SessionSource,
   pub iat: i64,
   pub exp: i64,
 }
@@ -41,11 +63,18 @@ impl JwtKeys {
 
   /// Mint a token for a freshly-created session.
   pub fn mint(&self, sid: &str, uid: &str, sv: i32) -> Result<String, String> {
+    self.mint_with_source(sid, uid, sv, &SessionSource::Local)
+  }
+
+  pub(crate) fn mint_with_source(
+    &self, sid: &str, uid: &str, sv: i32, source: &SessionSource,
+  ) -> Result<String, String> {
     let now = Utc::now();
     let claims = SessionClaims {
       sid: sid.to_string(),
       uid: uid.to_string(),
       sv,
+      source: source.clone(),
       iat: now.timestamp(),
       exp: (now + SESSION_TTL).timestamp(),
     };

@@ -7,7 +7,7 @@ export function activeVersion(deployments) {
   const version = active?.versions?.[0];
   if (active?.versions?.length !== 1 || version?.percentage !== 100 ||
       !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(version.version_id)) {
-    throw new Error("Production must have a single active Worker version to preserve its inference profile");
+    throw new Error("Production must have a single active Worker version to plan the release");
   }
   return version.version_id;
 }

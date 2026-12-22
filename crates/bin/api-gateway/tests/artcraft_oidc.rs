@@ -1,4 +1,4 @@
-//! Direct ArtCraft ID login against a disposable database and a signed Keycloak fixture.
+//! Direct Craft ID login against a disposable database and a signed issuer fixture.
 
 mod common;
 
@@ -19,11 +19,11 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
-use api_gateway::auth::artcraft::{ArtcraftAuth, CALLBACK};
-use common::{body_json, get, post, post_empty, put, session_cookie, test_state, unique_email};
+use api_gateway::auth::artcraft::{state_digest, ArtcraftAuth, CALLBACK};
+use common::{body_json, callback_after_flow_expiry, delete, get, post, post_empty, put, session_cookie, test_state, unique_email, JWT_SECRET};
 
 const CONSOLE: &str = "http://localhost:3000";
-const CLIENT: &str = "craft-tokencraft";
+const CLIENT: &str = "fixture-console";
 const START: &str = "/v1/auth/craft/start";
 const RETURN: &str = "/connect?tab=keys";
 
@@ -31,6 +31,7 @@ const RETURN: &str = "/connect?tab=keys";
 struct Fixture {
   issuer: String,
   grant: Arc<Mutex<Option<Grant>>>,
+  sessions: Arc<Mutex<HashMap<String, String>>>,
 }
 
 struct Grant {
@@ -48,9 +49,11 @@ impl Fixture {
     let fixture = Self {
       issuer,
       grant: Arc::new(Mutex::new(None)),
+      sessions: Arc::new(Mutex::new(HashMap::new())),
     };
     let router = Router::new()
       .route("/realms/artcraft/protocol/openid-connect/token", route_post(exchange))
+      .route("/realms/artcraft/protocol/openid-connect/session/check", route_post(session_status))
       .route(
         "/realms/artcraft/protocol/openid-connect/certs",
         route_get(|| async {
@@ -63,6 +66,23 @@ impl Fixture {
     });
     fixture
   }
+}
+
+async fn session_status(
+  State(fixture): State<Fixture>,
+  Form(form): Form<HashMap<String, String>>,
+) -> Json<Value> {
+  assert_eq!(form["client_id"], CLIENT);
+  assert_eq!(form["client_secret"], "oidc-fixture-secret");
+  let sessions = fixture.sessions.lock().await;
+  Json(json!({ "active": sessions.get(&form["reference"]) == Some(&form["subject"]) }))
+}
+
+fn session_reference(nonce: &str) -> String {
+  let key = URL_SAFE_NO_PAD.encode(Sha256::digest(nonce));
+  let grant = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("fixture-grant:{nonce}")));
+  let tag = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("fixture-status:{nonce}")));
+  format!("{key}.{grant}.{tag}")
 }
 
 async fn exchange(
@@ -79,6 +99,8 @@ async fn exchange(
     grant.challenge,
     URL_SAFE_NO_PAD.encode(Sha256::digest(&form["code_verifier"]))
   );
+  let reference = session_reference(&grant.nonce);
+  fixture.sessions.lock().await.insert(reference.clone(), grant.subject.clone());
   let now = Utc::now().timestamp();
   let mut header = Header::new(Algorithm::RS256);
   header.kid = Some("foundation-test-key".into());
@@ -88,6 +110,7 @@ async fn exchange(
     &json!({
       "iss": fixture.issuer, "sub": grant.subject, "aud": CLIENT, "azp": CLIENT, "nonce": grant.nonce,
       "iat": now, "exp": now + 300, "auth_time": now, "email": grant.email, "email_verified": grant.verified,
+      "artcraft_session_ref": reference,
     }),
     &key,
   )
@@ -98,6 +121,7 @@ async fn exchange(
 struct Attempt {
   callback: String,
   binding: String,
+  digest: Vec<u8>,
   nonce: String,
   challenge: String,
 }
@@ -136,15 +160,28 @@ async fn start_action(app: &Router, fixture: &Fixture, link: bool, verify: bool,
   assert_eq!(params["redirect_uri"], format!("{CONSOLE}{CALLBACK}"));
   assert_eq!(params["code_challenge_method"], "S256");
   assert_eq!(params["scope"], "openid email");
+  assert_eq!(serde_json::from_str::<Value>(&params["claims"]).unwrap(),
+    json!({ "id_token": { "artcraft_session_ref": { "essential": true } } }));
   assert_eq!(params.get("max_age").map(String::as_str), (link || verify).then_some("0"));
   assert_eq!(params.get("prompt").map(String::as_str), (link || verify).then_some("login"));
   assert_eq!(params.get("kc_action").map(String::as_str), verify.then_some("VERIFY_EMAIL"));
+  let digest = state_digest(&params["state"], binding.split_once('=').unwrap().1);
   Attempt {
     callback: format!("{CALLBACK}?state={}&code=fixture-code", params["state"]),
     binding,
+    digest,
     nonce: params["nonce"].clone(),
     challenge: params["code_challenge"].clone(),
   }
+}
+
+fn without_session_source(cookie: &str) -> String {
+  let (name, token) = cookie.split_once('=').unwrap();
+  let payload = token.split('.').nth(1).unwrap();
+  let mut claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+  claims.as_object_mut().unwrap().remove("source");
+  let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(JWT_SECRET.as_bytes())).unwrap();
+  format!("{name}={token}")
 }
 
 async fn finish(
@@ -243,6 +280,26 @@ async fn verified_sign_in_and_explicit_account_linking() {
   assert!(session_cookie(&cancelled).is_none());
 
   let email = unique_email();
+  let expired = start(&app, &fixture, false, None).await;
+  *fixture.grant.lock().await = Some(Grant {
+    nonce: expired.nonce.clone(),
+    challenge: expired.challenge.clone(),
+    subject: "expired".into(),
+    email: email.clone(),
+    verified: true,
+  });
+  let response = callback_after_flow_expiry(
+    &pool,
+    "UPDATE artcraft_oidc_flows SET expires_at = clock_timestamp() + interval '2 seconds' WHERE state_digest = $1",
+    "SELECT expires_at FROM artcraft_oidc_flows WHERE state_digest = $1 FOR UPDATE",
+    &expired.digest,
+    &app,
+    get(&expired.callback, Some(&expired.binding)),
+  ).await;
+  assert!(fixture.grant.lock().await.take().is_some(), "expired flow reached Keycloak");
+  assert_eq!(response.headers()[header::LOCATION], "/login?artcraft=expired");
+  assert!(session_cookie(&response).is_none());
+
   let first = start(&app, &fixture, false, None).await;
   let no_cookie = send(&app, get(&first.callback, None)).await;
   assert!(no_cookie.headers()[header::LOCATION]
@@ -428,4 +485,39 @@ async fn verified_sign_in_and_explicit_account_linking() {
     let me = body_json(send(&app, get("/v1/auth/me", Some(&session))).await).await;
     assert_eq!(me["user"]["email_verified"], status == "email_verified");
   }
+
+  let legacy_sso = without_session_source(&linked_session);
+  assert_eq!(send(&app, get("/v1/auth/me", Some(&legacy_sso))).await.status(), StatusCode::UNAUTHORIZED);
+  let legacy_password = without_session_source(&existing_session);
+  assert_eq!(send(&app, get("/v1/auth/me", Some(&legacy_password))).await.status(), StatusCode::OK);
+
+  // Remint the current token, then check that it still depends on the original issuer session.
+  let reminted = send(&app, delete("/v1/auth/sessions?others=true", Some(&linked_session))).await;
+  let current = session_cookie(&reminted).expect("reminted session");
+  assert_eq!(send(&app, get("/v1/auth/me", Some(&current))).await.status(), StatusCode::OK);
+  let other = start(&app, &fixture, false, None).await;
+  let other_sign_in = finish(&app, &fixture, &other, "existing", &existing_email, true, None).await;
+  let other_session = session_cookie(&other_sign_in).unwrap();
+  let ended = session_reference(&retry.nonce);
+  fixture.sessions.lock().await.remove(&ended);
+  assert_eq!(send(&app, get("/v1/auth/me", Some(&current))).await.status(), StatusCode::UNAUTHORIZED);
+  let live = send(&app, get("/v1/auth/me", Some(&other_session))).await;
+  assert_eq!(body_json(live).await["user"]["id"], existing_user["user"]["id"]);
+  assert_eq!(send(&app, get("/v1/auth/me", Some(&first_session))).await.status(), StatusCode::OK);
+
+  // Local unlink revokes sessions for that connection. A new link cannot revive them.
+  let local_login = send(&app, post("/v1/auth/login", json!({
+    "email": existing_email, "password": "artcraft-local-fixture-password"
+  }), None)).await;
+  let local_session = session_cookie(&local_login).expect("local password session");
+  let methods = body_json(send(&app, get("/v1/auth/login_methods", Some(&local_session))).await).await;
+  let connection = methods["sso_connections"][0]["id"].as_str().unwrap();
+  let unlink = send(&app, delete(&format!("/v1/auth/login_methods/{connection}"), Some(&local_session))).await;
+  assert_eq!(unlink.status(), StatusCode::OK);
+  assert_eq!(send(&app, get("/v1/auth/me", Some(&other_session))).await.status(), StatusCode::UNAUTHORIZED);
+  let relink = start(&app, &fixture, true, Some(&local_session)).await;
+  let relinked = finish(&app, &fixture, &relink, "existing", &existing_email, true, Some(&local_session)).await;
+  assert!(relinked.headers()[header::LOCATION].to_str().unwrap().contains("artcraft=connected"));
+  assert_eq!(send(&app, get("/v1/auth/me", Some(&other_session))).await.status(), StatusCode::UNAUTHORIZED);
+  assert_eq!(send(&app, get("/v1/auth/me", Some(&local_session))).await.status(), StatusCode::OK);
 }

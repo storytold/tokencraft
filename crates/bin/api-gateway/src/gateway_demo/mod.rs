@@ -333,6 +333,8 @@ pub(crate) use process::ProcessRole;
         commerce::status,
         commerce::refund,
         craft_wallet::balance,
+        craft_wallet::history,
+        craft_wallet::list_topups,
         craft_wallet::funding_options,
         craft_wallet::start,
         craft_wallet::status,
@@ -424,7 +426,7 @@ impl DemoConfig {
     }
 
     pub(crate) async fn verify_funding_database(&self, pool: &db::PgPool, hosted: bool) -> anyhow::Result<()> {
-        if self.craft_wallet.is_none() {
+        if !self.craft_wallet.as_deref().is_some_and(craft_wallet::Settings::sandbox) {
             anyhow::ensure!(!db_queries::gateway_craft_wallet::contains_sandbox_jobs(pool).await?,
                 "use a fresh database before running outside the Craft Wallet sandbox");
         }
@@ -499,7 +501,8 @@ pub(crate) fn startup_config(
             "Storage Craft import requires the scoped gateway profile"
         );
         anyhow::ensure!(std::env::var_os("TOKENCRAFT_CRAFT_WALLET_ORIGIN").is_none()
-            && std::env::var_os("TOKENCRAFT_CRAFT_WALLET_KEY").is_none(),
+            && std::env::var_os("TOKENCRAFT_CRAFT_WALLET_KEY").is_none()
+            && std::env::var_os("TOKENCRAFT_CRAFT_WALLET_READ_ONLY").is_none(),
             "Craft Wallet requires the scoped gateway profile");
         return Ok(None);
     };
@@ -530,19 +533,20 @@ pub(crate) fn startup_config(
         None
     };
     let craft_wallet = craft_wallet::Settings::load(console_origin, environment.is_dev())?;
+    let wallet_sandbox = craft_wallet.as_deref().is_some_and(craft_wallet::Settings::sandbox);
     anyhow::ensure!(craft_wallet.is_none() || checkout_processors.is_empty(),
         "use either Craft Wallet or TokenCraft checkout in a sandbox instance");
     let commerce = commerce.with_checkout(checkout.is_some()).with_craft_wallet(craft_wallet.is_some());
     let mut providers = providers::ProviderRuntime::load(&catalog, session_secret, commerce.managed_credits())?;
     if let Some(runtime) = providers.as_mut() {
-        runtime.shared_wallet = craft_wallet.is_some();
+        runtime.shared_wallet = wallet_sandbox;
     }
     let providers = providers.map(Arc::new);
     let storage_craft = if role.serves_api() { storage_craft::Settings::load(console_origin, session_secret, hosted)? } else { None };
     anyhow::ensure!(storage_craft.is_none() || providers.is_some(), "Storage Craft import requires encrypted input asset storage");
     if let Some(runtime) = &providers {
         runtime.pin_catalog(&mut catalog)?;
-        if test_checkout || craft_wallet.is_some() {
+        if test_checkout || wallet_sandbox {
             consumer_funding::validate_test_checkout_bindings(&catalog, runtime)?;
         }
     }
@@ -858,7 +862,7 @@ fn router(config: DemoConfig) -> Router<AppState> {
         .layer(Extension(config.workload_trust))
         .layer(Extension(config.providers))
         .layer(Extension(config.storage_craft))
-        .layer(Extension(config.craft_wallet.clone()))
+        .layer(Extension(config.craft_wallet.clone().filter(|wallet| wallet.sandbox())))
         .layer(Extension(config.webhooks.clone()));
     let router = match config.webhooks {
         Some(webhooks) => router.merge(webhooks::router(webhooks, config.catalog)),
@@ -923,7 +927,7 @@ pub(crate) fn spawn_background_tasks(pool: db::PgPool, config: &DemoConfig) {
     if !config.role.runs_workers() {
         return;
     }
-    if let Some(wallet) = &config.craft_wallet {
+    if let Some(wallet) = config.craft_wallet.as_ref().filter(|wallet| wallet.sandbox()) {
         craft_wallet::spawn(pool.clone(), Arc::clone(wallet), Arc::clone(&config.readiness));
     }
     workflows::spawn(pool.clone(), config);

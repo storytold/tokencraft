@@ -8,9 +8,9 @@ use db_queries::{
 };
 use enums::{AuditEvent, SessionCreationType};
 
-use crate::auth::artcraft::{Identity, PROVIDER as ARTCRAFT};
+use crate::auth::artcraft::{ArtcraftSession, Identity, PROVIDER as ARTCRAFT};
 use crate::auth::email::{canonicalize, canonicalize_clean};
-use crate::auth::token::JwtKeys;
+use crate::auth::token::{JwtKeys, SessionSource};
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::AuthContext;
 
@@ -33,10 +33,10 @@ pub struct SsoLoginArgs<'a> {
 /// NEVER on email. A matching email with no existing connection is a hard stop (no silent
 /// merge — prevents takeover).
 pub async fn oauth_login(pool: &db::PgPool, jwt: &JwtKeys, args: SsoLoginArgs<'_>, meta: &ReqMeta) -> ApiResult<AuthOutcome> {
-  if !matches!(args.provider, "google" | "github" | ARTCRAFT) {
+  if !matches!(args.provider, "google" | "github") {
     return Err(ApiError::BadRequest(format!("unsupported provider: {}", args.provider)));
   }
-  sso_login(pool, jwt, args, true, meta).await
+  sso_login(pool, jwt, args, true, None, meta).await
 }
 
 async fn sso_login(
@@ -44,15 +44,16 @@ async fn sso_login(
   jwt: &JwtKeys,
   args: SsoLoginArgs<'_>,
   email_verified: bool,
+  artcraft: Option<&ArtcraftSession>,
   meta: &ReqMeta,
 ) -> ApiResult<AuthOutcome> {
   let email = canonicalize(args.email);
   let verified_artcraft_email = (args.provider == ARTCRAFT && email_verified).then_some(email.as_str());
   if let Some(conn) = sso::find_sso_by_provider_sub(pool, args.provider, args.provider_user_id).await? {
-    return sign_in_connected(pool, jwt, conn, verified_artcraft_email, meta).await;
+    return sign_in_connected(pool, jwt, conn, verified_artcraft_email, artcraft, meta).await;
   }
   if users::find_user_by_email(pool, &email).await?.is_none() {
-    if let Some(outcome) = try_sso_signup(pool, jwt, &args, &email, email_verified, meta).await? {
+    if let Some(outcome) = try_sso_signup(pool, jwt, &args, &email, email_verified, artcraft, meta).await? {
       return Ok(outcome);
     }
   }
@@ -62,7 +63,7 @@ async fn sso_login(
   let conn = sso::find_sso_by_provider_sub(pool, args.provider, args.provider_user_id)
     .await?
     .ok_or_else(|| ApiError::Conflict("sign in to your account to connect this provider".into()))?;
-  sign_in_connected(pool, jwt, conn, verified_artcraft_email, meta).await
+  sign_in_connected(pool, jwt, conn, verified_artcraft_email, artcraft, meta).await
 }
 
 pub async fn artcraft_login(
@@ -77,12 +78,12 @@ pub async fn artcraft_login(
       provider_user_id: &identity.subject,
       email,
       display_name: identity.name.as_deref(),
-    }, identity.email_verified, meta).await;
+    }, identity.email_verified, identity.session.as_ref(), meta).await;
   }
   let connection = sso::find_sso_by_provider_sub(pool, ARTCRAFT, &identity.subject)
     .await?
-    .ok_or_else(|| ApiError::Forbidden("Add an email address to your ArtCraft ID before creating an account".into()))?;
-  sign_in_connected(pool, jwt, connection, None, meta).await
+    .ok_or_else(|| ApiError::Forbidden("Add an email address to your Craft ID before creating an account".into()))?;
+  sign_in_connected(pool, jwt, connection, None, identity.session.as_ref(), meta).await
 }
 
 async fn sign_in_connected(
@@ -90,6 +91,7 @@ async fn sign_in_connected(
   jwt: &JwtKeys,
   conn: sso::SsoConnection,
   verified_artcraft_email: Option<&str>,
+  artcraft: Option<&ArtcraftSession>,
   meta: &ReqMeta,
 ) -> ApiResult<AuthOutcome> {
   let invalid = || ApiError::Unauthorized("this sign-in connection is no longer available".into());
@@ -103,7 +105,8 @@ async fn sign_in_connected(
       user.email_verified_at = Some(Utc::now());
     }
   }
-  let outcome = start_session(&mut tx, jwt, user, meta, SessionCreationType::SsoLogin).await?;
+  let source = SessionSource::Sso { connection_id: conn.id, artcraft: artcraft.cloned() };
+  let outcome = start_session_with_source(&mut tx, jwt, user, meta, SessionCreationType::SsoLogin, &source).await?;
   tx.commit().await?;
   Ok(outcome)
 }
@@ -116,12 +119,12 @@ pub async fn verify_artcraft_email(
   ip: Option<&str>,
 ) -> ApiResult<()> {
   let email = canonicalize(identity.verified_email()
-    .ok_or_else(|| ApiError::Forbidden("Finish verifying your email in ArtCraft ID".into()))?);
+    .ok_or_else(|| ApiError::Forbidden("Finish verifying your email in Craft ID".into()))?);
   let mut tx = pool.begin().await?;
   let user = auth.lock_live_identity(&mut tx).await?;
   let connected = sso::find_sso_by_provider_sub(&mut *tx, ARTCRAFT, &identity.subject).await?;
   if !connected.is_some_and(|connection| connection.user_id == auth.user.id) || user.email != email {
-    return Err(ApiError::Conflict("Use the ArtCraft ID and email connected to this account".into()));
+    return Err(ApiError::Conflict("Use the Craft ID and email connected to this account".into()));
   }
   record_artcraft_verification(&mut tx, &auth.user.id, &email, ip).await?;
   tx.commit().await?;
@@ -151,6 +154,7 @@ async fn try_sso_signup(
   args: &SsoLoginArgs<'_>,
   email: &str,
   email_verified: bool,
+  artcraft: Option<&ArtcraftSession>,
   meta: &ReqMeta,
 ) -> ApiResult<Option<AuthOutcome>> {
   let mut tx = pool.begin().await?;
@@ -174,7 +178,7 @@ async fn try_sso_signup(
     }
     Err(error) => return Err(error.into()),
   };
-  if let Err(error) = sso::create_sso_connection(
+  let connection = sso::create_sso_connection(
     &mut *tx,
     sso::NewSsoConnection {
       user_id: &user.id,
@@ -184,13 +188,15 @@ async fn try_sso_signup(
       provider_user_display_name: args.display_name,
     },
   )
-  .await {
-    if unique_constraint(&error, PROVIDER_SUBJECT_CONSTRAINT) {
+  .await;
+  let connection = match connection {
+    Ok(connection) => connection,
+    Err(error) if unique_constraint(&error, PROVIDER_SUBJECT_CONSTRAINT) => {
       tx.rollback().await?;
       return Ok(None);
     }
-    return Err(error.into());
-  }
+    Err(error) => return Err(error.into()),
+  };
   let account = accounts::create_account(
     &mut *tx,
     accounts::NewAccount { name: None, placeholder_business_name: &crate::business_names::random_business_name() },
@@ -198,7 +204,8 @@ async fn try_sso_signup(
   .await?;
   members::create_membership(&mut *tx, &account.id, &user.id, enums::MemberRole::Owner).await?;
   provision_new_user(&mut tx, &user, &account, meta).await?;
-  let outcome = start_session(&mut tx, jwt, user, meta, SessionCreationType::SsoSignup).await?;
+  let source = SessionSource::Sso { connection_id: connection.id, artcraft: artcraft.cloned() };
+  let outcome = start_session_with_source(&mut tx, jwt, user, meta, SessionCreationType::SsoSignup, &source).await?;
   tx.commit().await?;
   Ok(Some(outcome))
 }
@@ -272,7 +279,7 @@ pub async fn unlink_sso(
     .ok_or_else(|| ApiError::NotFound("connection not found".into()))?;
 
   if conn.provider == ARTCRAFT && identity.password_hash.is_none() {
-    return Err(ApiError::Forbidden("Set a TokenCraft password before disconnecting ArtCraft ID".into()));
+    return Err(ApiError::Forbidden("Set a TokenCraft password before disconnecting Craft ID".into()));
   }
   if identity.password_hash.is_none() && identity.email_verified_at.is_none() {
     return Err(ApiError::Forbidden(

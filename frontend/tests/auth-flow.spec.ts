@@ -31,7 +31,7 @@ async function expectHandoff(page: Page, starts: unknown[], prompt?: "login" | "
 }
 
 for (const entry of ["/login", "/signup"]) {
-  test(`${entry} takes the visitor directly to the matching ArtCraft ID form`, async ({ page }) => {
+  test(`${entry} takes the visitor directly to the matching Craft ID form`, async ({ page }) => {
     const starts = await mockIdentity(page);
     const availability: string[] = [];
     page.on("request", request => {
@@ -52,6 +52,48 @@ test("retrying cancelled registration stays on the shared registration path", as
   await expectHandoff(page, starts, "create");
 });
 
+test("a Craft Auth signup opens registration with the requested destination and exposes recovery after cancellation", async ({ page }) => {
+  const starts = await mockIdentity(page);
+  await page.route("**/v1/auth/craft", route => route.fulfill({
+    json: { enabled: true, legacy_sign_in: false, enterprise_sso: false,
+      legacy_github_proof: false, legacy_google_proof: false },
+  }));
+  await page.goto(`/signup?${redirectQuery}`);
+  await expectHandoff(page, starts, "create");
+
+  await page.goto(`/login?craft=cancelled&${redirectQuery}`);
+  await expect(page.getByRole("status").filter({ hasText: "Craft ID sign-in was cancelled." })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect an existing TokenCraft account" })).toBeVisible();
+  await expect(page.getByLabel("Password", { exact: true })).toHaveCount(0);
+  expect(starts).toHaveLength(1);
+});
+
+for (const { outcome, destination, invitation } of [
+  { outcome: "network failure", destination: "/join?code=7F3K-QT9M", invitation: "7F3K-QT9M" },
+  { outcome: "expired attempt", destination: returnTo, invitation: undefined },
+] as const) {
+  test(`interrupted Craft Auth profile setup starts fresh sign-in after ${outcome}`, async ({ page }) => {
+    const starts = await mockIdentity(page);
+    await page.route("**/v1/auth/craft", route => route.fulfill({
+      json: { enabled: true, legacy_sign_in: false, enterprise_sso: false,
+        legacy_github_proof: false, legacy_google_proof: false },
+    }));
+    const attempts: unknown[] = [];
+    await page.route("**/v1/auth/craft/provision", route => {
+      attempts.push(route.request().postDataJSON());
+      return invitation ? route.abort() : route.fulfill({ status: 401, json: {} });
+    });
+    const query = new URLSearchParams({ craft: invitation ? "join" : "create", attempt: "fixture-attempt", redirect_to: destination });
+    await page.goto(`/login?${query}`);
+    await page.getByRole("button", { name: invitation ? "Create profile and join" : "Create TokenCraft profile" }).click();
+    await expect(page.getByRole("alert")).toContainText("Sign in again with the same Craft ID");
+    await page.getByRole("button", { name: "Sign in again", exact: true }).click();
+    await expect(page).toHaveURL(authorizationUrl);
+    expect(attempts).toEqual([{ confirmed: true, attempt: "fixture-attempt" }]);
+    expect(starts).toEqual([{ action: "sign_in", return_to: destination, ...(invitation ? { invitation } : {}) }]);
+  });
+}
+
 test("a slow handoff does not show an interstitial", async ({ page }) => {
   const starts = await mockIdentity(page);
   const { promise: release, resolve } = Promise.withResolvers<void>();
@@ -64,7 +106,7 @@ test("a slow handoff does not show an interstitial", async ({ page }) => {
   await request;
   try {
     await expect(page.getByRole("heading", { name: "Sign in to TokenCraft" })).toHaveCount(0);
-    await expect(page.getByText("Opening ArtCraft ID", { exact: false })).toHaveCount(0);
+    await expect(page.getByText("Opening Craft ID", { exact: false })).toHaveCount(0);
   } finally {
     resolve();
   }
@@ -90,7 +132,7 @@ for (const { button, prompt } of [
   test(`a cancelled sign-in waits for ${button}`, async ({ page }) => {
     const starts = await mockIdentity(page);
     await page.goto(`/login?artcraft=cancelled&${redirectQuery}`);
-    await expect(page.getByRole("alert")).toContainText("ArtCraft ID sign-in was cancelled.");
+    await expect(page.getByRole("alert")).toContainText("Craft ID sign-in was cancelled.");
     expect(starts).toEqual([]);
 
     await page.getByRole("button", { name: button }).click();
@@ -114,7 +156,7 @@ test("the local signup form stays available when shared sign-in is disabled", as
   expect(starts).toEqual([{ return_to: returnTo, link: false, intent: "register" }]);
 });
 
-test("an unverified ArtCraft user reaches onboarding and can start email verification", async ({ page }) => {
+test("a Craft ID user with an unverified email reaches onboarding and can start verification", async ({ page }) => {
   const starts = await mockIdentity(page);
   const email = "new-craft@example.test";
   await page.route("**/v1/auth/me", route => route.fulfill({
@@ -130,7 +172,7 @@ test("an unverified ArtCraft user reaches onboarding and can start email verific
   await expect(page.getByRole("heading", { name: "Get your API key" })).toBeVisible();
   await expect(page.getByText(/fixture requests incur no charges/i)).toHaveCount(0);
   await expect(page.getByText(`Confirm ${email}.`)).toBeVisible();
-  await page.getByRole("button", { name: "Verify with ArtCraft ID" }).click();
+  await page.getByRole("button", { name: "Verify with Craft ID" }).click();
   await expect(page).toHaveURL(authorizationUrl + "&prompt=login");
   expect(starts).toEqual([{ return_to: returnTo, link: false, verify_email: true }]);
 });

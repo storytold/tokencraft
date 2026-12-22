@@ -3,6 +3,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const consoleReleaseFiles = new Set([
   ".github/workflows/ci.yml",
+  ".github/workflows/cloudflare-auth-staging.yml",
   ".github/workflows/cloudflare-production.yml",
   ".github/workflows/container-smoke.yml",
   ".github/workflows/release-cutover.yml",

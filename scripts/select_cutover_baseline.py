@@ -8,10 +8,11 @@ import subprocess
 
 
 MIGRATIONS = "crates/db/migrations"
+COMPATIBILITY_ROW = r"\(\s*(\d+)\s*,\s*(\d+)\s*\)"
 DECLARATION = re.compile(
     r"^[ \t]*INSERT\s+INTO\s+(?:public\.)?gateway_schema_compatibility\s*"
     r"\(\s*migration_version\s*,\s*oldest_gateway_schema\s*\)\s*"
-    r"VALUES\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*;",
+    rf"VALUES\s*({COMPATIBILITY_ROW}(?:\s*,\s*{COMPATIBILITY_ROW})*)\s*;",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -40,20 +41,20 @@ def migrations(repo, revision):
 
 
 def expected_overlap(repo, revision, pending, baseline):
-    compatible = True
+    oldest_by_version = {}
     for version, migration in pending.items():
         path = migration.path
-        declarations = DECLARATION.findall(git(repo, "show", f"{revision}:{path}"))
-        if not declarations:
-            compatible = False
-            continue
-        if len(declarations) != 1:
+        declarations = list(DECLARATION.finditer(git(repo, "show", f"{revision}:{path}")))
+        if len(declarations) > 1:
             raise ValueError(f"{path} must have at most one compatibility declaration")
-        declared_version, oldest = map(int, declarations[0])
-        if declared_version != version or not 1 <= oldest <= version:
-            raise ValueError(f"{path} has an invalid schema compatibility declaration")
-        compatible = compatible and oldest <= baseline
-    return compatible
+        for declaration in declarations:
+            for declared, oldest in re.findall(COMPATIBILITY_ROW, declaration[1]):
+                declared_version, oldest_schema = int(declared), int(oldest)
+                if (declared_version not in pending or declared_version > version
+                        or declared_version in oldest_by_version or not 1 <= oldest_schema <= declared_version):
+                    raise ValueError(f"{path} has an invalid schema compatibility declaration")
+                oldest_by_version[declared_version] = oldest_schema
+    return all(oldest_by_version.get(version, version) <= baseline for version in pending)
 
 
 def select(repo, *, deepen=False):

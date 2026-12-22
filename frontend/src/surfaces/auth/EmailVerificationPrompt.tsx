@@ -2,22 +2,23 @@ import { useState, type Ref } from "react";
 import { useLocation } from "react-router-dom";
 import { Button } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
-import { startArtcraftSignIn } from "@/lib/artcraft";
+import { startArtcraftSignIn, useArtcraftAvailability } from "@/lib/artcraft";
 import { useAuth } from "@/lib/auth";
 
 export function EmailVerificationPrompt({ sectionRef }: { sectionRef?: Ref<HTMLElement> }) {
   const { user, ssoProviders } = useAuth();
+  const direct = useArtcraftAvailability(ssoProviders.includes("artcraft"));
   const location = useLocation();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ message: string; error?: boolean } | null>(null);
   if (!user || user.email_verified) return null;
   const params = new URLSearchParams(location.search);
   const status = params.get("artcraft");
-  const artcraft = ssoProviders.includes("artcraft") && status !== "verification_account";
+  const artcraft = direct && status !== "verification_account";
   const result = notice ?? (
-    status === "verification_pending" ? { message: "Finish verifying your email in ArtCraft ID." }
+    status === "verification_pending" ? { message: "Finish verifying your email in Craft ID." }
       : status === "verification_account" ? {
-        message: "ArtCraft ID returned a different account or email. Verify this TokenCraft address directly.",
+        message: "Craft ID returned a different account or email. Verify this TokenCraft address directly.",
         error: true,
       }
       : status === "cancelled" ? { message: "Email verification was cancelled." }
@@ -56,7 +57,7 @@ export function EmailVerificationPrompt({ sectionRef }: { sectionRef?: Ref<HTMLE
           <p className="text-sm text-muted">Confirm {user.email}.</p>
         </div>
         <Button type="button" variant="outline" size="sm" onClick={send} disabled={busy}>
-          {busy ? "Starting verification…" : artcraft ? "Verify with ArtCraft ID" : "Send verification email"}
+          {busy ? "Starting verification…" : artcraft ? "Verify with Craft ID" : "Send verification email"}
         </Button>
       </div>
       {result && (

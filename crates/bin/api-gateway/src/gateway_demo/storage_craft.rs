@@ -175,15 +175,19 @@ async fn identity_id<'e>(
             "Use your own TokenCraft session to import from Storage Craft.".into(),
         ));
     }
-    sso::artcraft_subject(executor, &auth.user.id)
-        .await?
-        .as_deref()
-        .and_then(canonical_user_id)
-        .ok_or_else(|| {
-            ApiError::Forbidden(
-                "Connect ArtCraft ID in TokenCraft settings to import from Storage Craft.".into(),
-            )
-        })
+    let identity = if auth.shared {
+        auth.craft_user_id.clone()
+    } else {
+        sso::artcraft_subject(executor, &auth.user.id)
+            .await?
+            .as_deref()
+            .and_then(canonical_user_id)
+    };
+    identity.ok_or_else(|| {
+        ApiError::Forbidden(
+            "Connect Craft ID in TokenCraft settings to import from Storage Craft.".into(),
+        )
+    })
 }
 
 async fn project_access(
@@ -214,7 +218,7 @@ pub(super) struct PickerStart {
 #[utoipa::path(
     post, path = "/v1/assets/import/storage-craft", operation_id = "startStorageCraftAssetImport", tag = "media",
     summary = "Open the Storage Craft picker for a project",
-    description = "Creates a single-use picker attempt for a browser session. Requires a linked ArtCraft ID and permission to submit and read requests in the project.",
+    description = "Creates a single-use picker attempt for a browser session. Requires a linked Craft ID and permission to submit and read requests in the project.",
     security(("session_cookie" = [])),
     params(ScopeQuery, ("X-TokenCraft-Client-Ref" = Option<String>, Header, description = "Authorized client reference.")),
     responses((status = 200, body = PickerStart, description = "Storage Craft consent URL."),

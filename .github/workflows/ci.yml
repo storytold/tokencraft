@@ -1,36 +1,65 @@
 name: Gateway, connector, and SDKs
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: gateway-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  example:
+  changes:
+    uses: ./.github/workflows/change-scope.yml
+
+  documentation:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
       - name: Verify interactive design source references
         run: python3 -B -m unittest discover -s scripts -p test_design_contract.py
       - name: Verify the native package manifest and guides
         run: python3 -B -m unittest discover -s scripts -p test_native_package.py
+
+  gateway:
+    name: Build and verify the gateway
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.docs_only == 'false'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - *checkout
+      - &setup-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Verify the authenticated smoke check readiness guard
         run: python3 -B -m unittest discover -s scripts -p test_smoke_authenticated_gateway.py
-      - name: Install PostgreSQL 17 and jq
+      - &setup-postgres
+        name: Install PostgreSQL 17 and jq
         run: bash .github/scripts/install-postgresql17-ubuntu.sh
       - name: Verify the console and gateway release check
         run: |
           python3 -B -m unittest discover -s scripts -p test_smoke_hosted_console.py
-          node --test deploy/cloudflare/{gateway-runtime,production-profile,production-release}.test.mjs
+          node --test deploy/cloudflare/{gateway-runtime,production-config,production-profile,production-release}.test.mjs
       - name: Install Rust and verify PostgreSQL tools
         run: |
           rustup show
           postgres --version | grep -E '^postgres \(PostgreSQL\) 17\.'
           command -v initdb pg_ctl
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-workspace-crates: "true"
+          key: ${{ hashFiles('crates/db/migrations/*.sql') }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Verify capacity policy and PostgreSQL quota
         run: |
           python3 -B -m unittest discover -s deploy/autoscaling -p test_policy.py
@@ -71,7 +100,7 @@ jobs:
               export DATABASE_URL="postgresql://tokencraft:${db_password}@127.0.0.1:55439/tokencraft_dev"
               export SQLX_OFFLINE=false
               export FOUNDATION_TEST_DATABASE_URL="${DATABASE_URL%/*}/tokencraft_identity_test"
-              cargo test --locked -p api_gateway --lib --test artcraft_oidc --test auth_flow --test api_key_flow \
+              cargo test --locked -p api_gateway --lib --test artcraft_oidc --test auth_flow --test craft_identity_flow --test api_key_flow \
                 --test avatar_and_email_flow --test business_name_flow --test invitation_flow \
                 --test org_and_audit_flow --test password_reset_flow -- --test-threads=2
               cargo test --locked -p api_gateway --lib abandoned_ -- --ignored
@@ -85,14 +114,46 @@ jobs:
           done
           cat "$RUNNER_TEMP/gateway.log"
           exit 1
-      - name: Check and rehearse signed catalog publication and import
-        run: python3 -B scripts/smoke_reference_catalog.py target/debug/api-gateway
-      - name: Validate maintained compute plugin bindings
-        run: python3 -B scripts/compute_plugins.py --gateway target/debug/api-gateway
-      - name: Verify the published workflow contract end to end
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tokencraft-contracts
+          path: ${{ runner.temp }}/tokencraft-contracts/*.json
+          if-no-files-found: ignore
+          overwrite: true
+      - name: Build the admin CLI
+        run: cargo build --locked -p admin_cli --bin admin-cli
+      - name: Archive the smoke test executables
+        run: tar -C target/debug -cf "$RUNNER_TEMP/tokencraft-smoke.tar" api-gateway admin-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tokencraft-smoke-binaries
+          path: ${{ runner.temp }}/tokencraft-smoke.tar
+          if-no-files-found: error
+          compression-level: 1
+          overwrite: true
+
+  smoke-workflows:
+    name: "Smoke tests / Workflows and chat"
+    runs-on: ubuntu-24.04
+    needs: gateway
+    steps:
+      - *checkout
+      - *setup-node
+      - *setup-postgres
+      - &download-smoke-binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: tokencraft-smoke-binaries
+          path: ${{ runner.temp }}
+      - &extract-smoke-binaries
+        name: Extract the gateway and admin CLI
         run: |
-          cargo build --locked -p admin_cli --bin admin-cli
-          python3 -B scripts/smoke_workflow_contract.py target/debug/api-gateway target/debug/admin-cli
+          mkdir -p target/debug
+          tar -C target/debug -xf "$RUNNER_TEMP/tokencraft-smoke.tar"
+          test -x target/debug/api-gateway && test -x target/debug/admin-cli
+      - name: Verify the published workflow contract end to end
+        run: python3 -B scripts/smoke_workflow_contract.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify the workflow clock and scoped receipt replay
         run: python3 -B scripts/smoke_workflow_date_time.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify reviewed retrieval and reranking workflows and retained source scope
@@ -104,37 +165,6 @@ jobs:
         run: python3 -B scripts/smoke_workflow_decision.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify durable workflow human review and dispatch fencing
         run: python3 -B scripts/smoke_workflow_reviews.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify account and API key reporting
-        run: |
-          python3 -B scripts/smoke_account_usage.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_usage_explore.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_current_api_key.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_credential_budgets.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_management_keys.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_management_presets.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_credential_inventory.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_key_lifetime.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_key_networks.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_inference_apps.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_workload_identity.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_service_principal_budget.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_client_budget_periods.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_scope_budget_periods.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_budget_alerts.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify principal guardrails and cell processing boundaries through queued dispatch
-        run: python3 -B scripts/smoke_principal_guardrails.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify provider assurance freshness, evidence scope, and queued dispatch
-        run: python3 -B scripts/smoke_provider_assurance.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify compatible model discovery and scoped offer filters
-        run: python3 -B scripts/smoke_compatible_model_discovery.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify scheduled model retirements and queued dispatch
-        run: python3 -B scripts/smoke_model_retirements.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify exact offer dispatch holds and automatic resume
-        run: python3 -B scripts/smoke_offer_dispatch_holds.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify scoped upstream request evidence and paging
-        run: python3 -B scripts/smoke_upstream_history.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify scoped request volume
-        run: python3 -B scripts/smoke_request_histogram.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify project chat presets and pinned replay
         run: python3 -B scripts/smoke_chat_presets.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify encrypted project evaluation suites and exact revisions
@@ -183,22 +213,57 @@ jobs:
         run: python3 -B scripts/smoke_decisions.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify scoped typed extraction, retention, and replay
         run: python3 -B scripts/smoke_extractions.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify compatible embeddings and reranking with durable receipts
+      - name: Verify forced tools, parallel tool continuation, and replay
         run: |
-          python3 -B scripts/smoke_compatible_embeddings.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_compatible_rerank.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify image discovery, scoped edits, and verified artifacts
-        run: python3 -B scripts/smoke_unified_images.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify asynchronous video discovery, admission, and verified content
-        run: python3 -B scripts/smoke_video_generation.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify reviewed video seeds and supplier-reported seed evidence
-        run: python3 -B scripts/smoke_video_seed.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify private asset inventory, retention, retirement, and accepted replay
-        run: python3 -B scripts/smoke_input_asset_inventory.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify compatible speech, timestamped transcription, and durable receipts
+          python3 -B scripts/smoke_forced_chat_tool.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_parallel_response_tools.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_chat_tool_results.py target/debug/api-gateway target/debug/admin-cli
+
+  smoke-api:
+    name: "Smoke tests / API and catalog"
+    runs-on: ubuntu-24.04
+    needs: gateway
+    steps:
+      - *checkout
+      - *setup-node
+      - *setup-postgres
+      - *download-smoke-binaries
+      - *extract-smoke-binaries
+      - name: Check and rehearse signed catalog publication and import
+        run: python3 -B scripts/smoke_reference_catalog.py target/debug/api-gateway
+      - name: Validate maintained compute plugin bindings
+        run: python3 -B scripts/compute_plugins.py --gateway target/debug/api-gateway
+      - name: Verify account and API key reporting
         run: |
-          python3 -B scripts/smoke_compatible_audio.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_audio_discovery.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_account_usage.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_usage_explore.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_current_api_key.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_credential_budgets.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_management_keys.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_management_presets.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_credential_inventory.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_key_lifetime.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_key_networks.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_inference_apps.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_workload_identity.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_service_principal_budget.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_client_budget_periods.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_scope_budget_periods.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_budget_alerts.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify principal guardrails and cell processing boundaries through queued dispatch
+        run: python3 -B scripts/smoke_principal_guardrails.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify provider assurance freshness, evidence scope, and queued dispatch
+        run: python3 -B scripts/smoke_provider_assurance.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify compatible model discovery and scoped offer filters
+        run: python3 -B scripts/smoke_compatible_model_discovery.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scheduled model retirements and queued dispatch
+        run: python3 -B scripts/smoke_model_retirements.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify exact offer dispatch holds and automatic resume
+        run: python3 -B scripts/smoke_offer_dispatch_holds.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped upstream request evidence and paging
+        run: python3 -B scripts/smoke_upstream_history.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped request volume
+        run: python3 -B scripts/smoke_request_histogram.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify scoped conversation routing affinity and Requests sessions
         run: python3 -B scripts/smoke_chat_session_affinity.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify chat performance routing, targets, and insufficient-evidence fallback
@@ -235,18 +300,33 @@ jobs:
         run: python3 -B scripts/smoke_analytics_reports.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify scoped retained-request classification
         run: python3 -B scripts/smoke_classifiers.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify connector receipt recovery after a worker restart
-        run: python3 -B scripts/smoke_connector_recovery.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify durable connector read backoff
-        run: python3 -B scripts/smoke_connector_read_backoff.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify webhook acknowledgement and lease takeover
-        run: python3 -B scripts/smoke_webhook_delivery_restart.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify automatic OpenTelemetry trace delivery and replay
-        run: python3 -B scripts/smoke_trace_broadcast.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify signed webhook and OpenTelemetry test deliveries
-        run: python3 -B scripts/smoke_webhook_verification.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify automatic signed budget alert delivery and scope
-        run: python3 -B scripts/smoke_budget_webhooks.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify queued provider credential rotation and revocation
+        run: python3 -B scripts/smoke_provider_credentials.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify scoped request latency baselines
+        run: python3 -B scripts/smoke_trace_baseline.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify compute preflight through the gateway and worker
+        run: python3 -B scripts/smoke_compute_preflight.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify reliability and settled-cost ranking under mixed workload
+        run: python3 -B scripts/smoke_route_performance.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify direct chat offer evidence and thresholds
+        run: python3 -B scripts/smoke_chat_route_performance.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify measured routing decision timing and replay
+        run: python3 -B scripts/smoke_routing_decision_timing.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify model advice across previews and admission
+        run: python3 -B scripts/smoke_advised_routing.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify client binding for signed quotes
+        run: python3 -B scripts/smoke_quote_scope.py target/debug/api-gateway target/debug/admin-cli
+
+  smoke-dispatch:
+    name: "Smoke tests / Routing and dispatch"
+    runs-on: ubuntu-24.04
+    needs: gateway
+    steps:
+      - *checkout
+      - *setup-node
+      - *setup-postgres
+      - *download-smoke-binaries
+      - *extract-smoke-binaries
       - name: Verify connector artifact validation and retrieval recovery
         run: python3 -B scripts/smoke_connector_artifact_validation.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify cell routing, isolation, and streaming failover
@@ -267,25 +347,33 @@ jobs:
           python3 -B scripts/smoke_organization_router.py target/debug/api-gateway target/debug/admin-cli
           python3 -B scripts/smoke_cell_faults.py target/debug/api-gateway target/debug/admin-cli
           python3 -B scripts/smoke_stream_failover.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify forced tools, parallel tool continuation, and replay
-        run: |
-          python3 -B scripts/smoke_forced_chat_tool.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_parallel_response_tools.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_chat_tool_results.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify queued provider credential rotation and revocation
-        run: python3 -B scripts/smoke_provider_credentials.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify personal provider credentials and sandbox checkout
-        run: python3 -B scripts/smoke_consumer_byok.py target/debug/api-gateway target/debug/admin-cli --checkout
-      - name: Verify production billing off and staged Stripe
-        run: python3 -B scripts/smoke_commerce_off.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify supplier reconciliation and cost review authorization
-        run: |
-          python3 -B scripts/smoke_cost_reconciliation.py target/debug/api-gateway target/debug/admin-cli
-          python3 -B scripts/smoke_adapter_billing.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify provider cooldowns, retries, and expired leases
         run: python3 -B scripts/smoke_provider_throttle.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify rate expiry during budget contention
         run: python3 -B scripts/smoke_rate_admission.py target/debug/api-gateway target/debug/admin-cli
+
+  smoke-storage:
+    name: "Smoke tests / Storage and webhooks"
+    runs-on: ubuntu-24.04
+    needs: gateway
+    steps:
+      - *checkout
+      - *setup-node
+      - *setup-postgres
+      - *download-smoke-binaries
+      - *extract-smoke-binaries
+      - name: Verify connector receipt recovery after a worker restart
+        run: python3 -B scripts/smoke_connector_recovery.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify durable connector read backoff
+        run: python3 -B scripts/smoke_connector_read_backoff.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify webhook acknowledgement and lease takeover
+        run: python3 -B scripts/smoke_webhook_delivery_restart.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify automatic OpenTelemetry trace delivery and replay
+        run: python3 -B scripts/smoke_trace_broadcast.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify signed webhook and OpenTelemetry test deliveries
+        run: python3 -B scripts/smoke_webhook_verification.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify automatic signed budget alert delivery and scope
+        run: python3 -B scripts/smoke_budget_webhooks.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify automatic event retirement and cold retrieval
         run: python3 -B scripts/smoke_event_archives.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify artifact publication and download backpressure
@@ -294,20 +382,6 @@ jobs:
         run: python3 -B scripts/smoke_content_restore.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify request content key rotation across API and worker replicas
         run: python3 -B scripts/smoke_content_key_rotation.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify scoped request latency baselines
-        run: python3 -B scripts/smoke_trace_baseline.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify compute preflight through the gateway and worker
-        run: python3 -B scripts/smoke_compute_preflight.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify reliability and settled-cost ranking under mixed workload
-        run: python3 -B scripts/smoke_route_performance.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify direct chat offer evidence and thresholds
-        run: python3 -B scripts/smoke_chat_route_performance.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify measured routing decision timing and replay
-        run: python3 -B scripts/smoke_routing_decision_timing.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify model advice across previews and admission
-        run: python3 -B scripts/smoke_advised_routing.py target/debug/api-gateway target/debug/admin-cli
-      - name: Verify client binding for signed quotes
-        run: python3 -B scripts/smoke_quote_scope.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify webhook backlog isolation and recovery
         run: |
           python3 -B scripts/smoke_webhook_backlog.py target/debug/api-gateway target/debug/admin-cli
@@ -322,6 +396,41 @@ jobs:
           python3 -B scripts/smoke_webhook_recovery.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify webhook creation and signing key recovery
         run: python3 -B scripts/smoke_webhook_rotation.py target/debug/api-gateway target/debug/admin-cli
+
+  smoke-media:
+    name: "Smoke tests / Media and billing"
+    runs-on: ubuntu-24.04
+    needs: gateway
+    steps:
+      - *checkout
+      - *setup-node
+      - *setup-postgres
+      - *download-smoke-binaries
+      - *extract-smoke-binaries
+      - name: Verify compatible embeddings and reranking with durable receipts
+        run: |
+          python3 -B scripts/smoke_compatible_embeddings.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_compatible_rerank.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify image discovery, scoped edits, and verified artifacts
+        run: python3 -B scripts/smoke_unified_images.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify asynchronous video discovery, admission, and verified content
+        run: python3 -B scripts/smoke_video_generation.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify reviewed video seeds and supplier-reported seed evidence
+        run: python3 -B scripts/smoke_video_seed.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify private asset inventory, retention, retirement, and accepted replay
+        run: python3 -B scripts/smoke_input_asset_inventory.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify compatible speech, timestamped transcription, and durable receipts
+        run: |
+          python3 -B scripts/smoke_compatible_audio.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_audio_discovery.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify personal provider credentials and sandbox checkout
+        run: python3 -B scripts/smoke_consumer_byok.py target/debug/api-gateway target/debug/admin-cli --checkout
+      - name: Verify production billing off and staged Stripe
+        run: python3 -B scripts/smoke_commerce_off.py target/debug/api-gateway target/debug/admin-cli
+      - name: Verify supplier reconciliation and cost review authorization
+        run: |
+          python3 -B scripts/smoke_cost_reconciliation.py target/debug/api-gateway target/debug/admin-cli
+          python3 -B scripts/smoke_adapter_billing.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify profiled media runners and workflow reuse
         run: |
           sudo apt-get install -y --no-install-recommends ffmpeg
@@ -350,12 +459,28 @@ jobs:
         run: python3 -B scripts/smoke_openai_image_edits.py target/debug/api-gateway target/debug/admin-cli
       - name: Verify buffered GIF output and exact animation terms
         run: python3 -B scripts/smoke_animated_gif.py target/debug/api-gateway target/debug/admin-cli
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: tokencraft-contracts
-          path: ${{ runner.temp }}/tokencraft-contracts/*.json
-          if-no-files-found: ignore
+
+  # Keep the existing check name for branch protection and require every backend job.
+  example:
+    runs-on: ubuntu-24.04
+    needs: [changes, documentation, gateway, smoke-workflows, smoke-api, smoke-dispatch, smoke-storage, smoke-media]
+    if: always()
+    steps:
+      - name: Check documentation and gateway results
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          case "$DOCS_ONLY" in
+            true) expected=skipped ;;
+            false) expected=success ;;
+            *) echo "Could not determine which checks were required" >&2; exit 1 ;;
+          esac
+          jq -e --arg expected "$expected" '
+            .changes.result == "success" and
+            .documentation.result == "success" and
+            (del(.changes, .documentation) | all(.result == $expected))
+          ' <<< "$JOBS"
 
   typescript-sdk:
     runs-on: ubuntu-24.04
@@ -409,6 +534,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Check console security headers
         run: node ../scripts/console_security_headers.mjs
+      - name: Verify the private Craft Wallet binding
+        run: node --test ../deploy/cloudflare/gateway-runtime.test.mjs ../deploy/cloudflare/wallet-outbound.test.mjs
       - name: Verify the console retention deadline
         run: node --experimental-strip-types --test ../scripts/console_retention_timer.test.mjs
       - name: Verify console polling retry delays

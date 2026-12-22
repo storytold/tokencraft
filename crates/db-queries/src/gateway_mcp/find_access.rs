@@ -15,7 +15,9 @@ pub async fn find_access<'e, E: PgExecutor<'e>>(
            JOIN users u ON u.id = g.user_id AND u.session_version = g.session_version
            JOIN accounts a ON a.id = g.account_id AND a.status = 'active' AND a.deleted_at IS NULL
            WHERE g.access_hash = $1 AND g.resource = $2 AND g.access_expires_at > now()
-             AND g.revoked_at IS NULL AND u.deleted_at IS NULL"#,
+             AND g.revoked_at IS NULL AND u.deleted_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM craft_identity_accounts link
+                             WHERE link.user_id = g.user_id AND link.linked_at >= g.created_at)"#,
         hash, resource,
     ).fetch_optional(exec).await
 }
