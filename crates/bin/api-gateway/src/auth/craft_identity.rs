@@ -515,11 +515,9 @@ impl CraftIdentity {
   }
 }
 
-pub(crate) const BROWSER_COOKIE_PREFIX: &str = "__Host-tokencraft-shared-browser-";
-
 pub(crate) fn browser_cookie_name(state: &str) -> String {
   let digest = Sha256::digest(state.as_bytes());
-  format!("{BROWSER_COOKIE_PREFIX}{}", hex::encode(&digest[..12]))
+  format!("__Host-tokencraft-shared-browser-{}", hex::encode(&digest[..12]))
 }
 
 fn trusted_url(input: &str, local: bool) -> anyhow::Result<Url> {

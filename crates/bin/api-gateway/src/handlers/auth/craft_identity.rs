@@ -159,13 +159,14 @@ const GUEST_PATH: &str = "/?craft=checked";
 
 fn may_resume(headers: &HeaderMap, current: Option<&str>) -> bool {
   let protected = [
-    crate::auth::cookie::COOKIE_NAME, SESSION_COOKIE, craft::SIGNED_OUT_COOKIE, CONFIRM_COOKIE,
-    GITHUB_PROOF_COOKIE, GOOGLE_PROOF_COOKIE, PROVISION_COOKIE,
+    crate::auth::cookie::COOKIE_NAME, SESSION_COOKIE, craft::SIGNED_OUT_COOKIE,
+    GITHUB_PROOF_COOKIE, GOOGLE_PROOF_COOKIE,
   ];
   headers.get_all(header::COOKIE).iter().all(|field| {
     field.to_str().is_ok_and(|cookies| cookies.split(';').all(|pair| {
       let name = pair.trim().split('=').next().unwrap_or_default();
-      !protected.contains(&name) && (!name.starts_with(craft::BROWSER_COOKIE_PREFIX) || Some(name) == current)
+      // Exclude every pending shared flow (browser, provisioning and confirmation).
+      !protected.contains(&name) && (!name.starts_with("__Host-tokencraft-shared-") || Some(name) == current)
     }))
   })
 }
