@@ -201,7 +201,7 @@ pub async fn craft_start(
         return Err(ApiError::Forbidden("Continue with the current sign-in choice.".into()));
       }
       let (authorization_url, cookie) = start_shared_flow(
-        &state, client, None, None, None, Some(RESUME_FLOW), BrowserAction::Resume,
+        &state, client, None, None, None, Some(RESUME_FLOW), BrowserAction::SignIn { fresh: false },
       ).await?;
       let mut response = private_response(Json(CraftAuthorization { authorization_url }).into_response());
       set_cookie_header(&mut response, &cookie);
@@ -271,7 +271,17 @@ async fn start_shared_flow(
   return_to: Option<&str>,
   action: BrowserAction,
 ) -> ApiResult<(String, String)> {
-  let flow = client.start(action, organization).await?;
+  let mut flow = client.start(action, organization).await?;
+  if return_to == Some(RESUME_FLOW) {
+    // The ordinary start has already verified the issuer, callback, state and PKCE.
+    let mut url = reqwest::Url::parse(&flow.authorization_url).map_err(|_| craft::unavailable())?;
+    if url.query_pairs().any(|(key, _)| matches!(key.as_ref(), "prompt" | "max_age")) {
+      return Err(craft::unavailable());
+    }
+    url.query_pairs_mut().append_pair("prompt", "none");
+    flow.authorization_url = url.to_string();
+    flow.lifetime = flow.lifetime.min(FLOW_SECONDS);
+  }
   queries::save_browser_flow(
     &state.pool,
     &client.handle_digest(&flow.state),
@@ -401,16 +411,20 @@ pub async fn craft_callback(
   headers: HeaderMap,
   Query(input): Query<CraftCallback>,
 ) -> Response {
-  let Ok((client, oauth_state, binding, flow)) = callback_flow(&state, &headers, &input).await else {
+  let Ok((client, oauth_state, binding, flow, cookie_name)) = callback_flow(&state, &headers, &input).await else {
     return redirect("/login?craft=failed");
   };
   let resume = flow.return_to.as_deref() == Some(RESUME_FLOW);
-  let mut response = match finish_callback(&state, client, &headers, input, &oauth_state, binding, flow).await {
-    Ok(response) => response,
-    Err(_) if resume => redirect(GUEST_PATH),
-    Err(_) => redirect("/login?craft=failed"),
+  let mut response = if resume && (!state.requires_craft_sign_in() || !may_resume(&headers, Some(&cookie_name))) {
+    redirect(GUEST_PATH)
+  } else {
+    match finish_callback(&state, client, &headers, input, &oauth_state, binding, flow).await {
+      Ok(response) => response,
+      Err(_) if resume => redirect(GUEST_PATH),
+      Err(_) => redirect("/login?craft=failed"),
+    }
   };
-  set_cookie_header(&mut response, &craft::cookie(&craft::browser_cookie_name(&oauth_state), "", 0));
+  set_cookie_header(&mut response, &craft::cookie(&cookie_name, "", 0));
   response
 }
 
@@ -418,11 +432,12 @@ async fn callback_flow<'a>(
   state: &'a AppState,
   headers: &'a HeaderMap,
   input: &CraftCallback,
-) -> ApiResult<(&'a CraftIdentity, String, &'a str, queries::BrowserFlow)> {
+) -> ApiResult<(&'a CraftIdentity, String, &'a str, queries::BrowserFlow, String)> {
   let client = client(state)?;
   let oauth_state = input.state.as_ref().filter(|value| craft::is_handle(value))
     .ok_or_else(craft::invalid_session)?;
-  let binding = required_cookie(headers, &craft::browser_cookie_name(oauth_state))?;
+  let cookie_name = craft::browser_cookie_name(oauth_state);
+  let binding = required_cookie(headers, &cookie_name)?;
   let flow = queries::consume_browser_flow(
     &state.pool,
     &client.handle_digest(oauth_state),
@@ -430,7 +445,7 @@ async fn callback_flow<'a>(
   )
   .await?
   .ok_or_else(craft::invalid_session)?;
-  Ok((client, oauth_state.clone(), binding, flow))
+  Ok((client, oauth_state.clone(), binding, flow, cookie_name))
 }
 
 async fn finish_callback(
@@ -446,9 +461,6 @@ async fn finish_callback(
     .filter(|value| !value.is_empty() && value.len() <= 2048 && input.error.is_none());
   if flow.return_to.as_deref() == Some(RESUME_FLOW) {
     let Some(code) = code else { return Ok(redirect(GUEST_PATH)) };
-    if !state.requires_craft_sign_in() || !may_resume(headers, Some(&craft::browser_cookie_name(oauth_state))) {
-      return Ok(redirect(GUEST_PATH));
-    }
     let result = client.finish(oauth_state, code, binding).await?;
     if !result.linked {
       return Ok(redirect(GUEST_PATH));
