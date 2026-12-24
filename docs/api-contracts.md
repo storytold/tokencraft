@@ -52,6 +52,8 @@ Password sign-in and signup for an existing user recheck the verified identity b
 
 Concurrent signup requests can resolve to the same user after verifying the saved password or the linked SSO subject. Each user can connect one identity per provider. An identity already connected to another user returns `409`.
 
+During a rolling upgrade, a single pending sign-in from the previous gateway can still finish with its original browser binding. If several older sign-in tabs are pending, start a fresh sign-in. Established sessions are unaffected.
+
 On a fresh visit to the hosted homepage, the console can send `{"action":"resume"}` to `POST /v1/auth/craft/start`. This uses a five-minute, browser-bound `prompt=none` check. Only an existing linked account can reach the dashboard this way. Guests and unlinked visitors return to the public page. An existing session, pending flow or local sign-out blocks the check. The action takes no other fields.
 
 The hosted console starts sign-in through `POST /v1/auth/craft/start` on the console origin. Ordinary sign-in reuses an active Craft ID browser session. Use `reauthenticate: true` to switch accounts. TokenCraft requests a fresh sign-in after local logout and when proving account ownership. Use `intent: "register"` to open registration and `return_to` to preserve a same-origin destination. The browser binding and single-use callback expire together after the interval returned by Craft Auth, up to 15 minutes for ordinary sign-in and five minutes for registration and linking.

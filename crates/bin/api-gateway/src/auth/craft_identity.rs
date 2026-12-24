@@ -515,13 +515,6 @@ impl CraftIdentity {
   }
 }
 
-// Read-only compatibility for callbacks started before the rolling upgrade.
-// This indexes an existing cookie by public OAuth state. It never receives a credential.
-pub(crate) fn legacy_browser_cookie_name(state: &str) -> String {
-  let digest = Sha256::digest(state.as_bytes());
-  format!("__Host-tokencraft-shared-browser-{}", hex::encode(&digest[..12]))
-}
-
 fn trusted_url(input: &str, local: bool) -> anyhow::Result<Url> {
   let url = Url::parse(input).map_err(|_| anyhow::anyhow!("invalid Craft Auth URL"))?;
   let secure = url.scheme() == "https"

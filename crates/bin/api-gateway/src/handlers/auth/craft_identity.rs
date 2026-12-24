@@ -428,6 +428,26 @@ pub async fn craft_callback(
   response
 }
 
+// During a rolling upgrade, a browser can still hold an old, unversioned
+// cookie for up to 15 minutes. Accept only one unambiguous legacy candidate.
+// The database must still match its binding to this exact single-use state.
+fn legacy_browser_cookie(headers: &HeaderMap) -> Option<String> {
+  let mut candidate = None;
+  for field in headers.get_all(header::COOKIE) {
+    for pair in field.to_str().ok()?.split(';') {
+      let Some((name, _)) = pair.trim().split_once('=') else { continue };
+      let Some(suffix) = name.strip_prefix("__Host-tokencraft-shared-browser-") else { continue };
+      if suffix.len() == 24 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if candidate.is_some() {
+          return None;
+        }
+        candidate = Some(name.to_owned());
+      }
+    }
+  }
+  candidate
+}
+
 async fn callback_flow<'a>(
   state: &'a AppState,
   headers: &'a HeaderMap,
@@ -438,7 +458,7 @@ async fn callback_flow<'a>(
     .ok_or_else(craft::invalid_session)?;
   let mut cookie_name = client.browser_cookie_name(oauth_state);
   if matches!(read_cookie(headers, &cookie_name), SessionCookie::Missing) {
-    cookie_name = craft::legacy_browser_cookie_name(oauth_state);
+    cookie_name = legacy_browser_cookie(headers).ok_or_else(craft::invalid_session)?;
   }
   let binding = required_cookie(headers, &cookie_name)?;
   let flow = queries::consume_browser_flow(

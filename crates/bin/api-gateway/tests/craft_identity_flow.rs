@@ -756,9 +756,16 @@ async fn hosted_sign_in_reuses_craft_id_unless_fresh_login_is_required_and_respe
   let url = reqwest::Url::parse(body_json(response).await["authorization_url"].as_str().unwrap()).unwrap();
   let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
   let state = &params["state"];
-  let old = hex::encode(&Sha256::digest(state.as_bytes())[..12]);
+  let old = "aa112233445566778899bbcc";
   let legacy = format!("{BROWSER}{old}={}", cookie.split_once('=').unwrap().1);
-  let callback = app.clone().oneshot(get(&format!("{CALLBACK}?state={state}&error=access_denied"), Some(&legacy))).await.unwrap();
+  let path = format!("{CALLBACK}?state={state}&error=access_denied");
+  let ambiguous = format!("{legacy}; {BROWSER}0123456789abcdef01234567={}", handle(33));
+  let wrong = format!("{BROWSER}{old}={}", handle(34));
+  for cookie in [ambiguous, wrong] {
+    let denied = app.clone().oneshot(get(&path, Some(&cookie))).await.unwrap();
+    assert_eq!(denied.headers()[header::LOCATION], "/login?craft=failed");
+  }
+  let callback = app.clone().oneshot(get(&path, Some(&legacy))).await.unwrap();
   assert!(callback.headers()[header::LOCATION].to_str().unwrap().contains("cancelled"));
   assert!(callback.headers().get_all(header::SET_COOKIE).iter().any(|value| {
     let line = value.to_str().unwrap();
