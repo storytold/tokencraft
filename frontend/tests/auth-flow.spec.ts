@@ -176,3 +176,22 @@ test("a Craft ID user with an unverified email reaches onboarding and can start 
   await expect(page).toHaveURL(authorizationUrl + "&prompt=login");
   expect(starts).toEqual([{ return_to: returnTo, link: false, verify_email: true }]);
 });
+
+test("hosted homepage checks once and returns guests without an interactive login", async ({ page }) => {
+  const starts: unknown[] = [];
+  await page.route("**/v1/auth/me", route => route.fulfill({ status: 401, json: {} }));
+  await page.route("**/v1/auth/craft", route => route.fulfill({ json: { enabled: true, legacy_sign_in: false } }));
+  await page.route("**/v1/auth/craft/start", route => {
+    starts.push(route.request().postDataJSON());
+    return route.fulfill({ json: { authorization_url: authorizationUrl + "&prompt=none" } });
+  });
+  const home = new URL("/", test.info().project.use.baseURL);
+  const check = page.waitForRequest("https://auth.craft.test/**");
+  await page.route("https://auth.craft.test/**", route =>
+    route.fulfill({ status: 302, headers: { Location: home.href + "?craft=checked" } }));
+  await page.goto("/", { waitUntil: "commit" });
+  expect(new URL((await check).url()).searchParams.get("prompt")).toBe("none");
+  await expect(page).toHaveURL(home.href);
+  await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
+  expect(starts).toEqual([{ action: "resume" }]);
+});

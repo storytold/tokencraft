@@ -52,6 +52,7 @@ struct BrowserStart {
 
 pub(crate) enum BrowserAction {
   SignIn { fresh: bool },
+  Resume,
   Register,
   Link,
 }
@@ -325,6 +326,7 @@ impl CraftIdentity {
     let fresh = matches!(action, BrowserAction::SignIn { fresh: true } | BrowserAction::Link);
     let mut input = match action {
       BrowserAction::SignIn { fresh } => json!({ "intent": "sign-in", "reauthenticate": fresh }),
+      BrowserAction::Resume => json!({ "intent": "sign-in", "reauthenticate": false }),
       BrowserAction::Register => json!({ "intent": "register" }),
       // Linking has its own short proof window, even when ordinary sign-in allows longer.
       BrowserAction::Link => json!({ "reauthenticate": true }),
@@ -338,7 +340,7 @@ impl CraftIdentity {
     let result: BrowserStart = self
       .call("browser/start", input)
       .await?;
-    let url = Url::parse(&result.authorization_url).map_err(|_| unavailable())?;
+    let mut url = Url::parse(&result.authorization_url).map_err(|_| unavailable())?;
     let callback = format!("{}{CALLBACK}", self.origin);
     let values = |name: &str| {
       url
@@ -358,6 +360,7 @@ impl CraftIdentity {
       || values("code_challenge_method") != ["S256"]
       || challenge.len() != 1 || !is_handle(&challenge[0])
       || nonce.len() != 1 || !is_handle(&nonce[0])
+      || (matches!(action, BrowserAction::Resume) && (!values("prompt").is_empty() || !values("max_age").is_empty()))
       || (matches!(action, BrowserAction::Register) && values("prompt") != ["create"])
       || (fresh && (values("prompt") != ["login"] || values("max_age") != ["0"]))
       || !(1..=MAX_SIGN_IN_SECONDS).contains(&result.expires_in)
@@ -372,9 +375,13 @@ impl CraftIdentity {
     } else {
       result.expires_in.min(FLOW_SECONDS)
     };
+    let state = state[0].to_string();
+    if matches!(action, BrowserAction::Resume) {
+      url.query_pairs_mut().append_pair("prompt", "none");
+    }
     Ok(BrowserFlow {
       authorization_url: url.to_string(),
-      state: state[0].to_string(),
+      state,
       binding: result.browser_binding,
       lifetime,
     })
@@ -508,9 +515,11 @@ impl CraftIdentity {
   }
 }
 
+pub(crate) const BROWSER_COOKIE_PREFIX: &str = "__Host-tokencraft-shared-browser-";
+
 pub(crate) fn browser_cookie_name(state: &str) -> String {
   let digest = Sha256::digest(state.as_bytes());
-  format!("__Host-tokencraft-shared-browser-{}", hex::encode(&digest[..12]))
+  format!("{BROWSER_COOKIE_PREFIX}{}", hex::encode(&digest[..12]))
 }
 
 fn trusted_url(input: &str, local: bool) -> anyhow::Result<Url> {

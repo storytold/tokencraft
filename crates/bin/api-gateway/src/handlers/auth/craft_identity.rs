@@ -99,6 +99,7 @@ pub async fn craft_available(State(state): State<AppState>) -> ApiResult<Respons
 #[derive(Deserialize, ToSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CraftStart {
+  Resume {},
   SignIn {
     invitation: Option<String>,
     organization: Option<String>,
@@ -122,6 +123,7 @@ pub enum CraftStartRequest {
 impl CraftStart {
   fn return_to(&self) -> Option<&str> {
     match self {
+      Self::Resume {} => None,
       Self::SignIn { return_to, .. } | Self::Connect { return_to, .. } |
         Self::ConnectGithub { return_to, .. } | Self::ConnectGoogle { return_to, .. } => return_to.as_deref(),
     }
@@ -150,6 +152,24 @@ pub struct CraftAuthorization {
   pub authorization_url: String,
 }
 
+// A server-only destination. Caller-supplied return paths always start with '/'.
+// Store the choice on the single-use, browser-bound flow, never in the callback URL.
+const RESUME_FLOW: &str = "craft-resume";
+const GUEST_PATH: &str = "/?craft=checked";
+
+fn may_resume(headers: &HeaderMap, current: Option<&str>) -> bool {
+  let protected = [
+    crate::auth::cookie::COOKIE_NAME, SESSION_COOKIE, craft::SIGNED_OUT_COOKIE, CONFIRM_COOKIE,
+    GITHUB_PROOF_COOKIE, GOOGLE_PROOF_COOKIE, PROVISION_COOKIE,
+  ];
+  headers.get_all(header::COOKIE).iter().all(|field| {
+    field.to_str().is_ok_and(|cookies| cookies.split(';').all(|pair| {
+      let name = pair.trim().split('=').next().unwrap_or_default();
+      !protected.contains(&name) && (!name.starts_with(craft::BROWSER_COOKIE_PREFIX) || Some(name) == current)
+    }))
+  })
+}
+
 #[utoipa::path(post, path = "/v1/auth/craft/start", tag = "auth", request_body = CraftStartRequest,
   responses((status = 200, body = CraftAuthorization), (status = 400, description = "Invalid invitation or return path"),
     (status = 401, description = "Invalid legacy proof"),
@@ -175,6 +195,17 @@ pub async fn craft_start(
     return Err(craft::unavailable());
   }
   let (proof, invitation_code, organization, action) = match input {
+    CraftStart::Resume {} => {
+      if !state.requires_craft_sign_in() || !may_resume(&headers, None) {
+        return Err(ApiError::Forbidden("Continue with the current sign-in choice.".into()));
+      }
+      let (authorization_url, cookie) = start_shared_flow(
+        &state, client, None, None, None, Some(RESUME_FLOW), BrowserAction::Resume,
+      ).await?;
+      let mut response = private_response(Json(CraftAuthorization { authorization_url }).into_response());
+      set_cookie_header(&mut response, &cookie);
+      return Ok(response);
+    }
     CraftStart::ConnectGithub { organization, .. } =>
       return start_provider_proof(&state, client, LegacyProvider::Github, organization.as_deref(), return_to).await,
     CraftStart::ConnectGoogle { organization, .. } =>
@@ -372,8 +403,10 @@ pub async fn craft_callback(
   let Ok((client, oauth_state, binding, flow)) = callback_flow(&state, &headers, &input).await else {
     return redirect("/login?craft=failed");
   };
+  let resume = flow.return_to.as_deref() == Some(RESUME_FLOW);
   let mut response = match finish_callback(&state, client, &headers, input, &oauth_state, binding, flow).await {
     Ok(response) => response,
+    Err(_) if resume => redirect(GUEST_PATH),
     Err(_) => redirect("/login?craft=failed"),
   };
   set_cookie_header(&mut response, &craft::cookie(&craft::browser_cookie_name(&oauth_state), "", 0));
@@ -410,6 +443,18 @@ async fn finish_callback(
 ) -> ApiResult<Response> {
   let code = input.code.as_deref()
     .filter(|value| !value.is_empty() && value.len() <= 2048 && input.error.is_none());
+  if flow.return_to.as_deref() == Some(RESUME_FLOW) {
+    let Some(code) = code else { return Ok(redirect(GUEST_PATH)) };
+    if !state.requires_craft_sign_in() || !may_resume(headers, Some(&craft::browser_cookie_name(oauth_state))) {
+      return Ok(redirect(GUEST_PATH));
+    }
+    let result = client.finish(oauth_state, code, binding).await?;
+    if !result.linked {
+      return Ok(redirect(GUEST_PATH));
+    }
+    let (_, cookie) = finish_session(state, headers, client, &result.sign_in, None).await?;
+    return Ok(signed_in(state, redirect("/dashboard"), &cookie));
+  }
   let Some(code) = code else {
     let status = match input.error.as_deref() {
       Some("access_denied") => "cancelled",

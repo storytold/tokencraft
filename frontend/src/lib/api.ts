@@ -483,6 +483,8 @@ export const api = {
     return { ...options, direct: options.enabled, legacy_sign_in: true, enterprise_sso: false,
       legacy_github_proof: false, legacy_google_proof: false };
   },
+  resumeCraftSession: (signal: AbortSignal) =>
+    request<{ authorization_url: string }>("POST", "/v1/auth/craft/start", { action: "resume" }, signal),
   craftSignIn: (details?: ({ email: string; password: string } | { invitation?: string; reauthenticate?: boolean; intent?: "register" })
     & { organization?: string; return_to?: string }) => request<{ authorization_url: string }>(
     "POST", "/v1/auth/craft/start", details && "password" in details

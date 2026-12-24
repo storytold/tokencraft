@@ -1162,3 +1162,57 @@ async fn reconciles_a_direct_artcraft_id_profile_by_subject_after_fresh_sign_in(
   assert_eq!(fixture.lock().unwrap().operation_count, 0);
   task.abort();
 }
+
+#[tokio::test]
+async fn homepage_resume_requires_a_link_and_preserves_current_browser_choices() {
+  let pool = db::test_fixtures::create_test_pool().await;
+  let fixture = Arc::new(Mutex::new(IdentityFixture { started: 120, ..Default::default() }));
+  let (base, task) = listen(Router::new().route("/v1/products/tokencraft/*route", route_post(identity_endpoint))
+    .with_state(fixture.clone())).await;
+  let mut state = test_state(pool);
+  let legacy = api_gateway::build_router(state.clone());
+  let signup = legacy.oneshot(post("/v1/auth/signup", json!({ "email": unique_email(), "password": PASSWORD }), None)).await.unwrap();
+  let user = body_json(signup).await["user"]["id"].as_str().unwrap().to_owned();
+  state.environment = config::Environment::Prod;
+  state.craft_identity = Some(Arc::new(CraftIdentity::new(&base, ISSUER, handle(1), APP, SESSION_SECRET, true).unwrap()));
+  let app = api_gateway::build_router(state);
+  let request = async |req| app.clone().oneshot(req).await.unwrap();
+  fn start(cookie: Option<&str>) -> Request<Body> {
+    with_origin(post("/v1/auth/craft/start", json!({ "action": "resume" }), cookie), APP)
+  }
+  for name in [SIGNED_OUT, SESSION, CONFIRM, PROVISION, GOOGLE_BROWSER, GITHUB_BROWSER, BROWSER, "foundation_session"] {
+    let cookie = format!("{name}=busy");
+    let response = request(start(Some(&cookie))).await;
+    assert_eq!(response.status(), 403);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+  }
+  assert_eq!(fixture.lock().unwrap().started, 120);
+  for outcome in ["guest", "unlinked", "signed-out", "linked"] {
+    if outcome == "linked" || outcome == "signed-out" {
+      fixture.lock().unwrap().linked = Some(user.clone());
+    }
+    let response = request(start(None)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers().get_all(header::SET_COOKIE).iter().count(), 1);
+    let mut binding = get_cookie(&response, BROWSER);
+    let url = reqwest::Url::parse(body_json(response).await["authorization_url"].as_str().unwrap()).unwrap();
+    let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(params["prompt"], "none");
+    if outcome == "signed-out" {
+      binding.push_str(&format!("; {SIGNED_OUT}=1"));
+    }
+    let result = if outcome == "guest" { "error=login_required" } else { "code=synthetic-code" };
+    let path = format!("{CALLBACK}?{result}&state={}", params["state"]);
+    let callback = request(get(&path, Some(&binding))).await;
+    if outcome == "linked" {
+      assert_eq!(callback.headers()[header::LOCATION], "/dashboard");
+      let shared = get_cookie(&callback, SESSION);
+      assert_eq!(request(get("/v1/auth/me", Some(&shared))).await.status(), 200);
+    } else {
+      assert_eq!(callback.headers()[header::LOCATION], "/?craft=checked");
+      assert_eq!(callback.headers().get_all(header::SET_COOKIE).iter().count(), 1);
+    }
+  }
+  assert_eq!(fixture.lock().unwrap().finishes, 2);
+  task.abort();
+}

@@ -29082,6 +29082,20 @@
               "action": {
                 "type": "string",
                 "enum": [
+                  "resume"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
                   "sign_in"
                 ]
               },
