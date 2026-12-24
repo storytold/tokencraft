@@ -38,6 +38,7 @@ pub struct CraftIdentity {
   origin: String,
   lookup_key: hmac::Key,
   provision_key: hmac::Key,
+  browser_cookie_key: hmac::Key,
   pub(crate) legacy_artcraft_portal: Option<Url>,
   pub(crate) legacy_google: Option<GoogleProofAuth>,
 }
@@ -223,6 +224,7 @@ impl CraftIdentity {
       origin: app.origin().ascii_serialization(),
       lookup_key: derive(b"tokencraft/craft-identity/lookup/v1"),
       provision_key: derive(b"tokencraft/craft-identity/consent/v1"),
+      browser_cookie_key: derive(b"tokencraft/craft-identity/browser-cookie/v1"),
       legacy_artcraft_portal: None,
       legacy_google: None,
     })
@@ -237,6 +239,11 @@ impl CraftIdentity {
     let mut digest = [0; 32];
     digest.copy_from_slice(hmac::sign(&self.lookup_key, handle.as_bytes()).as_ref());
     digest
+  }
+
+  pub(crate) fn browser_cookie_name(&self, state: &str) -> String {
+    let tag = hmac::sign(&self.browser_cookie_key, state.as_bytes());
+    format!("__Host-tokencraft-shared-browser-v2-{}", hex::encode(&tag.as_ref()[..12]))
   }
 
   pub(crate) fn provision_attempt(&self, handle: &str) -> String {
@@ -508,7 +515,9 @@ impl CraftIdentity {
   }
 }
 
-pub(crate) fn browser_cookie_name(state: &str) -> String {
+// Read-only compatibility for callbacks started before the rolling upgrade.
+// This indexes an existing cookie by public OAuth state. It never receives a credential.
+pub(crate) fn legacy_browser_cookie_name(state: &str) -> String {
   let digest = Sha256::digest(state.as_bytes());
   format!("__Host-tokencraft-shared-browser-{}", hex::encode(&digest[..12]))
 }

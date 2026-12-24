@@ -292,7 +292,7 @@ async fn start_shared_flow(
     flow.lifetime,
   )
   .await?;
-  Ok((flow.authorization_url, craft::cookie(&craft::browser_cookie_name(&flow.state), &flow.binding, flow.lifetime)))
+  Ok((flow.authorization_url, craft::cookie(&client.browser_cookie_name(&flow.state), &flow.binding, flow.lifetime)))
 }
 
 async fn start_provider_proof(
@@ -436,7 +436,10 @@ async fn callback_flow<'a>(
   let client = client(state)?;
   let oauth_state = input.state.as_ref().filter(|value| craft::is_handle(value))
     .ok_or_else(craft::invalid_session)?;
-  let cookie_name = craft::browser_cookie_name(oauth_state);
+  let mut cookie_name = client.browser_cookie_name(oauth_state);
+  if matches!(read_cookie(headers, &cookie_name), SessionCookie::Missing) {
+    cookie_name = craft::legacy_browser_cookie_name(oauth_state);
+  }
   let binding = required_cookie(headers, &cookie_name)?;
   let flow = queries::consume_browser_flow(
     &state.pool,

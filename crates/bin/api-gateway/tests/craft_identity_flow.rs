@@ -750,6 +750,21 @@ async fn hosted_sign_in_reuses_craft_id_unless_fresh_login_is_required_and_respe
     assert!((f64::from(expected) - 5.0..=f64::from(expected)).contains(&remaining));
   }
 
+  // A login started on the previous gateway can finish on the new one.
+  let response = start(json!({ "action": "sign_in" })).await;
+  let cookie = get_cookie(&response, BROWSER);
+  let url = reqwest::Url::parse(body_json(response).await["authorization_url"].as_str().unwrap()).unwrap();
+  let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
+  let state = &params["state"];
+  let old = hex::encode(&Sha256::digest(state.as_bytes())[..12]);
+  let legacy = format!("{BROWSER}{old}={}", cookie.split_once('=').unwrap().1);
+  let callback = app.clone().oneshot(get(&format!("{CALLBACK}?state={state}&error=access_denied"), Some(&legacy))).await.unwrap();
+  assert!(callback.headers()[header::LOCATION].to_str().unwrap().contains("cancelled"));
+  assert!(callback.headers().get_all(header::SET_COOKIE).iter().any(|value| {
+    let line = value.to_str().unwrap();
+    line.starts_with(&format!("{BROWSER}{old}=;")) && line.ends_with("Max-Age=0")
+  }));
+
   for (deadline, omit_login_prompt) in [(0, false), (901, false), (300, true)] {
     {
       let mut service = fixture.lock().unwrap();
@@ -1195,6 +1210,7 @@ async fn homepage_resume_requires_a_link_and_preserves_current_browser_choices()
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers().get_all(header::SET_COOKIE).iter().count(), 1);
     let mut binding = get_cookie(&response, BROWSER);
+    assert!(binding.starts_with(&format!("{BROWSER}v2-")));
     let url = reqwest::Url::parse(body_json(response).await["authorization_url"].as_str().unwrap()).unwrap();
     let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(params["prompt"], "none");
