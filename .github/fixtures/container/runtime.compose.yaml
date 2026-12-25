@@ -18,7 +18,7 @@ x-gateway: &gateway
 
 services:
   database:
-    image: public.ecr.aws/docker/library/postgres:17-trixie@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
+    image: dhi.io/postgres:17-debian13@sha256:5fc0abefd038f25b3c9e7aa3882450e453ed16814516c0513395af562903d596
     environment:
       POSTGRES_USER: tokencraft
       POSTGRES_DB: tokencraft
@@ -29,7 +29,7 @@ services:
       timeout: 2s
       retries: 30
     volumes:
-      - postgres:/var/lib/postgresql/data
+      - postgres:/var/lib/postgresql/17/data
 
   migrate:
     <<: *gateway
@@ -42,7 +42,7 @@ services:
         condition: service_healthy
 
   grant-runtime:
-    image: public.ecr.aws/docker/library/postgres:17-trixie@sha256:2c8b5bd9fc09bfde001dd6a6f7cd19294a20be098d555b64c945a1de8a233a49
+    image: dhi.io/postgres:17-debian13@sha256:5fc0abefd038f25b3c9e7aa3882450e453ed16814516c0513395af562903d596
     network_mode: service:database
     environment:
       PGPASSWORD: "${TOKENCRAFT_RUNTIME_DB_PASSWORD:?Set the fixture database password}"
