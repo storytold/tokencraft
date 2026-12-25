@@ -109,13 +109,14 @@ def fixture_cookie(headers, name):
     return next(value for value in headers.get_all("Set-Cookie", []) if value.startswith(name + "="))
 
 
-def craft_auth_session(call):
+def craft_auth_session(call, fixture_secret):
     credentials = {"email": "legacy-denied@example.test", "password": token_hex(24)}
     call("/v1/auth/signup", 403, method="POST", body=credentials)
     assert not call("/v1/auth/craft", 200)[0]["legacy_sign_in"]
     started, headers = call("/v1/auth/craft/start", 200, method="POST", body={"action": "sign_in"})
     state = parse_qs(urlsplit(started["authorization_url"]).query)["state"][0]
-    browser_name = "__Host-tokencraft-shared-browser-" + sha256(state.encode()).hexdigest()[:24]
+    cookie_key = hmac.new(fixture_secret.encode(), b"tokencraft/craft-identity/browser-cookie/v1", sha256).digest()
+    browser_name = "__Host-tokencraft-shared-browser-v2-" + hmac.new(cookie_key, state.encode(), sha256).hexdigest()[:24]
     browser = fixture_cookie(headers, browser_name).split(";", 1)[0]
     _, callback = call("/v1/auth/craft/callback?" + urlencode({"code": "synthetic-code", "state": state}),
                        303, headers={"Cookie": browser})
@@ -242,7 +243,7 @@ def verify(gateway, admin, folder, console):
                 connection.close()
 
         assert call("/v1/commerce", 200)[0] == {"managed_credits": False, "checkout": False}
-        session = craft_auth_session(call)
+        session = craft_auth_session(call, env["SESSION_SECRET"])
         account = call("/v1/accounts", 200, headers=session)[0]["accounts"][0]["account_id"]
         scope = f"?account_id={account}"
         project = next(row["id"] for row in call("/v1/projects" + scope, 200, headers=session)[0] if row["is_default"])
