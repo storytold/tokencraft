@@ -13,11 +13,20 @@ use crate::handlers::support::req_meta;
 use crate::middleware::AuthContext;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct ChangeEmailBody {
   pub new_email: String,
   /// Fresh re-auth: the current password.
   pub current_password: String,
+}
+
+impl std::fmt::Debug for ChangeEmailBody {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ChangeEmailBody")
+      .field("new_email", &self.new_email)
+      .field("current_password", &"[redacted]")
+      .finish()
+  }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
