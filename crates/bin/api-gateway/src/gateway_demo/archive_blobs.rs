@@ -272,12 +272,21 @@ impl ArchiveStorage {
     pub async fn discard(&self, key: &ObjectKey) {
         match self.backend(&key.storage_target) {
             Ok(Backend::Files(root)) => {
-                let _ = tokio::fs::remove_file(root.join(key.name())).await;
+                match tokio::fs::remove_file(root.join(key.name())).await {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        tracing::warn!(kind = ?error.kind(), "archive object could not be discarded");
+                    }
+                    _ => {}
+                }
             }
             Ok(Backend::S3(bucket)) => {
-                let _ = bucket.delete(&key.name()).await;
+                if let Err(error) = bucket.delete(&key.name()).await {
+                    tracing::warn!(error, "archive object could not be discarded");
+                }
             }
-            Err(_) => {}
+            Err(error) => {
+                tracing::warn!(error, "archive object could not be discarded");
+            }
         }
     }
 
