@@ -12,13 +12,23 @@ use crate::handlers::api_types::OkResponse;
 use crate::handlers::support::req_meta;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct PasswordResetConfirmBody {
   pub token: String,
   pub new_password: String,
   /// End every existing session (the reset flow has no "current" session to keep).
   #[serde(default)]
   pub logout_other_sessions: bool,
+}
+
+impl std::fmt::Debug for PasswordResetConfirmBody {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PasswordResetConfirmBody")
+      .field("token", &"<redacted>")
+      .field("new_password", &"<redacted>")
+      .field("logout_other_sessions", &self.logout_other_sessions)
+      .finish()
+  }
 }
 
 #[utoipa::path(
