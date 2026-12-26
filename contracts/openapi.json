@@ -29060,6 +29060,29 @@
           }
         ]
       },
+      "CraftProfile": {
+        "type": "object",
+        "properties": {
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "picture": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CraftProvisioned": {
         "type": "object",
         "required": [
@@ -34959,6 +34982,22 @@
           "sso_providers"
         ],
         "properties": {
+          "account_manager_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "craft_profile": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CraftProfile"
+              }
+            ]
+          },
           "impersonation": {
             "type": "boolean",
             "description": "True when this is a staff impersonation session (auth.md §6)."

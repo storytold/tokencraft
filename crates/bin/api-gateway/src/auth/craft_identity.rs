@@ -111,9 +111,38 @@ struct LocalAccount {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionAccount {
+  handle: Option<String>,
+  profile: Option<SessionProfile>,
   local_account_id: String,
   craft_user_id: Option<String>,
   preferred_locale: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionProfile {
+  display_name: Option<String>,
+  picture: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct CraftProfile {
+  pub handle: Option<String>,
+  pub picture: Option<String>,
+  pub display_name: Option<String>,
+}
+
+impl SessionAccount {
+  fn profile(self, issuer: &str) -> Option<CraftProfile> {
+    let profile = self.profile?;
+    let prefix = format!("{issuer}/picture/");
+    Some(CraftProfile {
+      handle: self.handle.filter(|v| (1..=48).contains(&v.len())
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))),
+      picture: profile.picture.filter(|url| url.strip_prefix(&prefix).is_some_and(is_handle)),
+      display_name: profile.display_name.filter(|s| !s.trim().is_empty() && s.chars().count() <= 80),
+    })
+  }
 }
 
 impl CraftIdentity {
@@ -478,14 +507,15 @@ impl CraftIdentity {
     Ok(result)
   }
 
-  pub(crate) async fn check(&self, session: &str) -> ApiResult<(UserId, Option<String>, Option<String>)> {
-    let result: SessionAccount = self
+  pub(crate) async fn check(&self, session: &str) -> ApiResult<(UserId, Option<String>, Option<String>, Option<CraftProfile>)> {
+    let mut result: SessionAccount = self
       .call("sessions/check", json!({ "session": session }))
       .await?;
     if result.craft_user_id.as_ref().is_some_and(|id| !id_core::is_crockford_id(id, "usr")) {
       return Err(unavailable());
     }
-    Ok((result.local_account_id.parse().map_err(|_| unavailable())?, result.craft_user_id, result.preferred_locale))
+    Ok((result.local_account_id.parse().map_err(|_| unavailable())?, result.craft_user_id.take(),
+      result.preferred_locale.take(), result.profile(self.issuer.as_str())))
   }
 
   pub(crate) async fn set_language(&self, session: &str, user: &UserId, language: &serde_json::Value) -> ApiResult<()> {
@@ -582,6 +612,22 @@ mod tests {
     assert!(client("https://craft-auth.fixture.test", None).is_err());
     assert!(client("http://other.fixture.test", None).is_err());
     assert!(client(WORKER_RELAY_ORIGIN, Some(new_handle())).is_err());
+  }
+
+  #[test]
+  fn session_picture_is_bounded_to_the_exact_issuer() {
+    let issuer = "https://auth.craft.ing/realms/artcraft";
+    let key = new_handle();
+    let check = |url: String| {
+      let account: super::SessionAccount = serde_json::from_value(serde_json::json!({
+        "localAccountId":"fixture", "handle":"river", "profile":{"displayName":"River","picture":url}
+      })).unwrap();
+      account.profile(issuer).unwrap().picture
+    };
+    let valid = format!("{issuer}/picture/{key}");
+    assert_eq!(check(valid.clone()), Some(valid));
+    assert_eq!(check(format!("https://elsewhere.test/picture/{key}")), None);
+    assert_eq!(check(format!("{issuer}/picture/{key}?redirect=1")), None);
   }
 
   #[test]

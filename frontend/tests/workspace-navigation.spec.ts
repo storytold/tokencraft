@@ -1334,6 +1334,7 @@ test("account menu opens verification and personal audit activity", async ({ pag
   await page.route("**/v1/user/audit_logs*", route => route.fulfill({ json: { items: [], next_before: null } }));
   await page.goto(workspace + "/requests");
   await page.getByRole("button", { name: "Account menu" }).click();
+  await expect(page.getByRole("menuitem", { name: "Account Manager" })).toHaveCount(0);
   await page.getByRole("menuitem", { name: "Verify email" }).click();
   await expect(page).toHaveURL(/\/dashboard\/user\/settings#email-verification$/);
   await expect(page.getByRole("region", { name: "Verify your email" })).toBeFocused();
@@ -1934,4 +1935,30 @@ test("a workflow Rerank persists ordered candidate bindings and displays origina
   await page.getByRole("dialog", { name: "Test draft" }).getByRole("button", { name: "Start test run" }).click();
   await expect(page.getByRole("list", { name: "Ranked candidates" })).toHaveText("Candidate 2 · Score 0.84");
   await expect(page.getByRole("link", { name: "Open request trace for Rerank" })).toHaveAttribute("href", new RegExp(receipt));
+});
+
+test("shared profile uses the existing me response and sends edits to Craft ID", async ({ page }) => {
+  await mockWorkspace(page);
+  const issuer = "https://auth.craft.ing/realms/artcraft";
+  await page.route("**/v1/auth/me", route => route.fulfill({ json: {
+    user: { id: "fixture-user", email: "studio@example.test", display_name: "River", email_verified: true },
+    session_id: "fixture-session", sso_providers: [], shared_language: true,
+    account_manager_url: issuer + "/account/credentials",
+    craft_profile: { handle: "river", display_name: "River", picture: null },
+  } }));
+  await page.goto("/dashboard/user/settings");
+  await expect(page.getByText("River @river")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Account Manager" })).toHaveAttribute("href", issuer + "/account/credentials");
+  for (const path of ["/dashboard/user/settings", "/"]) {
+    await page.goto(path);
+    const menu = page.getByRole("button", { name: "Account menu" });
+    await expect(menu.getByText("River", { exact: true })).toBeVisible();
+    await page.setViewportSize({ width: 375, height: 800 });
+    await expect(menu.getByText("River", { exact: true })).toBeHidden();
+    await expect(menu.getByText("R", { exact: true })).toBeVisible();
+    await menu.click();
+    await expect(page.getByText("@river", { exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Account Manager" })).toHaveAttribute("href", issuer + "/account/credentials");
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
 });

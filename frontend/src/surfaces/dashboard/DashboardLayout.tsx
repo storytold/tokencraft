@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { ApiStatusBanner } from "@/components/ApiStatusBanner";
 import { Button, Logo, Menu, MenuItem, MenuSeparator, ThemeToggle, Select, iconButton, skeleton } from "@/components/ui";
-import { UserAvatar } from "@/components/UserAvatar";
+import { AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
 import { accountDisplayName } from "@/lib/api";
 import { CommerceProvider, useCommerce } from "@/lib/commerce";
 import { FeatureProvider, useFeatures } from "@/lib/features";
@@ -228,16 +228,13 @@ function WorkspaceAccountMenu() {
 
   return (
     <Menu className="w-64" trigger={
-      <Button type="button" variant="ghost" aria-label="Account menu" className={cn(iconButton, "relative size-9 border-transparent bg-transparent")}
+      <Button type="button" variant="ghost" aria-label="Account menu" className="relative min-w-9 shrink-0 px-1 md:pe-2.5"
         title={user.email_verified ? "Account menu" : "Account menu · Verify email"}>
-        <UserAvatar user={user} className="size-7 text-xs" />
+        <AccountIdentity user={user} />
         {!user.email_verified && <span className="absolute right-0.5 top-0.5 size-2 rounded-full bg-amber-500 ring-2 ring-bg" aria-hidden />}
       </Button>
     }>
-      <div className="px-2 py-2">
-        {user.display_name && <p className="truncate text-sm font-semibold">{user.display_name}</p>}
-        <p className="truncate text-xs text-muted">{user.email}</p>
-      </div>
+      <AccountMenuHeading user={user} />
       <MenuSeparator />
       {!user.email_verified && <MenuItem render={<Link to="/dashboard/user/settings#email-verification" />} className="text-amber-700 dark:text-amber-300 data-highlighted:text-bg">
         <Mail className="size-4" aria-hidden /> Verify email

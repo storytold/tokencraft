@@ -21,6 +21,10 @@ pub struct MeResponse {
   /// True when this is a staff impersonation session (auth.md §6).
   pub impersonation: bool,
   pub shared_language: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub craft_profile: Option<crate::auth::craft_identity::CraftProfile>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub account_manager_url: Option<String>,
   pub preferred_locale: Option<String>,
   /// Connected SSO providers ("google", "github") — with `user.has_password`, the login-method
   /// factoids the settings profile shows.
@@ -38,20 +42,31 @@ pub struct MeResponse {
   )
 )]
 pub async fn me_handler(State(state): State<AppState>, auth: AuthContext) -> ApiResult<Json<MeResponse>> {
-  let avatar = avatar_info(&state, &auth.user.id).await?;
   let mut user = UserBody::from_user(&auth.user);
-  user.avatar = Some(avatar);
+  let impersonation = auth.is_impersonation();
+  let shared = auth.shared && !impersonation;
+  let craft_profile = auth.craft_profile.filter(|_| shared);
+  if let Some(profile) = &craft_profile {
+    user.display_name = profile.display_name.clone().or_else(|| profile.handle.clone());
+  } else {
+    user.avatar = Some(avatar_info(&state, &auth.user.id).await?);
+  }
   let sso_providers = db_queries::sso::list_sso_for_user(&state.pool, &auth.user.id)
     .await?
     .into_iter()
     .map(|c| c.provider)
     .collect();
-  let impersonation = auth.is_impersonation();
   Ok(Json(MeResponse {
+    craft_profile,
+    account_manager_url: state
+      .craft_identity
+      .as_ref()
+      .filter(|_| shared)
+      .map(|client| client.sign_in_methods_url()),
     user,
     session_id: auth.session_id,
     impersonation,
-    shared_language: auth.shared && !impersonation,
+    shared_language: shared,
     preferred_locale: auth.preferred_locale,
     sso_providers,
   }))
