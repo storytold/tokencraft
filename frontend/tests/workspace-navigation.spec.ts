@@ -1935,3 +1935,16 @@ test("a workflow Rerank persists ordered candidate bindings and displays origina
   await expect(page.getByRole("list", { name: "Ranked candidates" })).toHaveText("Candidate 2 · Score 0.84");
   await expect(page.getByRole("link", { name: "Open request trace for Rerank" })).toHaveAttribute("href", new RegExp(receipt));
 });
+
+test("shared profile uses the existing me response and sends edits to Craft ID", async ({ page }) => {
+  await mockWorkspace(page);
+  const issuer = "https://auth.craft.ing/realms/artcraft";
+  await page.route("**/v1/auth/me", route => route.fulfill({ json: {
+    user: { id: "fixture-user", email: "studio@example.test", display_name: "River", email_verified: true },
+    session_id: "fixture-session", sso_providers: [], shared_language: true,
+    craft_profile: { handle: "river", display_name: "River", picture: null, manage_url: issuer + "/account/credentials#profile" },
+  } }));
+  await page.goto("/dashboard/user/settings");
+  await expect(page.getByText("River @river")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Manage in Craft ID" })).toHaveAttribute("href", issuer + "/account/credentials#profile");
+});

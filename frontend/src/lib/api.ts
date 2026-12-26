@@ -201,7 +201,10 @@ export type ApiAvatar = {
 /** Crop rect in source-image pixels (square — encodes zoom + translate of a square viewport). */
 export type AvatarCrop = { x: number; y: number; size: number };
 
+export type CraftProfile = { display_name: string | null; picture: string | null; handle: string | null; manage_url: string };
+
 export type ApiUser = {
+  craft_profile?: CraftProfile;
   shared_language?: boolean;
   preferred_locale?: string | null;
   id: string;
@@ -228,7 +231,7 @@ export type ApiSession = {
 };
 
 type AuthResponse = { user: ApiUser; session_id: string };
-type MeResponse = { shared_language?: boolean; preferred_locale?: string | null; user: ApiUser; session_id: string; impersonation: boolean; sso_providers: string[] };
+type MeResponse = { craft_profile?: CraftProfile; shared_language?: boolean; preferred_locale?: string | null; user: ApiUser; session_id: string; impersonation: boolean; sso_providers: string[] };
 export type { MeResponse };
 
 /** One of the caller's organizations (memberships), for the org switcher. */
