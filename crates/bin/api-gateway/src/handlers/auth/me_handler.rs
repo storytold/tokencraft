@@ -23,6 +23,8 @@ pub struct MeResponse {
   pub shared_language: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub craft_profile: Option<crate::auth::craft_identity::CraftProfile>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub account_manager_url: Option<String>,
   pub preferred_locale: Option<String>,
   /// Connected SSO providers ("google", "github") — with `user.has_password`, the login-method
   /// factoids the settings profile shows.
@@ -42,7 +44,8 @@ pub struct MeResponse {
 pub async fn me_handler(State(state): State<AppState>, auth: AuthContext) -> ApiResult<Json<MeResponse>> {
   let mut user = UserBody::from_user(&auth.user);
   let impersonation = auth.is_impersonation();
-  let craft_profile = auth.craft_profile.filter(|_| auth.shared && !impersonation);
+  let shared = auth.shared && !impersonation;
+  let craft_profile = auth.craft_profile.filter(|_| shared);
   if let Some(profile) = &craft_profile {
     user.display_name = profile.display_name.clone().or_else(|| profile.handle.clone());
   } else {
@@ -55,10 +58,15 @@ pub async fn me_handler(State(state): State<AppState>, auth: AuthContext) -> Api
     .collect();
   Ok(Json(MeResponse {
     craft_profile,
+    account_manager_url: state
+      .craft_identity
+      .as_ref()
+      .filter(|_| shared)
+      .map(|client| client.sign_in_methods_url()),
     user,
     session_id: auth.session_id,
     impersonation,
-    shared_language: auth.shared && !impersonation,
+    shared_language: shared,
     preferred_locale: auth.preferred_locale,
     sso_providers,
   }))

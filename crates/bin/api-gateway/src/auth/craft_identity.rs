@@ -130,7 +130,6 @@ pub struct CraftProfile {
   pub handle: Option<String>,
   pub picture: Option<String>,
   pub display_name: Option<String>,
-  pub manage_url: String,
 }
 
 impl SessionAccount {
@@ -142,7 +141,6 @@ impl SessionAccount {
         && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))),
       picture: profile.picture.filter(|url| url.strip_prefix(&prefix).is_some_and(is_handle)),
       display_name: profile.display_name.filter(|s| !s.trim().is_empty() && s.chars().count() <= 80),
-      manage_url: format!("{issuer}/account/credentials#profile"),
     })
   }
 }

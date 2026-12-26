@@ -3,6 +3,7 @@ import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { Image as ImageIcon, Laptop, Loader2, Palette, RefreshCw, ShieldCheck } from "lucide-react";
 import { useBrowserLanguage } from "@craft/i18n/react";
 import { Badge, Button, Card, Input, Label, Checkbox, Select } from "@/components/ui";
+import { AccountManager } from "@/components/AccountIdentity";
 import { AvatarEditorModal } from "@/components/AvatarEditorModal";
 import { UserAvatar, userInitials } from "@/components/UserAvatar";
 import { api, ApiError, type ApiLoginMethods, type ApiSession } from "@/lib/api";
@@ -109,11 +110,9 @@ export default function Settings() {
             <h2 className="font-display font-semibold">{t("Display name")}</h2>
             {user?.craft_profile ? <div className="flex items-center gap-3">
               <UserAvatar user={user} className="size-10" />
-              <div>
-                <p>{user.display_name}{user.craft_profile.handle && " @" + user.craft_profile.handle}</p>
-                <a href={user.craft_profile.manage_url} className="text-sm font-medium text-brand hover:underline">Manage in Craft ID</a>
-              </div>
+              <p className="wrap-anywhere">{user.display_name}{user.craft_profile.handle && " @" + user.craft_profile.handle}</p>
             </div> : <NameEditor />}
+            {user && <AccountManager user={user} />}
           </Card>
           <Card className="p-card">
             <div lang={language.language} className="grid gap-2">
@@ -133,13 +132,11 @@ export default function Settings() {
             <EmailVerificationPrompt sectionRef={verification} />
           </div>
           {options?.legacy_sign_in && <><ChangePasswordCard /><LoginMethodsCard /></>}
-          {options?.enabled && !options.legacy_sign_in && options.sign_in_methods_url && (
+          {options?.enabled && !options.legacy_sign_in && user?.account_manager_url && (
             <Card className="p-card">
               <h2 className="font-display font-semibold">Craft ID</h2>
               <p className="mt-1 text-sm text-muted">Manage the providers and credentials you use across Craft apps.</p>
-              <a className="mt-3 inline-block text-sm font-medium text-brand hover:underline" href={options.sign_in_methods_url}>
-                Manage sign-in methods
-              </a>
+              <AccountManager user={user} />
             </Card>
           )}
           <SessionsCard />

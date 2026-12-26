@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigationType } from "react-router-dom";
 import { Github, LayoutDashboard, LogOut, Menu as MenuIcon, Settings, X } from "lucide-react";
 import { Container, Logo, Menu, MenuItem, MenuSeparator, ThemeToggle } from "@/components/ui";
-import { UserAvatar } from "@/components/UserAvatar";
+import { AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
 import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/cn";
 import { gatewayEnabled, staticPreview } from "@/lib/gateway";
@@ -126,15 +126,12 @@ function UserMenu() {
       <Menu
         className="w-64"
         trigger={
-          <button type="button" aria-label="Account menu" className="grid h-12 w-12 place-items-center transition hover:bg-surface2 data-popup-open:bg-surface2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand">
-            <UserAvatar user={user} className="h-8 w-8 text-sm" />
+          <button type="button" aria-label="Account menu" className="grid h-12 min-w-12 px-2 place-items-center transition hover:bg-surface2 data-popup-open:bg-surface2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand">
+            <AccountIdentity user={user} />
           </button>
         }
       >
-        <div className="px-2 py-2">
-          <div className="truncate text-sm font-medium text-fg">{user.display_name ?? "—"}</div>
-          <div className="truncate text-xs text-muted">{user.email}</div>
-        </div>
+        <AccountMenuHeading user={user} />
         <MenuSeparator />
         <MenuItem render={<Link to="/dashboard" />}>
           <LayoutDashboard className="h-4 w-4" aria-hidden />

@@ -29,7 +29,7 @@ export function userInitials(user: AvatarUser): string {
  * renders the image straight from the CDN; otherwise — or if the image fails to load —
  * renders the letter monogram.
  */
-export function UserAvatar({ user, className }: { user: AvatarUser; className?: string }) {
+export function UserAvatar({ user, className, navigation }: { user: AvatarUser; className?: string; navigation?: boolean }) {
   const [failed, setFailed] = useState<string | null>(null);
   const image = user.craft_profile ? user.craft_profile.picture : user.avatar?.links?.cdn_url;
 
@@ -40,9 +40,15 @@ export function UserAvatar({ user, className }: { user: AvatarUser; className?: 
         referrerPolicy="no-referrer"
         alt=""
         onError={() => setFailed(image)}
-        className={cn("rounded-full object-cover", className)}
+        className={cn("object-cover", !navigation && "rounded-full", className)}
       />
     );
+  }
+  if (navigation) {
+    const name = user.display_name?.trim() || user.craft_profile?.handle || "Craft ID";
+    return <span aria-hidden className={cn("grid place-items-center bg-brand/10 text-brand font-bold", className)}>
+      {Array.from(name)[0]?.toUpperCase()}
+    </span>;
   }
   return (
     <span

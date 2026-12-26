@@ -1334,6 +1334,7 @@ test("account menu opens verification and personal audit activity", async ({ pag
   await page.route("**/v1/user/audit_logs*", route => route.fulfill({ json: { items: [], next_before: null } }));
   await page.goto(workspace + "/requests");
   await page.getByRole("button", { name: "Account menu" }).click();
+  await expect(page.getByRole("menuitem", { name: "Account Manager" })).toHaveCount(0);
   await page.getByRole("menuitem", { name: "Verify email" }).click();
   await expect(page).toHaveURL(/\/dashboard\/user\/settings#email-verification$/);
   await expect(page.getByRole("region", { name: "Verify your email" })).toBeFocused();
@@ -1942,9 +1943,22 @@ test("shared profile uses the existing me response and sends edits to Craft ID",
   await page.route("**/v1/auth/me", route => route.fulfill({ json: {
     user: { id: "fixture-user", email: "studio@example.test", display_name: "River", email_verified: true },
     session_id: "fixture-session", sso_providers: [], shared_language: true,
-    craft_profile: { handle: "river", display_name: "River", picture: null, manage_url: issuer + "/account/credentials#profile" },
+    account_manager_url: issuer + "/account/credentials",
+    craft_profile: { handle: "river", display_name: "River", picture: null },
   } }));
   await page.goto("/dashboard/user/settings");
   await expect(page.getByText("River @river")).toBeVisible();
-  await expect(page.getByRole("link", { name: "Manage in Craft ID" })).toHaveAttribute("href", issuer + "/account/credentials#profile");
+  await expect(page.getByRole("link", { name: "Account Manager" })).toHaveAttribute("href", issuer + "/account/credentials");
+  for (const path of ["/dashboard/user/settings", "/"]) {
+    await page.goto(path);
+    const menu = page.getByRole("button", { name: "Account menu" });
+    await expect(menu.getByText("River", { exact: true })).toBeVisible();
+    await page.setViewportSize({ width: 375, height: 800 });
+    await expect(menu.getByText("River", { exact: true })).toBeHidden();
+    await expect(menu.getByText("R", { exact: true })).toBeVisible();
+    await menu.click();
+    await expect(page.getByText("@river", { exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Account Manager" })).toHaveAttribute("href", issuer + "/account/credentials");
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
 });
