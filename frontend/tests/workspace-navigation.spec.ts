@@ -222,12 +222,13 @@ test("the desktop rail remembers its width and keeps scoped destinations accessi
   await mockWorkspace(page);
   await page.goto(workspace + "/requests?project_id=" + secondProject);
   const navigation = page.getByRole("navigation", { name: "Workspace navigation" });
-  const width = async () => (await navigation.boundingBox())?.width ?? 0;
+  const width = () => navigation.evaluate(el => el.getBoundingClientRect().width);
   const collapse = page.getByRole("button", { name: "Collapse workspace navigation" });
   await expect(collapse).toBeVisible();
+  await expect(navigation).toBeVisible();
   const expandedWidth = await width();
   await collapse.press("Enter");
-  expect(await width()).toBeLessThan(expandedWidth);
+  await expect.poll(width).toBeLessThan(expandedWidth);
   await expect(navigation.getByRole("link", { name: "Requests" })).toHaveAttribute("aria-current", "page");
   await navigation.getByRole("link", { name: "Projects", exact: true }).press("Enter");
   await expect(page).toHaveURL(workspace + "/projects?project_id=" + secondProject);
@@ -235,7 +236,7 @@ test("the desktop rail remembers its width and keeps scoped destinations accessi
   const expand = page.getByRole("button", { name: "Expand workspace navigation" });
   await expect(expand).toBeVisible();
   await expand.press("Enter");
-  expect(await width()).toBe(expandedWidth);
+  await expect.poll(width).toBe(expandedWidth);
 });
 
 test("the compact billing workspace keeps checkout and charge receipt links scoped", async ({ page }) => {
