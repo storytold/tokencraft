@@ -5,7 +5,8 @@ import {
   LogOut, Mail, Menu as MenuIcon, PanelLeftClose, PanelLeftOpen, Plug, Settings, Shield, Sparkles, Workflow,
 } from "lucide-react";
 import { ApiStatusBanner } from "@/components/ApiStatusBanner";
-import { Button, Logo, Menu, MenuItem, MenuSeparator, ThemeToggle, Select, iconButton, skeleton } from "@/components/ui";
+import { Button, Menu, MenuItem, MenuSeparator, Select, iconButton, skeleton } from "@/components/ui";
+import { CraftHeader } from "@/components/CraftHeader";
 import { AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
 import { accountDisplayName } from "@/lib/api";
 import { CommerceProvider, useCommerce } from "@/lib/commerce";
@@ -98,7 +99,7 @@ function DashboardShell({ accountInQuery }: { accountInQuery: boolean }) {
   }
 
   return (
-    <div className="min-h-dvh bg-bg text-fg [--workspace-top:0px] sm:[--workspace-top:3rem]">
+    <div className="min-h-dvh bg-bg text-fg [--workspace-top:6.4375rem] lg:[--workspace-top:3.4375rem]">
       <a href="#workspace-content" className="sr-only z-70 bg-surface px-3 py-2 text-brand focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
         onClick={(event) => {
           const content = document.getElementById("workspace-content");
@@ -107,43 +108,38 @@ function DashboardShell({ accountInQuery }: { accountInQuery: boolean }) {
           content.focus({ preventScroll: true });
           content.scrollIntoView({ block: "start" });
         }}>Skip to content</a>
-      <div className="flex">
-        <aside className={cn("sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-border bg-surface lg:flex", collapsed ? "w-14" : "w-48")}>
-          <div className={cn("flex h-12 shrink-0 items-center border-b border-border", collapsed ? "justify-center" : "px-3")}>
-            <Logo withText={!collapsed} />
+      <ApiStatusBanner />
+      <CraftHeader account={<WorkspaceAccountMenu />}>
+        <div className="order-last flex min-h-12 min-w-0 basis-full items-center gap-2 border-t border-border lg:order-none lg:flex-1 lg:border-t-0">
+          <div className="lg:hidden">
+            <Menu align="start" className="max-h-[var(--available-height)] w-64 overflow-y-auto"
+              trigger={<Button type="button" variant="ghost" aria-label="Workspace navigation" className={cn(iconButton, "border-transparent")}><MenuIcon className="size-4" aria-hidden /></Button>}>
+              <WorkspaceLinks mobile />
+            </Menu>
           </div>
+          <Button type="button" variant="ghost" className={cn(iconButton, "hidden border-transparent lg:inline-grid")}
+            aria-label={collapsed ? "Expand workspace navigation" : "Collapse workspace navigation"}
+            title={collapsed ? "Expand workspace navigation" : "Collapse workspace navigation"}
+            aria-expanded={!collapsed} aria-controls="workspace-navigation" onClick={toggleNavigation}>
+            {collapsed ? <PanelLeftOpen className="size-4" aria-hidden /> : <PanelLeftClose className="size-4" aria-hidden />}
+          </Button>
+          <div className="min-w-0 flex-1 sm:max-w-64"><OrgSwitcher /></div>
+          {showProjectPicker && (
+            <div className="flex min-w-0 flex-1 items-center gap-2 border-l border-border pl-2 sm:max-w-72">
+              <span className="hidden shrink-0 text-xs font-medium text-muted sm:inline" aria-hidden>Project</span>
+              <div className="min-w-0 flex-1"><ProjectPicker compact /></div>
+            </div>
+          )}
+        </div>
+      </CraftHeader>
+      <div className="flex">
+        <aside className={cn("sticky top-(--workspace-top) hidden h-[calc(100dvh-var(--workspace-top))] shrink-0 flex-col border-r border-border bg-surface lg:flex", collapsed ? "w-14" : "w-48")}>
           <nav id="workspace-navigation" aria-label="Workspace navigation" className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
             <WorkspaceLinks collapsed={collapsed} />
           </nav>
         </aside>
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <ApiStatusBanner />
-          <header className="z-30 flex min-h-12 flex-wrap items-center gap-x-2 border-b border-border bg-surface px-gutter sm:sticky sm:top-0 sm:flex-nowrap sm:gap-x-3">
-            <div className="lg:hidden">
-              <Menu align="start" className="max-h-[var(--available-height)] w-64 overflow-y-auto"
-                trigger={<Button type="button" variant="ghost" aria-label="Workspace navigation" className={cn(iconButton, "border-transparent")}><MenuIcon className="size-4" aria-hidden /></Button>}>
-                <WorkspaceLinks mobile />
-              </Menu>
-            </div>
-            <Button type="button" variant="ghost" className={cn(iconButton, "hidden border-transparent lg:inline-grid")}
-              aria-label={collapsed ? "Expand workspace navigation" : "Collapse workspace navigation"}
-              title={collapsed ? "Expand workspace navigation" : "Collapse workspace navigation"}
-              aria-expanded={!collapsed} aria-controls="workspace-navigation" onClick={toggleNavigation}>
-              {collapsed ? <PanelLeftOpen className="size-4" aria-hidden /> : <PanelLeftClose className="size-4" aria-hidden />}
-            </Button>
-            <div className="min-w-0 flex-1 sm:max-w-64"><OrgSwitcher /></div>
-            {showProjectPicker && (
-              <div className="order-last flex min-w-0 basis-full items-center gap-2 border-t border-border py-2 sm:order-none sm:max-w-72 sm:basis-auto sm:border-t-0 sm:border-l sm:py-0 sm:pl-3">
-                <span className="shrink-0 text-xs font-medium text-muted" aria-hidden>Project</span>
-                <div className="min-w-0 flex-1"><ProjectPicker compact /></div>
-              </div>
-            )}
-            <div className="ml-auto flex min-h-12 shrink-0 items-center gap-1">
-              <ThemeToggle className="border-transparent" />
-              <WorkspaceAccountMenu />
-            </div>
-          </header>
           <main id="workspace-content" tabIndex={-1} className="min-w-0 flex-1 scroll-mt-(--workspace-top) px-gutter pt-4 pb-8 sm:pt-5">
             {showWorkspaceError && <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 border border-rose-500/30 bg-rose-500/10 p-3 text-sm">
               <p role="alert">{error}</p>

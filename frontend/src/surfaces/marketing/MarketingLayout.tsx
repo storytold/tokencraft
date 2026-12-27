@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigationType } from "react-router-dom";
 import { Github, LayoutDashboard, LogOut, Menu as MenuIcon, Settings, X } from "lucide-react";
-import { Container, Logo, Menu, MenuItem, MenuSeparator, ThemeToggle } from "@/components/ui";
+import { Container, Logo, Menu, MenuItem, MenuSeparator, buttonClass } from "@/components/ui";
+import { CraftHeader } from "@/components/CraftHeader";
 import { AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
 import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/cn";
@@ -31,52 +32,47 @@ export default function MarketingLayout() {
   }, [hash, navigationType, pathname]);
 
   return (
-    // --site-header is the sticky bar's height (48px and its border), for whatever sticks or scrolls to an anchor under it.
-    <div className="min-h-screen bg-bg text-fg [--site-header:3.0625rem]">
-      <header className="sticky top-0 z-40 border-b border-border bg-bg">
-        <Container className="flex max-w-none px-0 sm:px-0">
-          <Logo className="h-12 shrink-0 border-r border-border pe-4 sm:pe-5" />
-          {/* The page links sit in the bar from 768px; below that they move into the menu at its end, so the bar stays one row. */}
-          <nav aria-label="Main navigation" className="hidden flex-1 items-stretch md:flex">
-            {navigation.map((n) => (
-              <NavLink
+    <div className="min-h-screen bg-bg text-fg [--site-header:3.4375rem]">
+      <CraftHeader
+        account={!staticPreview && <HeaderAuth />}
+        menu={
+          <Menu
+            className="w-[calc(100vw-1.5rem)] p-2 transition-[opacity,scale,translate] data-ending-style:-translate-y-2 data-starting-style:-translate-y-2"
+            trigger={
+              <button type="button" aria-label="Main navigation" className="group relative grid size-8 touch:size-control-touch place-items-center text-muted transition hover:bg-surface2 data-popup-open:bg-surface2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand lg:hidden">
+                <MenuIcon className="h-5 w-5 transition duration-base group-data-popup-open:rotate-90 group-data-popup-open:scale-50 group-data-popup-open:opacity-0" aria-hidden />
+                <X className="absolute h-5 w-5 -rotate-90 scale-50 opacity-0 transition duration-base group-data-popup-open:rotate-0 group-data-popup-open:scale-100 group-data-popup-open:opacity-100" aria-hidden />
+              </button>
+            }
+          >
+            {navigation.map((n, index) => (
+              <MenuItem
                 key={n.to}
-                to={n.to}
-                className={({ isActive }) => cn(
-                  "flex items-center border-r border-border px-3 font-mono text-xs font-medium uppercase tracking-wide",
-                  isActive ? "bg-brand-fill text-brand-fg" : "text-muted hover:bg-surface2 hover:text-fg",
-                )}
+                render={<NavLink to={n.to} />}
+                className="min-h-12 px-3 font-mono text-sm font-medium uppercase tracking-wide aria-[current=page]:text-brand data-highlighted:aria-[current=page]:text-bg motion-safe:animate-fade-up"
+                style={{ animationDelay: `${index * 40}ms` }}
               >
                 {n.label}
-              </NavLink>
+              </MenuItem>
             ))}
-          </nav>
-          <div className="ml-auto flex items-stretch">
-            <ThemeToggle className="h-12 w-12 border-0 border-l bg-transparent hover:border-border hover:bg-surface2" />
-            {!staticPreview && <HeaderAuth />}
-            <Menu
-              className="w-[calc(100vw-1.5rem)] p-2 transition-[opacity,scale,translate] data-ending-style:-translate-y-2 data-starting-style:-translate-y-2"
-              trigger={
-                <button type="button" aria-label="Main navigation" className="group relative grid h-12 w-12 place-items-center border-l border-border transition hover:bg-surface2 data-popup-open:bg-surface2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand md:hidden">
-                  <MenuIcon className="h-5 w-5 transition duration-base group-data-popup-open:rotate-90 group-data-popup-open:scale-50 group-data-popup-open:opacity-0" aria-hidden />
-                  <X className="absolute h-5 w-5 -rotate-90 scale-50 opacity-0 transition duration-base group-data-popup-open:rotate-0 group-data-popup-open:scale-100 group-data-popup-open:opacity-100" aria-hidden />
-                </button>
-              }
+          </Menu>
+        }
+      >
+        <nav aria-label="Main navigation" className="hidden items-center gap-5 lg:flex">
+          {navigation.map((n) => (
+            <NavLink
+              key={n.to}
+              to={n.to}
+              className={({ isActive }) => cn(
+                "flex min-h-11 items-center font-mono text-[11px] font-medium uppercase tracking-[.14em] transition-colors",
+                isActive ? "text-brand underline underline-offset-4" : "text-muted hover:text-fg",
+              )}
             >
-              {navigation.map((n, index) => (
-                <MenuItem
-                  key={n.to}
-                  render={<NavLink to={n.to} />}
-                  className="min-h-12 px-3 font-mono text-sm font-medium uppercase tracking-wide aria-[current=page]:text-brand data-highlighted:aria-[current=page]:text-bg motion-safe:animate-fade-up"
-                  style={{ animationDelay: `${index * 40}ms` }}
-                >
-                  {n.label}
-                </MenuItem>
-              ))}
-            </Menu>
-          </div>
-        </Container>
-      </header>
+              {n.label}
+            </NavLink>
+          ))}
+        </nav>
+      </CraftHeader>
 
       {staticPreview && (
         <p className="border-b border-border bg-surface px-4 py-2 text-sm text-muted">
@@ -108,10 +104,10 @@ export default function MarketingLayout() {
  */
 function HeaderAuth() {
   const { user, loading, signOutStatus } = useAuth();
-  if (loading || signOutStatus) return <div className="w-19 border-l border-border" aria-hidden />;
+  if (loading || signOutStatus) return <div className="w-15 sm:w-21" aria-hidden />;
   if (!user) {
     return (
-      <Link to={entryPath("/login", connectPath)} className="flex items-center bg-fg px-3 font-mono text-xs font-semibold uppercase tracking-wide text-bg transition-colors hover:bg-brand-fill hover:text-brand-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand sm:px-4">Sign in</Link>
+      <Link to={entryPath("/login", connectPath)} className={buttonClass({}, "max-sm:px-2 max-sm:text-[10px] max-sm:tracking-[.02em]")}>Sign in</Link>
     );
   }
   return <UserMenu />;
@@ -122,11 +118,11 @@ function UserMenu() {
   if (!user) return null;
 
   return (
-    <div className="border-l border-border">
+    <div>
       <Menu
         className="w-64"
         trigger={
-          <button type="button" aria-label="Account menu" className="grid h-12 min-w-12 px-2 place-items-center transition hover:bg-surface2 data-popup-open:bg-surface2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand">
+          <button type="button" aria-label="Account menu" className="grid min-h-10 min-w-10 px-1 place-items-center transition hover:bg-surface2 data-popup-open:bg-surface2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand">
             <AccountIdentity user={user} />
           </button>
         }
