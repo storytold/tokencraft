@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigationType } from "react-router-dom";
 import { Github, LayoutDashboard, LogOut, Menu as MenuIcon, Settings, X } from "lucide-react";
-import { Container, Logo, Menu, MenuItem, MenuSeparator, buttonClass } from "@/components/ui";
+import { Button, Container, Logo, Menu, MenuItem, MenuSeparator, buttonClass, iconButton } from "@/components/ui";
 import { CraftHeader } from "@/components/CraftHeader";
 import { AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
 import { useAuth } from "@/lib/auth";
@@ -39,10 +39,11 @@ export default function MarketingLayout() {
           <Menu
             className="w-[calc(100vw-1.5rem)] p-2 transition-[opacity,scale,translate] data-ending-style:-translate-y-2 data-starting-style:-translate-y-2"
             trigger={
-              <button type="button" aria-label="Main navigation" className="group relative grid size-8 touch:size-control-touch place-items-center text-muted transition hover:bg-surface2 data-popup-open:bg-surface2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand lg:hidden">
+              <Button type="button" variant="ghost" aria-label="Main navigation"
+                className={cn(iconButton, "group relative border-transparent bg-transparent p-0 data-popup-open:bg-surface2 lg:hidden")}>
                 <MenuIcon className="h-5 w-5 transition duration-base group-data-popup-open:rotate-90 group-data-popup-open:scale-50 group-data-popup-open:opacity-0" aria-hidden />
                 <X className="absolute h-5 w-5 -rotate-90 scale-50 opacity-0 transition duration-base group-data-popup-open:rotate-0 group-data-popup-open:scale-100 group-data-popup-open:opacity-100" aria-hidden />
-              </button>
+              </Button>
             }
           >
             {navigation.map((n, index) => (
@@ -122,9 +123,10 @@ function UserMenu() {
       <Menu
         className="w-64"
         trigger={
-          <button type="button" aria-label="Account menu" className="grid min-h-10 min-w-10 px-1 place-items-center transition hover:bg-surface2 data-popup-open:bg-surface2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand">
+          <Button type="button" variant="ghost" aria-label="Account menu"
+            className="min-h-10 min-w-10 px-1 data-popup-open:bg-surface2">
             <AccountIdentity user={user} />
-          </button>
+          </Button>
         }
       >
         <AccountMenuHeading user={user} />
