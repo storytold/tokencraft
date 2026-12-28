@@ -1,8 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigationType } from "react-router-dom";
 import { Github, LayoutDashboard, LogOut, Menu as MenuIcon, Settings, X } from "lucide-react";
-import { Button, Container, Logo, Menu, MenuItem, MenuSeparator, buttonClass, iconButton } from "@/components/ui";
-import { CraftHeader } from "@/components/CraftHeader";
+import { Button, Container, Logo, Menu, MenuItem, MenuSeparator, ThemeToggle, buttonClass } from "@/components/ui";
 import { AccountIdentity, AccountMenuHeading } from "@/components/AccountIdentity";
 import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/cn";
@@ -32,48 +31,54 @@ export default function MarketingLayout() {
   }, [hash, navigationType, pathname]);
 
   return (
-    <div className="min-h-screen bg-bg text-fg [--site-header:3.4375rem]">
-      <CraftHeader
-        account={!staticPreview && <HeaderAuth />}
-        menu={
-          <Menu
-            className="w-[calc(100vw-1.5rem)] p-2 transition-[opacity,scale,translate] data-ending-style:-translate-y-2 data-starting-style:-translate-y-2"
-            trigger={
-              <Button type="button" variant="ghost" aria-label="Main navigation"
-                className={cn(iconButton, "group relative border-transparent bg-transparent p-0 data-popup-open:bg-surface2 lg:hidden")}>
-                <MenuIcon className="h-5 w-5 transition duration-base group-data-popup-open:rotate-90 group-data-popup-open:scale-50 group-data-popup-open:opacity-0" aria-hidden />
-                <X className="absolute h-5 w-5 -rotate-90 scale-50 opacity-0 transition duration-base group-data-popup-open:rotate-0 group-data-popup-open:scale-100 group-data-popup-open:opacity-100" aria-hidden />
-              </Button>
-            }
-          >
-            {navigation.map((n, index) => (
-              <MenuItem
+    // --site-header is the sticky bar's height (48px and its border), for whatever sticks or scrolls to an anchor under it.
+    <div className="min-h-screen bg-bg text-fg [--site-header:3.0625rem]">
+      <header className="sticky top-0 z-40 border-b border-border bg-bg">
+        <Container className="flex max-[375px]:w-full max-[375px]:px-2">
+          <Logo className="h-12 shrink-0 border-r border-border pe-4 max-[375px]:pe-2 sm:pe-5" />
+          {/* The page links sit in the bar from 768px; below that they move into the menu at its end, so the bar stays one row. */}
+          <nav aria-label="Main navigation" className="hidden flex-1 items-stretch md:flex">
+            {navigation.map((n) => (
+              <NavLink
                 key={n.to}
-                render={<NavLink to={n.to} />}
-                className="min-h-12 px-3 font-mono text-sm font-medium uppercase tracking-wide aria-[current=page]:text-brand data-highlighted:aria-[current=page]:text-bg motion-safe:animate-fade-up"
-                style={{ animationDelay: `${index * 40}ms` }}
+                to={n.to}
+                className={({ isActive }) => cn(
+                  "flex items-center border-r border-border px-3 font-mono text-xs font-medium uppercase tracking-wide",
+                  user && "md:max-lg:px-1.5",
+                  isActive ? "bg-brand-fill text-brand-fg" : "text-muted hover:bg-surface2 hover:text-fg",
+                )}
               >
                 {n.label}
-              </MenuItem>
+              </NavLink>
             ))}
-          </Menu>
-        }
-      >
-        <nav aria-label="Main navigation" className="hidden items-center gap-5 lg:flex">
-          {navigation.map((n) => (
-            <NavLink
-              key={n.to}
-              to={n.to}
-              className={({ isActive }) => cn(
-                "flex min-h-11 items-center font-mono text-[11px] font-medium uppercase tracking-[.14em] transition-colors",
-                isActive ? "text-brand underline underline-offset-4" : "text-muted hover:text-fg",
-              )}
+          </nav>
+          <div className="ml-auto flex items-stretch">
+            <ThemeToggle className="h-12 w-12 touch:h-12 max-[375px]:w-10 border-0 border-l bg-transparent hover:border-border hover:bg-surface2" />
+            {!staticPreview && <div className="flex items-center border-l border-border px-1 lg:px-2"><HeaderAuth /></div>}
+            <Menu
+              className="w-[calc(100vw-1.5rem)] p-2 transition-[opacity,scale,translate] data-ending-style:-translate-y-2 data-starting-style:-translate-y-2"
+              trigger={
+                <Button type="button" variant="ghost" aria-label="Main navigation"
+                  className="group relative grid h-12 w-12 place-items-center border-0 border-l border-border p-0 text-fg hover:not-disabled:bg-surface2 data-popup-open:bg-surface2 max-[375px]:w-10 md:hidden">
+                  <MenuIcon className="h-5 w-5 transition duration-base group-data-popup-open:rotate-90 group-data-popup-open:scale-50 group-data-popup-open:opacity-0" aria-hidden />
+                  <X className="absolute h-5 w-5 -rotate-90 scale-50 opacity-0 transition duration-base group-data-popup-open:rotate-0 group-data-popup-open:scale-100 group-data-popup-open:opacity-100" aria-hidden />
+                </Button>
+              }
             >
-              {n.label}
-            </NavLink>
-          ))}
-        </nav>
-      </CraftHeader>
+              {navigation.map((n, index) => (
+                <MenuItem
+                  key={n.to}
+                  render={<NavLink to={n.to} />}
+                  className="min-h-12 px-3 font-mono text-sm font-medium uppercase tracking-wide aria-[current=page]:text-brand data-highlighted:aria-[current=page]:text-bg motion-safe:animate-fade-up"
+                  style={{ animationDelay: `${index * 40}ms` }}
+                >
+                  {n.label}
+                </MenuItem>
+              ))}
+            </Menu>
+          </div>
+        </Container>
+      </header>
 
       {staticPreview && (
         <p className="border-b border-border bg-surface px-4 py-2 text-sm text-muted">

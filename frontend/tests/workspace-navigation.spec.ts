@@ -1953,8 +1953,17 @@ test("shared profile uses the existing me response and sends edits to Craft ID",
   for (const path of ["/dashboard/user/settings", "/"]) {
     await page.goto(path);
     const banner = page.getByRole("banner");
-    await expect(banner.getByRole("link", { name: "TokenCraft home" })).toHaveAttribute("href", "/");
-    await expect(banner.getByRole("link", { name: "Crafting Hub" })).toHaveAttribute("href", "https://craft.ing/");
+    const brand = path === "/" ? banner : page.getByRole("complementary");
+    const home = brand.getByRole("link", { name: "TokenCraft home" });
+    await expect(home).toHaveAttribute("href", "/");
+    await expect(home).toHaveText("TokenCraft");
+    await expect(banner.getByRole("link", { name: "Crafting Hub" })).toHaveCount(0);
+    if (path === "/") {
+      await expect(banner.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
+    } else {
+      await expect(brand.getByRole("navigation", { name: "Workspace navigation" })).toBeVisible();
+      await expect(banner.getByRole("button", { name: "Collapse workspace navigation" })).toBeVisible();
+    }
     const menu = banner.getByRole("button", { name: "Account menu" });
     await expect(menu.getByText("River", { exact: true })).toBeVisible();
     await page.setViewportSize({ width: 375, height: 800 });
@@ -1967,8 +1976,35 @@ test("shared profile uses the existing me response and sends edits to Craft ID",
   }
 });
 
-test.describe("compact Craft header", () => {
+test.describe("TokenCraft public navigation", () => {
   test.use({ hasTouch: true });
+
+  test("keeps the original tabs and shared identity on one row with a long display name", async ({ page }) => {
+    await mockWorkspace(page);
+    const issuer = "https://auth.craft.ing/realms/artcraft";
+    const picture = issuer + "/picture/" + "p".repeat(43);
+    await page.route(picture, route => route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"/>' }));
+    await page.route("**/v1/auth/me", route => route.fulfill({ json: {
+      user: { id: "fixture-user", email: "studio@example.test", display_name: "A long Craft ID display name", email_verified: true },
+      session_id: "fixture-session", sso_providers: [], account_manager_url: issuer + "/account/credentials",
+      craft_profile: { handle: "river", display_name: "A long Craft ID display name", picture },
+    } }));
+    await page.goto("/");
+    const banner = page.getByRole("banner");
+    const account = banner.getByRole("button", { name: "Account menu" });
+    await expect(account.locator("img")).toHaveAttribute("src", picture);
+    await expect(account.locator("img")).toHaveAttribute("referrerpolicy", "no-referrer");
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [320, 375, 767, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect(banner.getByRole("button", { name: "Main navigation" })).toBeVisible({ visible: width < 768 });
+      await expect(banner.getByRole("navigation", { name: "Main navigation" })).toBeVisible({ visible: width >= 768 });
+      await expect(account).toBeInViewport({ ratio: 1 });
+      expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight === 49)).toBe(true);
+    }
+    await account.press("Enter");
+    await expect(page.getByRole("menuitem", { name: "Account Manager" })).toHaveAttribute("href", issuer + "/account/credentials");
+  });
 
   test("keeps sign-in and product navigation on one row on narrow phones", async ({ page }) => {
     await page.route("**/v1/auth/me", route => route.fulfill({ status: 401, json: {} }));
@@ -1978,7 +2014,7 @@ test.describe("compact Craft header", () => {
     await page.evaluate(() => document.fonts.ready);
     for (const width of [320, 360, 390]) {
       await page.setViewportSize({ width, height: 800 });
-      expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight <= 55)).toBe(true);
+      expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight === 49)).toBe(true);
     }
     await banner.getByRole("button", { name: "Main navigation" }).click();
     await expect(page.getByRole("menuitem", { name: "Models" })).toBeVisible();

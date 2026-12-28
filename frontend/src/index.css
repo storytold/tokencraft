@@ -170,24 +170,6 @@
   --code-variable: 26 92% 70%;
 }
 
-/* Craft shell palette. Keep product tools and menus on the console theme. */
-.craft-header {
-  --surface: 0 0% 100%;
-  --brand: 225 76% 46%;
-  --brand-fill: 225 80% 53%;
-  --brand-hover: 225 80% 45%;
-  --brand-fg: 0 0% 100%;
-}
-
-.dark .craft-header {
-  --surface: 240 2% 10.4%;
-  --fg: 240 4% 95%;
-  --muted: 240 2% 71%;
-  --border: 240 2% 18%;
-  --brand: 225 100% 77.25%;
-  --brand-fill: 225 80% 58%;
-}
-
 :root {
   --body: "Figtree Variable", "Segoe UI", system-ui, sans-serif;
   --mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, monospace;
