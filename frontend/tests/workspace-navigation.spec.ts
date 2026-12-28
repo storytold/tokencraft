@@ -1990,7 +1990,8 @@ test.describe("TokenCraft public navigation", () => {
       session_id: "fixture-session", sso_providers: [], account_manager_url: issuer + "/account/credentials",
       craft_profile: { handle: "river", display_name: "A long Craft ID display name", picture },
     } }));
-    await page.goto("/");
+    // Exercise the shared public header without resizing the landing page's WebGL scene.
+    await page.goto("/docs");
     const banner = page.getByRole("banner");
     const account = banner.getByRole("button", { name: "Account menu" });
     await expect(account.locator("img")).toHaveAttribute("src", picture);
@@ -2002,11 +2003,12 @@ test.describe("TokenCraft public navigation", () => {
       const tabs = banner.getByRole("navigation", { name: "Main navigation" });
       await expect(tabs).toBeVisible({ visible: width >= 768 });
       if (width >= 768) {
-        for (const name of ["Models", "Playground", "Compare", "Docs", "Dashboard"]) {
-          const tab = tabs.getByRole("link", { name, exact: true });
-          await expect(tab).toBeVisible();
-          await expect(tab).toBeInViewport({ ratio: 1 });
-        }
+        const visibleTabs = await tabs.getByRole("link").evaluateAll(links => links.filter(link => {
+          const rect = link.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= window.innerWidth
+            && rect.top >= 0 && rect.bottom <= window.innerHeight;
+        }).map(link => link.textContent));
+        expect(visibleTabs).toEqual(["Models", "Playground", "Compare", "Docs", "Dashboard"]);
       }
       await expect(account).toBeInViewport({ ratio: 1 });
       expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight === 49)).toBe(true);
