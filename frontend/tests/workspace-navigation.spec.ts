@@ -186,6 +186,7 @@ test("mobile navigation reaches generation jobs and returns to scoped request hi
   await menu.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("menuitem", { name: "Workflows" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "TokenCraft home" })).toHaveAttribute("href", "/");
   await page.getByRole("menuitem", { name: "Requests" }).click();
   await expect(page).toHaveURL(workspace + "/requests?project_id=" + secondProject);
   await expect(menu).toHaveAttribute("aria-expanded", "false");
@@ -1998,7 +1999,15 @@ test.describe("TokenCraft public navigation", () => {
     for (const width of [320, 375, 767, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 800 });
       await expect(banner.getByRole("button", { name: "Main navigation" })).toBeVisible({ visible: width < 768 });
-      await expect(banner.getByRole("navigation", { name: "Main navigation" })).toBeVisible({ visible: width >= 768 });
+      const tabs = banner.getByRole("navigation", { name: "Main navigation" });
+      await expect(tabs).toBeVisible({ visible: width >= 768 });
+      if (width >= 768) {
+        for (const name of ["Models", "Playground", "Compare", "Docs", "Dashboard"]) {
+          const tab = tabs.getByRole("link", { name, exact: true });
+          await expect(tab).toBeVisible();
+          await expect(tab).toBeInViewport({ ratio: 1 });
+        }
+      }
       await expect(account).toBeInViewport({ ratio: 1 });
       expect(await banner.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight === 49)).toBe(true);
     }

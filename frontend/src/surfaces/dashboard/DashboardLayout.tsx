@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import {
-  BarChart3, BookOpen, Boxes, Building2, CreditCard, Folder, KeyRound, LayoutDashboard, ListTree,
+  BarChart3, BookOpen, Boxes, Building2, CreditCard, Folder, House, KeyRound, LayoutDashboard, ListTree,
   LogOut, Mail, Menu as MenuIcon, PanelLeftClose, PanelLeftOpen, Plug, Settings, Shield, Sparkles, Workflow,
 } from "lucide-react";
 import { ApiStatusBanner } from "@/components/ApiStatusBanner";
@@ -202,6 +202,7 @@ function WorkspaceLinks({ mobile = false, collapsed = false }: { mobile?: boolea
     {
       label: "Reference",
       links: [
+        ...(mobile ? [{ to: "/", label: "TokenCraft home", icon: House }] : []),
         { to: "/models", label: "Model catalog", icon: Boxes },
         { to: "/docs", label: "API docs", icon: BookOpen },
       ],
