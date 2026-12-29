@@ -887,7 +887,7 @@ async fn submit_inner(
             operation.speech_voice = Some(voice.to_owned());
         }
     }
-    let (policies, principal_budget, routing_inputs, uncapped_key) = if let Some((rows, routing)) = child_inputs {
+    let (mut policies, principal_budget, routing_inputs, uncapped_key) = if let Some((rows, routing)) = child_inputs {
         (Policies::from_rows(rows)?, None, Some(routing), false)
     } else {
         Policies::load_for_admission(tx, key.scope, access, project_inputs).await?
