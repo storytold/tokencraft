@@ -52,3 +52,19 @@ The staging command uses committed Git blobs. It prints the revision to bind to 
 - Start with ten concurrent GETs. After three slow successful responses across multiple projects in two seconds, allow up to 13 total, including at most ten direct reads. A failure, fast response or stale sample closes the extra capacity to new work. In-flight reads keep their original deadlines. Flush partial groups with 13 seconds left to leave room for retry.
 - Count a checked absence separately from a confirmed receipt. Only the final writer, client ledger and provider journal reconciliation can rule out an outstanding commit. Report all unresolved checks and all failed offers, including overload refusals.
 - Measure completions inside the scheduled window, then report drain separately. A local standby promotion exercises reconnection and reconciliation. Production qualification also requires managed cross-zone failover during an hour at 250 or more successful mixed requests per second, with no lost receipts, duplicate jobs or uncertain outcomes.
+
+## Estimating a shared budget
+
+Use `budget.whole_window` on one cycle of minute-level account totals at a time.
+Pass a list of deployment start and stop pairs in UTC, widened to include setup
+and retirement. Use `budget.worker_cost` once per billing cycle. This works when
+a deleted Worker no longer appears under its script name. Counts include other
+traffic in those minutes and analytics can be sampled.
+
+Carry prior charges and a reserve for uncertainty into `budget.project`. Include
+all twelve containers during startup and cleanup. Recheck [container prices](https://developers.cloudflare.com/containers/pricing/),
+[Worker rates](https://developers.cloudflare.com/workers/platform/pricing/) and
+[Durable Object usage](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+Round any duration overage up to a full billing unit. The calculation estimates
+costs. It cannot stop cloud resources. Use independent retirement deadlines and
+keep enough budget for teardown. Run `python3 -B -m unittest discover -s scripts/private-cell`.
