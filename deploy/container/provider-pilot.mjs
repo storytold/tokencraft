@@ -5,6 +5,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { hostedQueueState } from "./plugins/providers/inference/queue-state.mjs";
+import { startRehearsal } from "./rehearsal-provider.mjs";
 
 const children = [];
 let stopping = false;
@@ -70,6 +71,7 @@ async function start() {
     TOKENCRAFT_QUEUE_STATE_ORIGIN: origin, FAL_KEY, ...gatewayEnv } = process.env;
   const offers = pilot ? JSON.parse(pilot).offers : [];
   const bindings = [];
+  const chatBindings = [];
   const chatOffer = offers.find(({ local_binding }) => local_binding === "fal-chat");
   const falArtifactOrigins = "https://v3.fal.media,https://v3b.fal.media,https://v3c.fal.media";
   if (pilot) {
@@ -111,23 +113,46 @@ async function start() {
       TOKENCRAFT_PLUGIN_TRACE_LOGS: "true",
     });
     await waitForConnector(4024);
+    chatBindings.push({
+      name: chatOffer.local_binding,
+      endpoint: "http://127.0.0.1:4024/v1/chat/completions",
+      key_env: "TOKENCRAFT_LOCAL_CHAT_KEY_FAL",
+    });
   }
   const dir = await mkdtemp("/tmp/tokencraft-provider-pilot-");
+  let connectionAccess;
+  if (gatewayEnv.TOKENCRAFT_REHEARSAL_SCOPE) {
+    const token = randomBytes(32).toString("hex");
+    const tokenEnv = "TOKENCRAFT_CONNECTOR_TOKEN_REHEARSAL";
+    const chatKeyEnv = "TOKENCRAFT_LOCAL_CHAT_KEY_REHEARSAL";
+    const fixture = await startRehearsal(gatewayEnv.TOKENCRAFT_REHEARSAL_SCOPE, { origin, token });
+    fixture.server.unref();
+    gatewayEnv[tokenEnv] = token;
+    gatewayEnv[chatKeyEnv] = token;
+    offers.push(...fixture.offers);
+    bindings.push({
+      name: "rehearsal-media", revision: "v1", origin: fixture.origin, token_env: tokenEnv, receipt_lookup: true,
+      fenced_submissions: true,
+    });
+    chatBindings.push({
+      name: "rehearsal-chat", endpoint: new URL("v1/chat/completions", fixture.origin).href,
+      key_env: chatKeyEnv, receipt_lookup: true,
+    });
+    connectionAccess = fixture.access;
+  }
   gatewayEnv.TOKENCRAFT_CORE_CATALOG = join(dir, "catalog.json");
   gatewayEnv.TOKENCRAFT_CONNECTORS = join(dir, "connectors.json");
   await Promise.all([
-    writeFile(gatewayEnv.TOKENCRAFT_CORE_CATALOG, JSON.stringify({ version: 1, offers }), { mode: 0o600 }),
+    writeFile(gatewayEnv.TOKENCRAFT_CORE_CATALOG, JSON.stringify({
+      version: 1, offers, connection_access: connectionAccess,
+    }), { mode: 0o600 }),
     writeFile(gatewayEnv.TOKENCRAFT_CONNECTORS, JSON.stringify({ version: 1, bindings }), { mode: 0o600 }),
   ]);
-  if (chatOffer) {
+  if (chatBindings.length) {
     gatewayEnv.TOKENCRAFT_LOCAL_CHAT_BINDINGS = join(dir, "chat-bindings.json");
     await writeFile(gatewayEnv.TOKENCRAFT_LOCAL_CHAT_BINDINGS, JSON.stringify({
       version: 1,
-      bindings: [{
-        name: chatOffer.local_binding,
-        endpoint: "http://127.0.0.1:4024/v1/chat/completions",
-        key_env: "TOKENCRAFT_LOCAL_CHAT_KEY_FAL",
-      }],
+      bindings: chatBindings,
     }), { mode: 0o600 });
   }
   if (!stopping) launch("/usr/local/bin/api-gateway", [], gatewayEnv);

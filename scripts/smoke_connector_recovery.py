@@ -108,7 +108,7 @@ class Connector(BaseHTTPRequestHandler):
             if self.path == path:
                 with self.server.lock:
                     self.trace("status", handle)
-                if handle == "second" and self.server.hold_second.is_set():
+                if handle in self.server.held_statuses or (handle == "second" and self.server.hold_second.is_set()):
                     return self.reply(200, {"version": 1, "handle": handle, "status": "running"})
                 self.reply(200, {"version": 1, "handle": handle, "status": "succeeded",
                                  "provider_charge": {"unit": "credit", "quantity": self.server.charges[handle]}})
@@ -130,6 +130,7 @@ def connector_server(token, *, stall_lookups=False, stall_submission=False):
         server.jobs, server.submissions, server.fetches = {}, Counter(), Counter()
         server.traces = []
         server.lookup_started, server.corrected, server.hold_second = Event(), Event(), Event()
+        server.held_statuses = set()
         server.release_lookups = Event() if stall_lookups else None
         server.release_submission = Event() if stall_submission else None
         server.submission_started = Event()
@@ -384,6 +385,8 @@ def verify_recovery(gateway, directory, settings, session, account, project, *, 
 
 
 def verify_lookup_isolation(gateway, directory, settings, session, account, project):
+    from smoke_provider_credentials import credential_fixture_database
+
     token = token_hex(32)
     port = int(settings["API_GATEWAY_PORT"])
     with ExitStack() as apps:
@@ -407,7 +410,6 @@ def verify_lookup_isolation(gateway, directory, settings, session, account, proj
         apps.enter_context(service("lookup-api", [gateway], directory, settings, lambda: ready(port)))
         worker_port = loopback_port()
         worker = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
-        apps.enter_context(service("lookup-worker", [gateway], directory, worker, lambda: ready(worker_port)))
         principal, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}",
                             201, method="POST", headers=session, body={
                                 "name": "Lookup isolation", "scopes": ["requests:submit", "requests:read", "usage:read"],
@@ -419,14 +421,25 @@ def verify_lookup_isolation(gateway, directory, settings, session, account, proj
                 "model": model, "task": "text_to_image", "prompt": "second", "count": 1, "aspect_ratio": "1:1",
             }, headers={**auth, "Idempotency-Key": token_hex(16)})[0]
 
-        submit("slow_primary")
+        # Make all five lookups due before starting the worker so initial POST
+        # timing cannot consume the slots this test is measuring.
+        sql, _ = credential_fixture_database(directory, settings)
+        for model in ("slow_primary", "slow_alias", "slow_primary", "slow_alias", "healthy"):
+            receipt = submit(model)
+            supplier = destinations[model]
+            with supplier.lock:
+                supplier.jobs[receipt["id"]] = {"model": model, "input": {"prompt": "second"}}
+            sql("""
+                UPDATE gateway_requests SET dispatched_at = statement_timestamp(),
+                    uncertain_at = statement_timestamp() WHERE id = :'request';
+                UPDATE gateway_provider_runs SET error_code = 'connector_submission_unconfirmed',
+                    request_payload = NULL WHERE request_id = :'request'
+            """, request=receipt["id"])
+
+        apps.enter_context(service("lookup-worker", [gateway], directory, worker, lambda: ready(worker_port)))
         assert stalled.lookup_started.wait(timeout=10), "The first receipt lookup did not start"
         with stalled.lock:
             first_lookup = stalled.stalled_lookups[0][1]
-        submit("slow_alias")
-        submit("slow_primary")
-        submit("slow_alias")
-        receipt = submit("healthy")
         # The old single lookup loop cannot start the healthy lookup before its four-second HTTP timeout.
         deadline = first_lookup + 3.4
         remaining = deadline - monotonic()
@@ -435,7 +448,7 @@ def verify_lookup_isolation(gateway, directory, settings, session, account, proj
         recovered_in = monotonic() - first_lookup
         assert recovered_in < 3.4
         assert read_image(port, receipt, auth) == healthy.images["second"]
-        assert healthy.submissions == {receipt["id"]: 1}
+        assert not healthy.submissions and not stalled.submissions
         sleep(max(0, deadline - monotonic()))
         with stalled.lock:
             started = [model for model, _ in stalled.stalled_lookups]
@@ -452,6 +465,8 @@ def verify_worker_shutdown(gateway, directory, settings, session, account, proje
     port, worker_port = int(settings["API_GATEWAY_PORT"]), loopback_port()
     with ExitStack() as stack:
         connector = stack.enter_context(connector_server(token, stall_submission=True))
+        connector.images["third"] = square_png((50, 180, 70))
+        connector.charges["third"] = "1.25"
         bindings = directory / "shutdown-connectors.json"
         bindings.write_text(json.dumps({"version": 1, "bindings": [{
             "name": "example", "revision": "shutdown-fixture", "origin": f"http://{HOST}:{connector.server_port}/",
@@ -461,7 +476,8 @@ def verify_worker_shutdown(gateway, directory, settings, session, account, proje
                         TOKENCRAFT_CONNECTORS=str(bindings), TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE=token)
         settings.pop("TOKENCRAFT_LOCAL_CHAT_BINDINGS", None)
         stack.enter_context(service("shutdown-api", [gateway], directory, settings, lambda: ready(port)))
-        worker_settings = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
+        worker_settings = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port),
+                               TOKENCRAFT_PROVIDER_CONCURRENCY="8")
         worker = stack.enter_context(service("draining-worker", [gateway], directory, worker_settings, lambda: ready(worker_port)))
         stack.callback(connector.release_submission.set)
         principal, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}", 201, method="POST",
@@ -476,16 +492,23 @@ def verify_worker_shutdown(gateway, directory, settings, session, account, proje
         first = submit("first")
         assert connector.submission_started.wait(6), "Expected an in-flight provider submission"
         sql, hold = credential_fixture_database(directory, settings)
-        # The first claim created this turn row. Holding it stalls the second submission
-        # claim after selection without blocking the worker's poll lane.
+        # Hold the turn row during the next lease, and hold the lane until both jobs are queued.
         with hold("SELECT turn FROM gateway_queue_turns WHERE project_id = :'project' "
                   "AND lane = 'provider_submit' FOR UPDATE \\g /dev/null", project=project):
-            second = submit("second")
+            with hold("SELECT pg_advisory_xact_lock(hashtext('gateway_queue_claim'), "
+                      "hashtext('provider_submit')) \\g /dev/null"):
+                second, third = submit("second"), submit("third")
             eventually(
                 lambda: sql("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-                            "AND query LIKE 'WITH started AS (%')") == "t",
-                "the second provider claim to wait before committing", timeout=2,
+                            "AND query LIKE 'WITH acquired AS MATERIALIZED (%')") == "t",
+                "the provider claim batch to wait before committing", timeout=3,
             )
+            assert sql("""
+                SELECT count(*) FROM (
+                    SELECT request_id FROM gateway_provider_runs
+                    WHERE request_id IN (:'second', :'third') FOR UPDATE SKIP LOCKED
+                ) AS unlocked
+            """, second=second["id"], third=third["id"]) == "0", "The blocked claim must own both provider rows"
             worker.terminate()
             deadline = monotonic() + 2
             while monotonic() < deadline:
@@ -504,15 +527,124 @@ def verify_worker_shutdown(gateway, directory, settings, session, account, proje
         assert worker.wait(timeout=5) == 0
         with connector.lock:
             assert connector.submissions == {first["id"]: 1}, connector.submissions
-        assert sql("SELECT dispatched_at IS NULL FROM gateway_requests WHERE id = :'request'",
-                   request=second["id"]) == "t"
+        assert sql("SELECT count(*) FROM gateway_requests WHERE id IN (:'second', :'third') AND dispatched_at IS NULL",
+                   second=second["id"], third=third["id"]) == "2"
 
         stack.enter_context(service("next-worker", [gateway], directory, worker_settings, lambda: ready(worker_port)))
-        for receipt, label in ((first, "first"), (second, "second")):
+        for receipt, label in ((first, "first"), (second, "second"), (third, "third")):
             wait_for_status(port, receipt, auth, "succeeded", 12)
             assert read_image(port, receipt, auth) == connector.images[label]
-        assert connector.submissions == {first["id"]: 1, second["id"]: 1}
-        print("PASS SIGTERM drained the held provider receipt and left new submissions for the next worker")
+        assert connector.submissions == {first["id"]: 1, second["id"]: 1, third["id"]: 1}
+        print("PASS SIGTERM drained the in-flight provider receipt and rolled back the whole batch for the next worker")
+
+
+def verify_outage_recovery(gateway, directory, settings, session, account, project, *, already_unconfirmed=False):
+    from smoke_provider_credentials import credential_fixture_database
+
+    db, _ = credential_fixture_database(directory, settings)
+    token = token_hex(32)
+    port = int(settings["API_GATEWAY_PORT"])
+    worker_port = loopback_port()
+    with ExitStack() as apps:
+        connector = apps.enter_context(connector_server(token))
+        connector.images["third"] = square_png((50, 180, 70))
+        connector.charges["third"] = "1.25"
+        connector.held_statuses.update(("first", "third"))
+        bindings = directory / "outage-connectors.json"
+        binding = {
+            "name": "example", "revision": "outage-fixture", "origin": f"http://{HOST}:{connector.server_port}/",
+            "token_env": "TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE",
+        }
+        bindings.write_text(json.dumps({"version": 1, "bindings": [binding]}))
+        settings = dict(settings, TOKENCRAFT_CORE_CATALOG=str(ROOT / "examples/connector/catalog.json"),
+                        TOKENCRAFT_CONNECTORS=str(bindings), TOKENCRAFT_CONNECTOR_TOKEN_EXAMPLE=token)
+        settings.pop("TOKENCRAFT_LOCAL_CHAT_BINDINGS", None)
+        apps.enter_context(service("outage-api", [gateway], directory, settings, lambda: ready(port)))
+        worker = dict(settings, TOKENCRAFT_PROCESS_ROLE="worker", API_GATEWAY_PORT=str(worker_port))
+        principal, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}", 201,
+                            method="POST", headers=session, body={
+                                "name": "Outage fixture", "scopes": ["requests:submit", "requests:read"],
+                            })
+        auth = {"Authorization": f"Bearer {principal['token']}"}
+
+        def submit(label):
+            receipt, _ = call(port, "/v1/image", 202, method="POST",
+                              headers={**auth, "Idempotency-Key": f"outage-{label}"},
+                              body={"model": "example_image", "task": "text_to_image", "prompt": label,
+                                    "count": 1, "aspect_ratio": "1:1"})
+            receipt["status_url"] = f"/v1/requests/{receipt['id']}"
+            return receipt
+
+        with service("outage-first-worker", [gateway], directory, worker, lambda: ready(worker_port)):
+            known = submit("first")
+            wait_for_status(port, known, auth, "running", 8)
+            unknown = submit("second")
+            wait_for_status(port, unknown, auth, "awaiting_reconciliation", 8)
+            # The third fixture acknowledges a distinct handle.
+            connector.release_submission = Event()
+            connector.release_submission.set()
+            ordinary = submit("third")
+            wait_for_status(port, ordinary, auth, "running", 8)
+
+        # Age the durable state with the worker offline. The first handle
+        # missed a due poll, while the third kept polling near its deadline.
+        assert db("""
+            SELECT count(*) FROM gateway_provider_runs
+            WHERE (request_id = :'known' AND upstream_handle = 'first')
+               OR (request_id = :'ordinary' AND upstream_handle = 'third')
+        """, known=known["id"], ordinary=ordinary["id"]) == "2"
+        db("""
+            UPDATE gateway_provider_runs SET accepted_at = now() - interval '18 minutes',
+                poll_deadline = now() - interval '3 minutes', poll_after = CASE
+                    WHEN request_id = :'known' THEN now() - interval '17 minutes'
+                    ELSE now() - interval '3 minutes 10 seconds' END,
+                poll_retry_after = NULL, lease_until = NULL
+            WHERE request_id IN (:'known', :'ordinary') AND accepted_at IS NOT NULL
+        """, known=known["id"], ordinary=ordinary["id"])
+        db("""
+            UPDATE gateway_requests SET dispatched_at = now() - interval '18 minutes',
+                guarded_dispatch_at = now() - interval '18 minutes',
+                connector_submit_started_at = now() - interval '18 minutes',
+                uncertain_at = CASE WHEN :'already_unconfirmed'::boolean THEN now() - interval '17 minutes' END
+            WHERE id = :'unknown';
+            UPDATE gateway_provider_runs SET
+                lease_until = CASE WHEN NOT :'already_unconfirmed'::boolean THEN now() - interval '17 minutes' END,
+                error_code = CASE WHEN :'already_unconfirmed'::boolean THEN 'connector_submission_unconfirmed' END
+            WHERE request_id = :'unknown' AND upstream_handle IS NULL;
+            INSERT INTO gateway_connector_completions (request_id, next_lookup_at)
+            SELECT :'unknown', now() - interval '16 minutes' WHERE :'already_unconfirmed'::boolean
+            ON CONFLICT (request_id) DO UPDATE SET next_lookup_at = excluded.next_lookup_at
+        """, unknown=unknown["id"], already_unconfirmed=str(already_unconfirmed))
+        if already_unconfirmed:
+            digest = db("SELECT binding_digest FROM gateway_provider_runs WHERE request_id = :'unknown'",
+                        unknown=unknown["id"])
+            assert db("""
+                SELECT eligible FROM gateway_provider_work_sample(:'signals'::jsonb, NULL, :'account', :'project')
+                WHERE lane = 'lookup'
+            """, signals=json.dumps({"lookup": [digest]}), account=account, project=project) == "1"
+            print("PASS capacity sampling counted an overdue receipt lookup after its normal window")
+        connector.corrected.set()
+        connector.held_statuses.clear()
+        binding["receipt_lookup"] = True
+        bindings.write_text(json.dumps({"version": 1, "bindings": [binding]}))
+
+        with service("outage-resumed-worker", [gateway], directory, worker, lambda: ready(worker_port)):
+            for receipt, handle in ((known, "first"), (unknown, "second")):
+                wait_for_status(port, receipt, auth, "succeeded", 10)
+                assert read_image(port, receipt, auth) == connector.images[handle]
+            expired = wait_for_status(port, ordinary, auth, "awaiting_reconciliation", 8)
+            assert expired["upstream"]["error_code"] == "provider_poll_deadline"
+            assert expired["recheck"]["state"] == "available"
+            assert db("SELECT poll_resumed_at IS NOT NULL FROM gateway_provider_runs WHERE request_id = :'known'",
+                      known=known["id"]) == "t"
+            assert db("""
+                SELECT lookup_resumed_at IS NOT NULL FROM gateway_connector_completions WHERE request_id = :'unknown'
+            """, unknown=unknown["id"]) == "t"
+            with connector.lock:
+                assert connector.submissions == {receipt["id"]: 1 for receipt in (known, unknown, ordinary)}
+        print("PASS workers recovered a saved handle and a lost acknowledgement after the polling window "
+              "with one submission per receipt")
+        print("PASS polling through the normal deadline preserved the operator recheck")
 
 
 def main():
@@ -523,7 +655,9 @@ def main():
     gateway = args.gateway.resolve(strict=True)
     admin = args.admin.resolve(strict=True)
     polling = partial(verify_recovery, webhooks=False, receipt_lookup=True)
-    for verify in (verify_worker_shutdown, verify_recovery, polling, verify_lookup_isolation):
+    overdue_lookup = partial(verify_outage_recovery, already_unconfirmed=True)
+    for verify in (verify_worker_shutdown, verify_recovery, polling, verify_lookup_isolation,
+                   verify_outage_recovery, overdue_lookup):
         with TemporaryDirectory(prefix="tokencraft-connector-recovery-") as directory:
             rehearse(gateway, admin, Path(directory), verification=verify)
 

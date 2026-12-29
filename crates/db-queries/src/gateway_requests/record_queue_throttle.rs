@@ -67,7 +67,7 @@ async fn reschedule(
                    < r.created_at + interval '15 minutes'
              RETURNING r.id, r.estimated_usd_nanos
          )
-         UPDATE gateway_provider_runs p SET lease_until = NULL,
+         UPDATE gateway_provider_runs p SET lease_until = NULL, poll_deadline = NULL,
              route_retries = p.route_retries || jsonb_build_object(
                  'at', statement_timestamp(),
                  'decision', jsonb_build_object(

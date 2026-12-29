@@ -1,4 +1,4 @@
-use sqlx::{PgConnection, PgExecutor};
+use sqlx::PgExecutor;
 
 use super::RequestScope;
 
@@ -31,30 +31,6 @@ pub async fn get<'e>(
     )
     .fetch_optional(exec)
     .await
-}
-
-pub(super) async fn remember(conn: &mut PgConnection, request: &str) -> sqlx::Result<()> {
-    sqlx::query!(
-        "INSERT INTO gateway_chat_session_routes AS current
-            (account_id, project_id, client_ref, credential_id, session_digest, offer_id,
-             provider, binding_digest, upstream_model, succeeded_at, expires_at, successful_request_id)
-         SELECT r.account_id, r.project_id, r.client_ref, r.admitting_key_id, p.chat_session_digest,
-                coalesce(p.route_retries->-1->'decision'->>'next_offer_id', r.offer_id),
-                r.provider, p.binding_digest, p.upstream_model, r.succeeded_at,
-                r.succeeded_at + interval '1 hour', r.id
-         FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id
-         WHERE r.id = $1 AND r.adapter = 'openai_compatible_chat' AND r.succeeded_at IS NOT NULL
-           AND r.admitting_key_id IS NOT NULL AND p.chat_session_digest IS NOT NULL
-         ON CONFLICT (account_id, project_id, session_digest) DO UPDATE SET
-             offer_id = excluded.offer_id, provider = excluded.provider, binding_digest = excluded.binding_digest,
-             upstream_model = excluded.upstream_model, succeeded_at = excluded.succeeded_at, expires_at = excluded.expires_at,
-             successful_request_id = excluded.successful_request_id
-         WHERE current.succeeded_at < excluded.succeeded_at",
-        request,
-    )
-    .execute(conn)
-    .await?;
-    Ok(())
 }
 
 pub async fn prune<'e>(exec: impl PgExecutor<'e>) -> sqlx::Result<()> {

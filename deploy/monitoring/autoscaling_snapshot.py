@@ -62,6 +62,9 @@ def snapshot(observation, source, now, max_age=45):
         first, second = (sum(probe["signals"][key] for probe in probes) for key in columns)
         if role == "api":
             result[role].update(cpu_fraction=external["cpu_fraction"], sse_readers=first, sse_capacity=second)
+            admission_fields = ("admission_active", "admission_capacity")
+            if all(probe["signals"].get(key) is not None for probe in probes for key in admission_fields):
+                result[role].update({key: sum(probe["signals"][key] for probe in probes) for key in admission_fields})
         else:
             lanes = sample["provider_work"]
             if not isinstance(lanes, dict) or set(lanes) != {"submit", "poll", "lookup"}:

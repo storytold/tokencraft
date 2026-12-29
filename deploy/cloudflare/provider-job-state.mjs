@@ -7,9 +7,52 @@ const maxFalChatAttempts = 100;
 const budgetKey = "fal:submission-attempts";
 
 export class ProviderStateOutbound extends WorkerEntrypoint {
-  fetch(request) {
+  async fetch(request) {
     const url = new URL(request.url);
-    if (url.origin !== `http://${journalHost}` || url.search) return reply(404);
+    if (url.origin !== `http://${journalHost}`) return reply(404);
+    const rehearsal = /^\/rehearsal\/(acct_[a-z0-9]{26})\/(proj_[a-z0-9]{26})\/([a-z0-9_-]{1,80})$/.exec(url.pathname);
+    if (rehearsal) {
+      const [, account, project, key] = rehearsal;
+      const scope = JSON.parse(this.env.TOKENCRAFT_REHEARSAL_SCOPE ?? "null");
+      if (scope?.account_id !== account || scope.project_id !== project) return reply(404);
+      const journal = this.env.PROVIDER_JOB_STATE.getByName(`rehearsal:${account}:${project}`);
+      if (key === "journal" && request.method === "GET") {
+        const after = url.searchParams.get("after");
+        if ([...url.searchParams.keys()].some((field) => field !== "after") ||
+            (after !== null && !/^[a-z0-9_-]{1,80}$/.test(after))) return reply(400);
+        return journal.rehearsalPage(after);
+      }
+      if (key === "journal" && request.method === "DELETE" && !url.search) return journal.clearRehearsal();
+      if (key === "journal" || url.search) return reply(404);
+      if (request.method === "PUT" && !(Date.now() < Date.parse(scope.expires_at))) return reply(410);
+      if (/^chat-result-[0-9a-f]{32}$/.test(key) && request.method === "PUT" &&
+          request.headers.get("if-none-match") === "*" && !request.headers.has("if-match")) {
+        // Retry only the terminal fixture record. Never retry a provider submission.
+        const body = await request.text();
+        if (!body || body.length > 8192) return reply(400);
+        for (let n = 0; n < 3; n++) {
+          if (!(Date.now() < Date.parse(scope.expires_at))) return reply(410);
+          const fresh = () => this.env.PROVIDER_JOB_STATE.getByName(`rehearsal:${account}:${project}`);
+          try {
+            const saved = await fresh().record(key, new Request(url, {
+              method: "PUT", headers: { "If-None-Match": "*" }, body,
+            }));
+            if (n > 0 && saved.status === 412) {
+              // A reply may have been lost after storage committed the first write.
+              const previous = await fresh().record(key, new Request(url));
+              if (previous.ok && await previous.text() === body) return reply(204);
+              return reply(412);
+            }
+            if (saved.status < 500 || n === 2) return saved;
+            await saved.body?.cancel();
+          } catch {
+            if (n === 2) return reply(503);
+          }
+        }
+      }
+      return journal.record(key, request);
+    }
+    if (url.search) return reply(404);
     if (url.pathname === "/fal/budget/reserve" && request.method === "POST") {
       return this.env.PROVIDER_JOB_STATE.getByName("fal").reserve();
     }
@@ -36,6 +79,21 @@ export class ProviderJobState extends DurableObject {
       return true;
     });
     return reply(reserved ? 204 : 402);
+  }
+
+  async rehearsalPage(after) {
+    const limit = 128;
+    const entries = [...await this.ctx.storage.list({
+      limit: limit + 1, ...(after !== null && { startAfter: after }),
+    })];
+    const next = entries.length > limit ? entries[limit - 1][0] : null;
+    const rows = entries.slice(0, limit).map(([, row]) => JSON.parse(row.body));
+    return reply(200, undefined, JSON.stringify({ rows, next }));
+  }
+
+  async clearRehearsal() {
+    await this.ctx.storage.deleteAll();
+    return reply(204);
   }
 
   async record(id, request) {

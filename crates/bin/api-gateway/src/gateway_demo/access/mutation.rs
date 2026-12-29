@@ -1,4 +1,4 @@
-use db_queries::{api_keys, gateway_mcp, gateway_projects, gateway_requests::RequestScope,
+use db_queries::{api_keys, gateway_mcp, gateway_projects, gateway_requests::{submission_limits, RequestScope},
     gateway_routing_policies, members, sessions, users};
 use enums::MemberRole;
 use ids::{AccountId, ApiKeyId, GatewayMcpGrantId, GatewayPrincipalId, GatewayProjectKeyId, SessionId, UserId};
@@ -57,6 +57,18 @@ impl Access {
         tx: &mut Transaction<'_, Postgres>,
     ) -> ApiResult<()> {
         self.lock_authority(tx, Permission::SubmitRequests).await.map(|_| ())
+    }
+
+    pub(in crate::gateway_demo) async fn consume_submission_credit(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> ApiResult<i64> {
+        if let Authority::ProjectKey { key, principal } = &self.authority {
+            return self.lock_project_key(tx, key, principal, Permission::SubmitRequests, true).await;
+        }
+        let retry_after = submission_limits::consume(tx, &self.account).await?;
+        self.lock_submission_authority(tx).await?;
+        Ok(retry_after)
     }
 
     pub(in crate::gateway_demo) async fn lock_request_read_authority(
@@ -143,14 +155,28 @@ impl Access {
                 key_network::require(&mut **tx, &self.account).await?;
             }
             Authority::ProjectKey { key, principal } => {
-                if !gateway_projects::lock_credential(tx, self.scope(), key, principal, permission.as_str()).await? {
-                    return Err(ApiError::Unauthorized("invalid project credential".into()));
-                }
-                key_network::require(&mut **tx, &self.account).await?;
+                self.lock_project_key(tx, key, principal, permission, false).await?;
             }
             Authority::Workflow => {}
         }
         Ok(false)
+    }
+
+    async fn lock_project_key(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        key: &GatewayProjectKeyId,
+        principal: &GatewayPrincipalId,
+        permission: Permission,
+        debit_submission: bool,
+    ) -> ApiResult<i64> {
+        let credential = gateway_projects::lock_credential(
+            tx, self.scope(), key, principal, permission.as_str(), key_network::source(), debit_submission,
+        )
+        .await?
+        .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
+        key_network::require_allowed(credential.source_allowed)?;
+        Ok(credential.retry_after)
     }
 
     async fn lock_member(

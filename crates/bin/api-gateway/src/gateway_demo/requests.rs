@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use db_queries::gateway_requests::{
     self, Admission, AdmissionKey, NewGatewayRequest, NewProviderRun, RequestCorrelation, RequestRow, RequestScope,
 };
-use db_queries::{gateway_routing_policies, gateway_webhooks};
+use db_queries::gateway_webhooks;
 pub(super) use db_queries::gateway_requests::{CostState, RequestStatus};
 use ids::{GatewayProjectId, GatewayRequestId, GatewayWebhookSubscriptionId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -791,37 +791,67 @@ async fn submit_inner(
         None => Ok(None),
     };
     // Admission limits use fresh reads after acquiring their locks.
-    let mut admission = super::write_capacity::WriteKind::Admission.begin(pool, key.scope.account).await?;
+    use super::write_capacity::{Submission, WriteKind};
+    let operation = if workflow.is_some() {
+        Submission::Child
+    } else if matches!(&request.input.workload, Workload::Text { .. }) {
+        Submission::Text
+    } else {
+        Submission::Other
+    };
+    let mut admission = WriteKind::submit(pool, key.scope.account, operation).await?;
     let tx = admission.transaction();
     // Resolve concurrent retries before checking mutable quotes and routing state.
     // Workflow children already serialize on their parent run's lease below.
-    if workflow.is_none() {
+    let needs_read = compatible.response_context.active() || matches!(request.selection, QuoteSelection::Synthesis(_));
+    // Preserve the original order for additional read checks and deferred asset errors.
+    let key_only = workflow.is_none() && access.project_credential().is_some() && !needs_read
+        && attachments.is_ok() && frame_dimensions.is_ok() && chat_asset_archive.is_ok() && inferred_payload.is_ok();
+    let queue = !matches!(request.input.workload, Workload::Text { .. });
+    let mut project_inputs = None;
+    if key_only {
+        use db_queries::gateway_routing_policies::{open_project_inputs, ProjectOpening};
+        let (Some(principal), Some(credential)) = (access.service_principal(), access.project_credential()) else {
+            return Err(ApiError::Internal("missing project admission subject".into()));
+        };
+        match open_project_inputs(tx, key, principal, credential, queue).await? {
+            ProjectOpening::Inactive => return Err(ApiError::NotFound("account not found".into())),
+            ProjectOpening::Existing => {
+                let accepted = replay(tx, access, key, &intent).await?
+                    .ok_or_else(|| ApiError::Internal("idempotency admission disappeared".into()))?;
+                return Ok((accepted, true));
+            }
+            ProjectOpening::Paused => return replay(tx, access, key, &intent).await?
+                .map(|accepted| (accepted, true))
+                .ok_or(ApiError::AdmissionsPaused),
+            ProjectOpening::Open(inputs) => project_inputs = Some(inputs),
+        }
+    } else if workflow.is_none() {
         gateway_requests::lock_admission_key(tx, key).await?;
         access.lock_mutation_subject(tx).await?;
-        if compatible.response_context.active() || matches!(request.selection, QuoteSelection::Synthesis(_)) {
+        if needs_read {
             access.lock_request_read_authority(tx).await?;
         }
-    } else {
-        // The parent's accepted run and current worker lease authorize its children.
-        gateway_routing_policies::lock_for_admission(&mut **tx, key.scope.account).await?;
     }
     let workflow_lease = workflow.as_ref().map(|(run, lease, _)| (*run, *lease));
     let lease_ended = || ApiError::Conflict("workflow execution is no longer active".into());
     let (workflow_budget, workflow_app) = if let Some((run, lease)) = workflow_lease {
-        let locked = db_queries::workflows::lock_active_run(&mut **tx, run, lease).await?
+        let locked = db_queries::workflows::lock_child_admission(&mut **tx, key.scope, run, lease).await?
             .ok_or_else(lease_ended)?;
         (locked.budget_month_start.map(|month| (run, month)), locked.application_id)
     } else {
         (None, None)
     };
-    if let Some(accepted) = replay(tx, access, key, &intent).await? {
-        return Ok((accepted, true));
+    if !key_only {
+        if let Some(accepted) = replay(tx, access, key, &intent).await? {
+            return Ok((accepted, true));
+        }
     }
     let attachments = attachments?;
     let frame_dimensions = frame_dimensions?;
     let chat_asset_archive = chat_asset_archive?;
     let mut infer_with_scope = inferred_payload?;
-    if workflow.is_none() && db::admission_control::lock_and_read_pause(tx).await? {
+    if !key_only && workflow.is_none() && db::admission_control::lock_and_read_pause(tx).await? {
         // The pause can wait behind an earlier admission of this same intent.
         return replay(tx, access, key, &intent).await?
             .map(|accepted| (accepted, true))
@@ -843,7 +873,17 @@ async fn submit_inner(
             operation.speech_voice = Some(voice.to_owned());
         }
     }
-    let mut policies = Policies::load_for(&mut **tx, key.scope, access).await?;
+    let child_lease = workflow_lease.filter(|(parent, _)| access.represents_workflow(parent));
+    // Keep these reads after the parent lock and replay statement. A waiter
+    // must see the receipt committed by the previous lease holder.
+    let (mut policies, principal_budget, routing_inputs, uncapped_key) = if child_lease.is_some() {
+        let (rows, routing) = db_queries::gateway_routing_policies::child_admission(
+            tx, key.scope.account, key.scope.project, queue,
+        ).await?;
+        (Policies::from_rows(rows)?, None, Some(routing), false)
+    } else {
+        Policies::load_for_admission(tx, key.scope, access, project_inputs).await?
+    };
     let evidence_scope = RequestScope { client_ref: client, ..key.scope };
     let mut synthesis_panel = if let QuoteSelection::Synthesis(selection) = &request.selection {
         access.lock_submission_authority(tx).await?;
@@ -932,9 +972,9 @@ async fn submit_inner(
         }
         _ => Vec::new(),
     };
-    let availability = RouteAvailability::load_for_models(&mut **tx, AvailabilityInput {
+    let availability = RouteAvailability::load_admission(&mut **tx, AvailabilityInput {
         scope: evidence_scope, catalog, providers, quote: &request.input, policies: &policies,
-    }, &model_order).await?;
+    }, &model_order, routing_inputs).await?;
     let mut quote = if !model_order.is_empty() {
         let QuoteSelection::ConfiguredChat { provider, .. } = &request.selection else { unreachable!() };
         model_routing::quote_with_tool_quality(&mut **tx, AvailabilityInput {
@@ -1454,7 +1494,40 @@ async fn submit_inner(
             ));
         }
     }
-    let inserted = gateway_requests::insert_request(&mut **tx, new_request).await?;
+    // Bundle simple deferred submissions for uncapped project keys or a
+    // locked workflow parent. Duplicates take the ordinary replay path.
+    // All post-insert limits and quote checks still precede commit.
+    let bundle = provider_payload.as_ref().filter(|_| {
+        ((key_only && uncapped_key) || child_lease.is_some()) && !catalog_store.has_rate_feed()
+            && upload_ids.is_empty() && staged_assets.is_none()
+            && response_turn.is_none() && request_labels.is_none() && subscription.is_none()
+            && quote.input.fallback_offer_ids.is_empty()
+            && !matches!(&request.selection, QuoteSelection::Classification(_))
+            && !matches!(&quote.funding, Some(super::consumer_funding::Funding::ManagedCredits { .. }))
+            && providers.is_none_or(|runtime| runtime.content_archive.is_none())
+    });
+    let inserted = if let Some((binding_digest, upstream_model, payload)) = bundle {
+        let run = NewProviderRun {
+            request: &id,
+            binding_digest,
+            upstream_model,
+            payload,
+            approved_fallback_targets: None,
+            chat_session_digest: affinity.as_ref().map(|(session, ..)| session.route.as_str()),
+            tool_quality_cohort: tool_quality_cohort.as_deref(),
+        };
+        if let Some((parent, lease)) = child_lease {
+            gateway_requests::insert_child_submission(
+                tx, new_request, run, parent, lease, admission_deadline,
+            ).await?
+        } else {
+            gateway_requests::insert_project_submission(
+                tx, new_request, run, crate::middleware::key_network::source(), admission_deadline,
+            ).await?
+        }
+    } else {
+        gateway_requests::insert_request(&mut **tx, new_request).await?
+    };
     if inserted {
         if let Some(turn) = response_turn {
             let runtime = providers.ok_or_else(|| ApiError::Internal("chat execution is unavailable".into()))?;
@@ -1471,7 +1544,6 @@ async fn submit_inner(
                 return Err(ApiError::BudgetExceeded);
             }
         }
-        let principal_budget = super::principal_budgets::admission_limit(tx, access, evidence_scope).await?;
         use gateway_requests::monthly_budget::BudgetCheck;
         match gateway_requests::monthly_budget::within_limits(
             tx,
@@ -1489,7 +1561,12 @@ async fn submit_inner(
             BudgetCheck::ClientExceeded => return Err(ApiError::ClientBudgetExceeded),
             BudgetCheck::PrincipalExceeded => return Err(ApiError::PrincipalBudgetExceeded),
         }
-        super::credential_budgets::enforce(tx, access, reservation.max(estimate) > 0).await?;
+        // The account FOR SHARE lock excludes budget edits. Only skip the
+        // redundant limit lookup for an active uncapped key whose authority
+        // is checked again by the deferred credit trigger before commit.
+        if !uncapped_key || catalog_store.has_rate_feed() || !upload_ids.is_empty() {
+            super::credential_budgets::enforce(tx, access, reservation.max(estimate) > 0).await?;
+        }
         if matches!(quote.funding, Some(super::consumer_funding::Funding::ManagedCredits { .. })) {
             if providers.is_some_and(|runtime| runtime.shared_wallet) {
                 super::craft_wallet::queue(tx, access, &id).await?;
@@ -1503,14 +1580,26 @@ async fn submit_inner(
             }
         }
     }
-    if let Some((binding_digest, upstream_model, payload)) =
-        provider_payload.as_ref().filter(|_| inserted)
-    {
-        let approved_fallback_targets =
-            super::providers::approved_targets(catalog, providers, &quote.input.fallback_offer_ids, quote.input.service_tier)?;
-        gateway_requests::create_provider_run(
-            &mut **tx,
-            NewProviderRun {
+    if inserted {
+        use gateway_requests::submission_limits::{self, RequestCredit};
+        // Keep application-side checks that can change during a credit wait
+        // on the immediate path. The commit check covers a fixed quote's expiry.
+        let deferred_credit = if catalog_store.has_rate_feed() || !upload_ids.is_empty() {
+            None
+        } else if let Some((_, lease)) = workflow_lease {
+            Some(RequestCredit::WorkflowChild(lease))
+        } else if access.project_credential().is_some() {
+            Some(RequestCredit::ProjectKey(crate::middleware::key_network::source()))
+        } else {
+            None
+        };
+        let mut credit_staged = bundle.is_some();
+        if let Some((binding_digest, upstream_model, payload)) =
+            provider_payload.as_ref().filter(|_| !credit_staged)
+        {
+            let approved_fallback_targets =
+                super::providers::approved_targets(catalog, providers, &quote.input.fallback_offer_ids, quote.input.service_tier)?;
+            let run = NewProviderRun {
                 request: &id,
                 binding_digest,
                 upstream_model,
@@ -1518,35 +1607,56 @@ async fn submit_inner(
                 approved_fallback_targets: approved_fallback_targets.as_ref(),
                 chat_session_digest: affinity.as_ref().map(|(session, ..)| session.route.as_str()),
                 tool_quality_cohort: tool_quality_cohort.as_deref(),
-            },
-        )
-        .await?;
-        if let QuoteSelection::Classification(classifier) = &request.selection {
-            classifier.enroll(tx, key.scope, &id).await?;
-        }
-        if let Some(assets) = staged_assets.as_deref() {
-            gateway_requests::workflow_frames::insert(&mut **tx, &id, assets).await?;
-        }
-        if let Some(store) = providers.and_then(|runtime| runtime.content_archive.as_ref()) {
-            if quote.classification.is_none() && (offer.adapter == Adapter::OpenAiCompatibleChat
-                || (offer.adapter == Adapter::ConnectorQueue && store.retain_media))
-            {
-                let retained = archived_input.as_deref().unwrap_or(payload);
-                if retained.len() > super::content_history::MAX_INPUT || (staged_assets.is_some() && archived_input.is_none()) {
-                    return Err(ApiError::BadRequest("input exceeds the configured content retention limit".into()));
+            };
+            let simple_run = staged_assets.is_none()
+                && !matches!(&request.selection, QuoteSelection::Classification(_))
+                && providers.is_none_or(|runtime| runtime.content_archive.is_none());
+            if let Some(RequestCredit::ProjectKey(source)) = deferred_credit.as_ref().filter(|_| simple_run) {
+                gateway_requests::create_provider_run_with_project_credit(
+                    tx, run, key.scope.client_ref, *source, admission_deadline,
+                ).await?;
+                credit_staged = true;
+            } else {
+                gateway_requests::create_provider_run(&mut **tx, run).await?;
+            }
+            if let QuoteSelection::Classification(classifier) = &request.selection {
+                classifier.enroll(tx, key.scope, &id).await?;
+            }
+            if let Some(assets) = staged_assets.as_deref() {
+                gateway_requests::workflow_frames::insert(&mut **tx, &id, assets).await?;
+            }
+            if let Some(store) = providers.and_then(|runtime| runtime.content_archive.as_ref()) {
+                if quote.classification.is_none() && (offer.adapter == Adapter::OpenAiCompatibleChat
+                    || (offer.adapter == Adapter::ConnectorQueue && store.retain_media))
+                {
+                    let retained = archived_input.as_deref().unwrap_or(payload);
+                    if retained.len() > super::content_history::MAX_INPUT || (staged_assets.is_some() && archived_input.is_none()) {
+                        return Err(ApiError::BadRequest("input exceeds the configured content retention limit".into()));
+                    }
+                    gateway_requests::content_history::enroll(tx, &id, store.target(), retained).await?;
                 }
-                gateway_requests::content_history::enroll(tx, &id, store.target(), retained).await?;
             }
         }
-    }
-    if inserted {
-        let retry_after = gateway_requests::submission_limits::consume(tx, key.scope.account).await?;
         // Quote, capacity, and budget checks can take a lease past its deadline.
-        if let Some((run, lease)) = workflow_lease {
-            db_queries::workflows::lock_active_run(&mut **tx, run, lease).await?
-                .ok_or_else(lease_ended)?;
-        }
-        access.lock_submission_authority(tx).await?;
+        let retry_after = if credit_staged {
+            if child_lease.is_some() {
+                access.lock_submission_authority(tx).await?;
+            }
+            0
+        } else if let Some(credit) = deferred_credit {
+            if workflow_lease.is_some() {
+                access.lock_submission_authority(tx).await?;
+            }
+            submission_limits::stage_request_credit(tx, &id, key.scope.client_ref, admission_deadline, credit).await?;
+            0
+        } else if let Some((run, lease)) = workflow_lease {
+            let retry_after = submission_limits::consume_workflow_child(tx, key.scope, run, lease)
+                .await?.ok_or_else(lease_ended)?;
+            access.lock_submission_authority(tx).await?;
+            retry_after
+        } else {
+            access.consume_submission_credit(tx).await?
+        };
         super::operation_assets::confirm_uploads(&mut **tx, evidence_scope, &upload_ids).await?;
         // Admission waits can outlast the quote deadline or the loaded revision.
         if admission_deadline.is_some_and(|deadline| Utc::now() >= deadline)
@@ -1582,6 +1692,91 @@ fn accepted(
         context_compression,
         tool_result_clipping,
     }
+}
+
+#[derive(Serialize)]
+pub(super) struct ReceiptCheck {
+    key_sha256: String,
+    id: Option<GatewayRequestId>,
+    status_url: Option<String>,
+}
+
+// Private scale cell only. Allow more short keys without increasing
+// the maximum header size or the per-key length limit.
+pub(super) const RECEIPT_KEY_LIMIT: usize = 16;
+const RECEIPT_HEADER_BYTES: usize = 8 * 128 + 7;
+
+fn receipt_digests(keys: &str) -> ApiResult<Vec<String>> {
+    let invalid = || ApiError::BadRequest("expected two to sixteen distinct receipt keys".into());
+    if keys.len() > RECEIPT_HEADER_BYTES {
+        return Err(invalid());
+    }
+    let mut digests = Vec::with_capacity(RECEIPT_KEY_LIMIT);
+    for key in keys.split(',') {
+        if digests.len() == RECEIPT_KEY_LIMIT || !valid_idempotency_key(key) {
+            return Err(invalid());
+        }
+        let hash = digest(key);
+        if digests.contains(&hash) {
+            return Err(invalid());
+        }
+        digests.push(hash);
+    }
+    if digests.len() < 2 {
+        return Err(invalid());
+    }
+    Ok(digests)
+}
+
+pub(super) async fn recover_receipt_batch(
+    pool: &db::PgPool,
+    access: &Access,
+    keys: &str,
+) -> ApiResult<(Vec<ReceiptCheck>, DateTime<Utc>)> {
+    if access.project_credential().is_none() {
+        return Err(ApiError::Forbidden("project credential required".into()));
+    }
+    let digests = receipt_digests(keys)?;
+    let scope = access.scope();
+    let capacity = super::read_capacity::LockingRead::Receipt;
+    let (mut found, checked_at) = capacity.within_deadline(async {
+        let mut read = capacity.begin(pool).await?;
+        let transaction = read.transaction();
+        gateway_requests::lock_receipt_keys(&mut **transaction, scope, &access.actor_id, &digests).await?;
+        access.lock_mutation_subject(transaction).await?;
+        access.lock_request_read_authority(transaction).await?;
+        let checked_at = Utc::now();
+        let found = gateway_requests::find_receipt_keys(&mut **transaction, scope, &access.actor_id, &digests).await?;
+        read.finish().await?;
+        Ok((found, checked_at))
+    }).await?;
+    let items = digests.into_iter().map(|key_sha256| {
+        let id = found.iter().position(|(hash, _)| hash == &key_sha256)
+            .map(|i| found.swap_remove(i).1);
+        let status_url = id.as_ref().map(|request| format!("/v1/requests/{request}"));
+        ReceiptCheck { key_sha256, id, status_url }
+    }).collect();
+    if !found.is_empty() {
+        return Err(ApiError::Internal("ambiguous receipt lookup".into()));
+    }
+    Ok((items, checked_at))
+}
+
+#[test]
+fn private_receipt_batch_is_bounded_and_distinct() {
+    let pair = receipt_digests("test-one,test-two").unwrap();
+    assert_eq!(pair, vec![digest("test-one"), digest("test-two")]);
+    let full = ["a", "b", "c", "d", "e", "f", "g", "h"].map(|c| c.repeat(128)).join(",");
+    assert_eq!(receipt_digests(&full).unwrap().len(), 8);
+    for keys in ["", "test-one", "test-one,test-one", "test-one,short", "test-one, test-two",
+        "test-one,test-two,"] {
+        assert!(receipt_digests(keys).is_err());
+    }
+    assert!(receipt_digests(&format!("{full}e")).is_err());
+    let short = (0..RECEIPT_KEY_LIMIT).map(|i| format!("test-key-{i}")).collect::<Vec<_>>().join(",");
+    assert_eq!(receipt_digests(&short).unwrap().len(), RECEIPT_KEY_LIMIT);
+    assert!(receipt_digests(&format!("{short},test-extra")).is_err());
+    assert!(receipt_digests(&format!("{full},test-extra")).is_err());
 }
 
 pub(super) async fn recover_receipt(

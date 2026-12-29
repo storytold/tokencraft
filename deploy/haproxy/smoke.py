@@ -135,6 +135,31 @@ def check_routes(port, replicas, process):
         assert request(port, "GET", "/who", FORWARD)[:2] == (200, b"second 192.0.2.42 https")
 
 
+def check_connection_failure_withdrawal(port, replicas, log_path):
+    first, second = replicas
+    first.ready.set()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if request(port, "GET", "/who", FORWARD)[:2] == (200, b"first 192.0.2.42 https"):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("First replica did not recover")
+
+    second.shutdown()
+    second.server_close()
+    for _ in range(12):
+        status, _, _ = request(port, "GET", "/who", FORWARD)
+        assert status in (200, 503), status
+        if any(f"Server cell_api/{second.name} is DOWN" in line and "Detected 2 consecutive errors" in line
+               for line in log_path.read_text().splitlines()):
+            break
+    else:
+        raise AssertionError("Connection failures did not mark the stopped replica down")
+    for _ in range(12):
+        assert request(port, "GET", "/who", FORWARD)[:2] == (200, b"first 192.0.2.42 https")
+
+
 def check_ip_rate(port):
     headers = {"X-Forwarded-For": "2001:db8::1"}
     burst_started = time.monotonic()
@@ -190,7 +215,8 @@ def main(haproxy, ip_rate_limit=False):
             f"    server {replica.name} 127.0.0.1:{replica.server_port} check" for replica in replicas
         ]
         fixture.write_text("\n".join(config) + "\n")
-        with (directory / "haproxy.log").open("w+") as log:
+        log_path = directory / "haproxy.log"
+        with log_path.open("w+") as log:
             process = subprocess.Popen(
                 [haproxy, "-db", "-f", str(fixture)], env=environment, stdout=log, stderr=log,
             )
@@ -198,6 +224,7 @@ def main(haproxy, ip_rate_limit=False):
                 check_routes(port, replicas, process)
                 if ip_rate_limit:
                     check_ip_rate(port)
+                check_connection_failure_withdrawal(port, replicas, log_path)
             except Exception:
                 log.seek(0)
                 print(log.read())
@@ -210,7 +237,7 @@ def main(haproxy, ip_rate_limit=False):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-        print("Cell ingress readiness, Retry-After, distribution, forwarding headers, SSE, and POST replay checks passed.")
+        print("Cell ingress readiness, connection failure withdrawal, Retry-After, distribution, forwarding headers, SSE, and POST replay checks passed.")
         if ip_rate_limit:
             print("Verified-client IP burst limit and isolated address counters passed.")
 

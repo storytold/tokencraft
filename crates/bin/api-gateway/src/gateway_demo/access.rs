@@ -15,7 +15,7 @@ use ids::{AccountId, ApiKeyId, GatewayPrincipalId, GatewayProjectId, GatewayProj
 use serde::{Deserialize, Serialize};
 
 use super::{
-    read_capacity::{credential_read, scope_read, CredentialRead},
+    read_capacity::{key_statement, scope_read, CredentialRead},
     requests::validate_client_ref,
     write_capacity::WriteKind,
 };
@@ -70,16 +70,28 @@ impl GatewayCaller {
         let key = presented_key(headers)?;
         if let Some(PresentedKey::Project(token)) = key {
             let hash = sha256_hex(token);
-            return credential_read(&state.pool, CredentialRead::ProjectKey, async |connection| {
-                let credential = gateway_projects::find_credential(&mut *connection, &hash)
-                    .await?
+            if let Some(pool) = state.gateway_read_pool.as_ref() {
+                let key = pool.project_scope(hash, key_network::source()).await?
                     .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
-                key_network::require(connection, &credential.account_id).await?;
-                Ok(Self::Project(credential))
+                key_network::require_allowed(key.source_allowed)?;
+                return Ok(Self::Project(key));
+            }
+            return key_statement(None, &state.pool, CredentialRead::ProjectKey, async |connection| {
+                Ok(Self::Project(project_credential_on(connection, &hash).await?))
             }).await;
         }
         Ok(Self::Account(Caller::from_key(key, headers, state).await?))
     }
+}
+
+pub(super) async fn project_credential_on(
+    connection: &mut sqlx::PgConnection, hash: &str,
+) -> ApiResult<CredentialScope> {
+    let key = gateway_projects::find_credential_for_source(connection, hash, key_network::source())
+        .await?
+        .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
+    key_network::require_allowed(key.source_allowed)?;
+    Ok(key)
 }
 
 #[async_trait]
@@ -141,6 +153,11 @@ impl Access {
             can_read_requests: true,
             can_restore_content: false,
         }
+    }
+
+    pub(super) fn represents_workflow(&self, run: &ids::WorkflowRunId) -> bool {
+        matches!(self.authority, Authority::Workflow) && self.actor_id == run.as_str()
+            && self.admitting_key_id.is_none()
     }
 
     pub fn scope(&self) -> RequestScope<'_> {
@@ -217,16 +234,16 @@ impl ReadRecheck<'_> {
         let denied = || ApiError::Forbidden(format!("requires {}", permission.as_str()));
         let client_ref = match presented_key(&self.headers)? {
             Some(PresentedKey::Project(token)) => {
-                let key = gateway_projects::find_credential(&mut *connection, &sha256_hex(token))
-                    .await?
-                    .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
+                let key = gateway_projects::find_credential_for_source(
+                    &mut *connection, &sha256_hex(token), key_network::source(),
+                ).await?.ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
                 if &key.account_id != scope.account || &key.project_id != scope.project {
                     return Err(missing());
                 }
                 if !key.scopes.iter().any(|value| value == permission.as_str()) {
                     return Err(denied());
                 }
-                key_network::require(connection, &key.account_id).await?;
+                key_network::require_allowed(key.source_allowed)?;
                 key.client_ref
             }
             Some(PresentedKey::Account(_)) => return Err(denied()),
@@ -523,4 +540,96 @@ mod tests {
             assert!(matches!(restricted.confirm_read_scope(outside), Err(ApiError::NotFound(_))));
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
+async fn private_receipt_batch_rechecks_scope_after_the_wait() {
+    use db_queries::gateway_requests::{lock_admission_key, AdmissionKey};
+    use super::catalog::digest;
+    use super::requests::recover_receipt_batch;
+    use std::time::Duration;
+
+    let pool = db::test_fixtures::create_test_pool().await;
+    let account = AccountId::generate();
+    let project = GatewayProjectId::generate();
+    let principal = GatewayPrincipalId::generate();
+    let key = GatewayProjectKeyId::generate();
+    let hash = digest(key.as_str());
+    sqlx::query("INSERT INTO accounts (id, placeholder_business_name, status) VALUES ($1, 'checks', 'active')")
+        .bind(account.as_str()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO gateway_projects (id, account_id, name) VALUES ($1, $2, 'checks')")
+        .bind(project.as_str()).bind(account.as_str()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO gateway_service_principals (id, account_id, project_id, name, scopes, client_ref)
+         VALUES ($1, $2, $3, 'checks', ARRAY['requests:read', 'requests:submit'], 'alpha')",
+    ).bind(principal.as_str()).bind(account.as_str()).bind(project.as_str()).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO gateway_project_keys (id, account_id, project_id, principal_id, key_prefix, key_hash, expires_at)
+         VALUES ($1, $2, $3, $4, 'fixture', $5, now() + interval '1 hour')",
+    ).bind(key.as_str()).bind(account.as_str()).bind(project.as_str()).bind(principal.as_str()).bind(&hash)
+        .execute(&pool).await.unwrap();
+    let credential = project_credential_on(&mut *pool.acquire().await.unwrap(), &hash).await.unwrap();
+    let access = Access {
+        account: credential.account_id,
+        project: credential.project_id,
+        actor_id: credential.principal_id.as_str().to_owned(),
+        admitting_key_id: Some(credential.key_id.as_str().to_owned()),
+        client_ref: credential.client_ref,
+        authority: Authority::ProjectKey { key: credential.key_id, principal: credential.principal_id },
+        can_read_requests: true,
+        can_restore_content: false,
+    };
+    let keys = (0..super::requests::RECEIPT_KEY_LIMIT).map(|i| format!("check-key-{i}")).collect::<Vec<_>>();
+    let joined = keys.join(",");
+    let id = ids::GatewayRequestId::generate();
+    let accepted = digest(keys.last().unwrap());
+    sqlx::query(
+        "INSERT INTO gateway_requests (id, account_id, project_id, actor_id, client_ref,
+            idempotency_digest, intent_digest, model, offer_id, provider, quote, adapter, estimated_usd_nanos)
+         VALUES ($1, $2, $3, $4, 'alpha', $5, $5, 'fixture', 'fixture', 'openai', '{}', 'openai_compatible_chat', 0)",
+    ).bind(id.as_str()).bind(account.as_str()).bind(project.as_str()).bind(principal.as_str()).bind(&accepted)
+        .execute(&pool).await.unwrap();
+    sqlx::query("SELECT 1 /* before_individual_checks */").execute(&pool).await.unwrap();
+    for (i, original) in keys.iter().enumerate() {
+        let (single, _) = super::requests::recover_receipt(&pool, &access, original).await.unwrap();
+        assert_eq!(single.map(|r| r.id), (i + 1 == keys.len()).then(|| id.clone()));
+    }
+    sqlx::query("SELECT 1 /* before_grouped_check */").execute(&pool).await.unwrap();
+    let (result, _) = recover_receipt_batch(&pool, &access, &joined).await.unwrap();
+    sqlx::query("SELECT 1 /* after_grouped_check */").execute(&pool).await.unwrap();
+    let items = serde_json::to_value(result).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), keys.len());
+    for (i, original) in keys.iter().enumerate() {
+        assert_eq!(items[i]["key_sha256"], digest(original));
+        assert!(!items.to_string().contains(original));
+        if i + 1 == keys.len() {
+            assert_eq!(items[i]["id"], id.as_str());
+            assert_eq!(items[i]["status_url"], format!("/v1/requests/{id}"));
+        } else {
+            assert!(items[i]["id"].is_null() && items[i]["status_url"].is_null());
+        }
+    }
+    let mut writer = pool.begin().await.unwrap();
+    lock_admission_key(&mut writer, AdmissionKey {
+        scope: access.scope(), actor_id: &access.actor_id, idempotency_digest: &accepted,
+    }).await.unwrap();
+    let (result, ()) = tokio::join!(recover_receipt_batch(&pool, &access, &joined), async {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let waited: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                ).fetch_one(&mut *writer).await.unwrap();
+                if waited {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        sqlx::query("UPDATE gateway_project_keys SET revoked_at = now() WHERE id = $1")
+            .bind(key.as_str()).execute(&mut *writer).await.unwrap();
+        writer.commit().await.unwrap();
+    });
+    assert!(matches!(result, Err(ApiError::Unauthorized(_))));
 }

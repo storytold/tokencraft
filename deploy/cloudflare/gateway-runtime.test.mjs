@@ -7,6 +7,7 @@ const runtime = {
   DATABASE_URL: "postgres://runtime:fictitious@database.example.test/tokencraft?sslmode=verify-full",
   SESSION_SECRET: "fixture-session-secret",
   TOKENCRAFT_DEMO_PAYLOAD_KEY: "fixture-payload-key",
+  TOKENCRAFT_API_STREAM_CONCURRENCY: "96",
   SOURCE_REVISION: "a".repeat(40),
   TOKENCRAFT_GATEWAY_IMAGE: `registry.example.test/gateway@sha256:${"b".repeat(64)}`,
   TOKENCRAFT_PROVIDER_CATALOG: '{"version":1,"offers":[{"id":"fal_flux_schnell"}]}',
@@ -37,6 +38,8 @@ test("changes to shipped runtime inputs select a fresh gateway", async () => {
   }
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_PROVIDER_CATALOG: undefined }), existing);
   assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_ARTCRAFT_INFERENCE: undefined }), existing);
+  assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_PROVIDER_CONCURRENCY: "32" }), existing);
+  assert.notEqual(await gatewayName({ ...runtime, TOKENCRAFT_WORKFLOW_CONCURRENCY: "8" }), existing);
 });
 
 test("inactive provider secrets stay out of the runtime and changing them never restarts it", async () => {

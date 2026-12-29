@@ -227,6 +227,7 @@ async fn verified_sign_in_and_explicit_account_linking() {
   let fixture = Fixture::new().await;
   let pool = db::test_fixtures::create_test_pool().await;
   let app = api_gateway::build_router(api_gateway::state::AppState {
+    gateway_read_pool: None,
     artcraft: Some(Arc::new(
       ArtcraftAuth::new(
         &fixture.issuer,

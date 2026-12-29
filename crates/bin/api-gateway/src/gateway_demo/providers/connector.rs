@@ -161,6 +161,8 @@ struct ConfigBinding {
     #[serde(default)]
     receipt_lookup: bool,
     #[serde(default)]
+    fenced_submissions: bool,
+    #[serde(default)]
     completion_webhooks: bool,
     #[serde(default)]
     drain_only: bool,
@@ -197,6 +199,7 @@ pub(in crate::gateway_demo) struct Connector {
     client: Client,
     authorization: header::HeaderValue,
     receipt_lookup: bool,
+    pub(super) fenced_submissions: bool,
     completion_webhooks: bool,
     drain_only: bool,
     pub(super) tenant_keys: bool,
@@ -508,6 +511,12 @@ enum PollState {
 }
 
 impl Connectors {
+    pub(super) fn pin_rehearsal_binding(&mut self, scope: &super::super::rehearsal::Scope) {
+        if let Some(binding) = self.bindings.get_mut("rehearsal-media") {
+            binding.digest = scope.provider_binding_digest(&binding.digest);
+        }
+    }
+
     pub(super) fn load(catalog: &Catalog) -> anyhow::Result<Self> {
         let offers = catalog
             .offers
@@ -595,6 +604,10 @@ impl Connectors {
             .map(|entry| entry.digest.as_str())
     }
 
+    pub(super) fn fenced_digests(&self) -> impl Iterator<Item = &str> {
+        self.bindings.values().filter(|entry| entry.fenced_submissions).map(|entry| entry.digest.as_str())
+    }
+
     pub(super) fn active_digests(&self) -> impl Iterator<Item = &str> {
         self.bindings
             .values()
@@ -663,10 +676,13 @@ impl ConfigBinding {
             "image reranking requires a managed connector binding with receipt lookup");
         ensure!(!self.tenant_keys || !self.billing_evidence.enabled(),
             "managed billing evidence requires a managed connector binding");
+        ensure!(!self.fenced_submissions || (self.receipt_lookup && !self.tenant_keys && !self.completion_webhooks),
+            "fenced submissions require a managed connector with receipt lookup and polling");
+        let fence = if self.fenced_submissions { "/submit-fence-v1" } else { "" };
         let inline = if self.billing_evidence.inline { "/billing-inline-v1" } else { "" };
         let lookup = if self.billing_evidence.lookup { "/billing-lookup-v1" } else { "" };
         let digest = digest(format!(
-            "connector_queue/{VERSION}/{}/{}/{}{completion}{credential}{frame}{edit}{previews}{compressed}{gif}{video_seed}{rerank_images}{inline}{lookup}",
+            "connector_queue/{VERSION}/{}/{}/{}{completion}{credential}{frame}{edit}{previews}{compressed}{gif}{video_seed}{rerank_images}{inline}{lookup}{fence}",
             self.name, self.revision, origin
         ));
         Ok(Connector {
@@ -675,6 +691,7 @@ impl ConfigBinding {
             client,
             authorization,
             receipt_lookup: self.receipt_lookup || self.completion_webhooks,
+            fenced_submissions: self.fenced_submissions,
             completion_webhooks: self.completion_webhooks,
             drain_only: self.drain_only,
             tenant_keys: self.tenant_keys,
@@ -781,7 +798,7 @@ impl Connector {
 
     pub(super) async fn submit(
         &self, run: &ClaimedProviderRun, input: MediaInput, tokens: &CompletionTokens,
-        key: Option<&header::HeaderValue>,
+        key: Option<&header::HeaderValue>, attempt: Option<i16>,
     ) -> Submission {
         let request_id = run.request_id.as_str();
         let mut request = attach_provider_trace(
@@ -791,6 +808,9 @@ impl Connector {
         if run.provider_batch_max_estimate_usd_nanos.is_some() {
             // The connector uploads one JSONL input file before creating the supplier job.
             request = request.timeout(Duration::from_secs(10));
+        }
+        if let Some(attempt) = attempt {
+            request = request.header("x-tokencraft-connector-attempt", attempt.to_string());
         }
         let request = request
         .header("idempotency-key", request_id)
@@ -837,6 +857,26 @@ impl Connector {
 
     pub(super) async fn lookup(&self, request_id: &str, trace_id: Option<&str>) -> Result<String, ReadError> {
         Ok(self.lookup_receipt(request_id, trace_id, false).await?.handle)
+    }
+
+    pub(super) async fn fence_unaccepted(
+        &self, lookup: &db_queries::gateway_requests::connector_recovery::Lookup,
+    ) -> Result<bool, ReadError> {
+        let attempt = lookup.attempt.to_string();
+        let endpoint = self.endpoint(&["v1", "jobs", "by-request", &lookup.request_id,
+            "attempts", &attempt, "close-if-unaccepted"]);
+        let request = attach_provider_trace(
+            self.authorize(self.client.post(endpoint), None), lookup.trace_id.as_deref(),
+        );
+        let response = request.send().await.map_err(|_| ReadError::Unavailable)?;
+        if let Some(delay) = overload_delay(&response) {
+            return Err(ReadError::RetryAfter(delay));
+        }
+        Ok(response.status() == StatusCode::NO_CONTENT
+            && response.headers().get("x-tokencraft-connector-request")
+                .is_some_and(|header| header.as_bytes() == lookup.request_id.as_bytes())
+            && response.headers().get("x-tokencraft-connector-attempt")
+                .is_some_and(|header| header.as_bytes() == attempt.as_bytes()))
     }
 
     pub(in crate::gateway_demo) async fn billing_receipt(

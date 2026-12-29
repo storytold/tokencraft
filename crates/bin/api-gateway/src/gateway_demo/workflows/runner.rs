@@ -31,6 +31,16 @@ pub(super) struct Runtime {
     pub catalog: Arc<CatalogStore>,
     pub providers: Option<Arc<ProviderRuntime>>,
     pub readiness: Arc<super::super::readiness::Readiness>,
+    pub rehearsal: Option<Arc<super::super::rehearsal::Scope>>,
+}
+
+impl Runtime {
+    pub(super) fn worker_scope(&self) -> Option<db::WorkerScope<'_>> {
+        self.rehearsal.as_deref().map(|scope| db::WorkerScope {
+            account: &scope.account_id,
+            project: &scope.project_id,
+        })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -110,23 +120,27 @@ pub(super) fn scope(row: &db::Run) -> RequestScope<'_> {
     }
 }
 
-pub(super) async fn advance(runtime: &Runtime, row: db::Run) -> ApiResult<()> {
-    let mut state = State::read(&runtime.security, &row)?.ok_or_else(unavailable)?;
+pub(super) async fn advance(runtime: &Runtime, row: &mut db::Run, continued: Option<State>) -> ApiResult<Option<State>> {
+    let can_continue = continued.is_none();
+    let mut state = match continued {
+        Some(state) => state,
+        None => State::read(&runtime.security, row)?.ok_or_else(unavailable)?,
+    };
     if let Some(reuse) = &mut state.reuse {
         if let Some((node, output)) = reuse.pending.pop_first() {
             // Finish all reuse checks before starting any new tool or paid request.
-            let artifact = match reuse::materialize(runtime, &row, &reuse.source_run_id, &node, &output).await {
+            let artifact = match reuse::materialize(runtime, row, &reuse.source_run_id, &node, &output).await {
                 Ok(artifact) => artifact,
                 Err(ApiError::NotFound(_)) => {
-                    return fail(runtime, &row, state, &node, "reused_output_unavailable").await;
+                    return fail(runtime, row, state, &node, "reused_output_unavailable").await;
                 }
                 Err(error) => return Err(error),
             };
             reuse.completed.insert(node.clone());
             state.outputs.insert(node.clone(), output);
             return match artifact {
-                Some(artifact) => checkpoint_artifact(runtime, &row, state, &node, artifact).await,
-                None => checkpoint(runtime, &row, state, "running", 0).await,
+                Some(artifact) => checkpoint_artifact(runtime, row, state, &node, artifact).await,
+                None => checkpoint(runtime, row, state, "running", 0).await,
             };
         }
     }
@@ -144,98 +158,105 @@ pub(super) async fn advance(runtime: &Runtime, row: db::Run) -> ApiResult<()> {
         .find(|node| !state.outputs.contains_key(&node.id) && !state.skipped.contains(&node.id))
     else {
         state.inputs.clear();
-        return checkpoint(runtime, &row, state, "succeeded", 0).await;
+        return checkpoint(runtime, row, state, "succeeded", 0).await;
     };
 
     let select_template = node.kind == Kind::Select
         && node.settings.values().any(|binding| matches!(binding, Binding::Template { .. }));
     if node.kind == Kind::Condition || select_template {
         let hydrated = async {
-            web_retrieval::hydrate_inputs(runtime, &row, node, &mut state).await?;
-            decision::hydrate_inputs(runtime, &row, node, &mut state).await?;
-            rerank::hydrate_inputs(runtime, &row, &plan.nodes, node, &mut state).await
+            web_retrieval::hydrate_inputs(runtime, row, node, &mut state).await?;
+            decision::hydrate_inputs(runtime, row, node, &mut state).await?;
+            rerank::hydrate_inputs(runtime, row, &plan.nodes, node, &mut state).await
         }.await;
         match hydrated {
             Ok(()) => {},
-            Err(ApiError::ResultReadBusy) => return checkpoint(runtime, &row, state, "running", 2).await,
+            Err(ApiError::ResultReadBusy) => return checkpoint(runtime, row, state, "running", 2).await,
             Err(error) => return Err(error),
         }
     }
     match logic::action(node, &state.inputs, &state.outputs, &state.skipped) {
         Ok(logic::Action::Skip) => {
             state.skipped.insert(node.id.clone());
-            return checkpoint(runtime, &row, state, "running", 0).await;
+            return checkpoint_progress(runtime, row, state, &plan.nodes, false).await;
         }
         Ok(logic::Action::Save(output)) => {
             state.outputs.insert(node.id.clone(), output);
-            return checkpoint(runtime, &row, state, "running", 0).await;
+            return checkpoint_progress(runtime, row, state, &plan.nodes, false).await;
         }
         Ok(logic::Action::Dispatch) => {}
-        Err(_) => return fail(runtime, &row, state, &node.id, "logic_input_unavailable").await,
+        Err(_) => return fail(runtime, row, state, &node.id, "logic_input_unavailable").await,
     }
 
     if node.kind == Kind::Approval {
         let Some(approved) = db::review_value(&runtime.pool, &row.id, &node.id).await? else {
             db::park_review(&runtime.pool, &row.id, row.lease, &node.id).await?;
-            return Ok(());
+            return Ok(None);
         };
         state.outputs.insert(node.id.clone(), Output::Boolean { value: approved });
-        return checkpoint(runtime, &row, state, "running", 0).await;
+        return checkpoint_progress(runtime, row, state, &plan.nodes, false).await;
     }
 
     if node.kind == Kind::DateTime {
         let clock = super::date_time::Clock::from_node(node).map_err(|_| unavailable())?;
         state.outputs.insert(node.id.clone(), clock.output(row.created_at));
-        return checkpoint(runtime, &row, state, "running", 0).await;
+        return checkpoint_progress(runtime, row, state, &plan.nodes, false).await;
     }
 
     if node.kind == Kind::Tool {
-        return match tool_execution::advance(runtime, &row, node, &mut state).await {
+        return match tool_execution::advance(runtime, row, node, &mut state).await {
             Ok(Some(artifact)) => {
-                checkpoint_artifact(runtime, &row, state, &node.id, artifact).await
+                checkpoint_artifact(runtime, row, state, &node.id, artifact).await
             }
-            Ok(None) => checkpoint(runtime, &row, state, "running", 1).await,
+            Ok(None) => checkpoint(runtime, row, state, "running", 1).await,
             Err(ApiError::ServiceUnavailable(_) | ApiError::ArtifactDownloadCapacity | ApiError::InputAssetCapacity
                 | ApiError::DatabaseBusy) => {
                 if let Some(step) = state.tools.get_mut(&node.id) {
                     step.status = "reconciling".into();
                 }
-                checkpoint(runtime, &row, state, "reconciling", 3).await
+                checkpoint(runtime, row, state, "reconciling", 3).await
             }
-            Err(ApiError::Conflict(_)) => Ok(()),
-            Err(error @ (ApiError::DatabaseWait(_) | ApiError::Internal(_))) => Err(error),
-            Err(_) => fail(runtime, &row, state, &node.id, "tool_step_failed").await,
+            Err(ApiError::Conflict(_)) => Ok(None),
+            Err(error @ (ApiError::DatabaseWait(_) | ApiError::DatabaseUnavailable | ApiError::Internal(_))) => Err(error),
+            Err(_) => fail(runtime, row, state, &node.id, "tool_step_failed").await,
         };
     }
 
     if let Some(step) = state.steps.last_mut().filter(|step| step.node == node.id) {
-        let child = requests::get(&runtime.pool, scope(&row), &step.request).await?;
-        match child.status {
+        let (status, mock) = db_queries::gateway_requests::workflow_child_progress(
+            &runtime.pool, scope(row), &row.id, &step.request,
+        ).await?.ok_or_else(|| ApiError::NotFound("request not found".into()))?;
+        match status {
             RequestStatus::Queued | RequestStatus::Running => {
-                return checkpoint(runtime, &row, state, "running", 2).await;
+                let request = step.request.clone();
+                return save_checkpoint(runtime, row, state, "running", 2, Some(&request)).await;
             }
             RequestStatus::AwaitingReconciliation => {
                 step.status = "reconciling".into();
-                return checkpoint(runtime, &row, state, "reconciling", 5).await;
+                return checkpoint(runtime, row, state, "reconciling", 5).await;
             }
             RequestStatus::Failed | RequestStatus::Canceled => {
                 step.status = "failed".into();
-                return fail(runtime, &row, state, &node.id, "model_request_failed").await;
+                return fail(runtime, row, state, &node.id, "model_request_failed").await;
             }
             RequestStatus::Succeeded => {
-                let result =
-                    child_output(runtime, &row, node, &step.request, child.fixture_output()).await;
+                let fixture = if mock {
+                    requests::get(&runtime.pool, scope(row), &step.request).await?.fixture_output()
+                } else {
+                    false
+                };
+                let result = child_output(runtime, row, node, &step.request, fixture).await;
                 match result {
                     Ok(output) => {
                         step.status = "succeeded".into();
                         state.outputs.insert(node.id.clone(), output);
-                        return checkpoint(runtime, &row, state, "running", 0).await;
+                        return checkpoint_progress(runtime, row, state, &plan.nodes, can_continue).await;
                     }
                     Err(ApiError::NotFound(_)) => {
-                        return fail(runtime, &row, state, &node.id, "model_output_unavailable").await
+                        return fail(runtime, row, state, &node.id, "model_output_unavailable").await
                     }
                     Err(ApiError::ResultReadBusy) => {
-                        return checkpoint(runtime, &row, state, "running", 2).await
+                        return checkpoint(runtime, row, state, "running", 2).await
                     }
                     Err(error) => return Err(error),
                 }
@@ -243,34 +264,41 @@ pub(super) async fn advance(runtime: &Runtime, row: db::Run) -> ApiResult<()> {
         }
     }
 
-    match submit(runtime, &row, &plan.nodes, node, &mut state).await {
+    match submit(runtime, row, &plan.nodes, node, &mut state).await {
         Ok(request) => {
             state.steps.push(Step {
                 node: node.id.clone(),
-                request,
+                request: request.clone(),
                 status: "running".into(),
             });
-            checkpoint(runtime, &row, state, "running", 1).await
+            save_checkpoint(runtime, row, state, "running", 1, Some(&request)).await
         }
         Err(ApiError::ActiveRequestLimit { .. } | ApiError::ServiceUnavailable(_) | ApiError::QuoteStale
             | ApiError::ImageCapacity | ApiError::ArtifactDownloadCapacity | ApiError::InputAssetCapacity
-            | ApiError::ResultReadBusy | ApiError::DatabaseBusy) => {
-            checkpoint(runtime, &row, state, "queued", 3).await
+            | ApiError::ReceiptRecoveryBusy | ApiError::ResultReadBusy | ApiError::DatabaseBusy) => {
+            checkpoint(runtime, row, state, "queued", 3).await
         }
         Err(ApiError::SubmissionRateLimit(seconds)) => {
-            checkpoint(runtime, &row, state, "queued", seconds.clamp(1, 60) as i32).await
+            checkpoint(runtime, row, state, "queued", seconds.clamp(1, 60) as i32).await
         }
         Err(ApiError::BudgetExceeded) => {
-            fail(runtime, &row, state, &node.id, "project_budget_exceeded").await
+            fail(runtime, row, state, &node.id, "project_budget_exceeded").await
         }
         Err(ApiError::ScopeBudgetExceeded) => {
-            fail(runtime, &row, state, &node.id, "scope_budget_exceeded").await
+            fail(runtime, row, state, &node.id, "scope_budget_exceeded").await
         }
         Err(ApiError::ClientBudgetExceeded) => {
-            fail(runtime, &row, state, &node.id, "client_budget_exceeded").await
+            fail(runtime, row, state, &node.id, "client_budget_exceeded").await
         }
-        Err(error @ (ApiError::DatabaseWait(_) | ApiError::Internal(_))) => Err(error),
-        Err(_) => {
+        Err(error @ (ApiError::DatabaseWait(_) | ApiError::DatabaseUnavailable | ApiError::Internal(_))) => Err(error),
+        Err(error) => {
+            tracing::warn!(
+                workflow_run_id = %row.id,
+                lease = row.lease,
+                error_code = error.code(),
+                admission_rejection = ?error.admission_rejection(),
+                "workflow child admission rejected"
+            );
             fail(
                 runtime,
                 &row,
@@ -289,7 +317,7 @@ async fn fail(
     mut state: State,
     node: &str,
     error: &'static str,
-) -> ApiResult<()> {
+) -> ApiResult<Option<State>> {
     state.error = Some(error.into());
     state.failed_node = Some(node.to_owned());
     if let Some(step) = state.tools.get_mut(node) {
@@ -306,7 +334,42 @@ async fn checkpoint(
     state: State,
     status: &str,
     delay_seconds: i32,
-) -> ApiResult<()> {
+) -> ApiResult<Option<State>> {
+    save_checkpoint(runtime, row, state, status, delay_seconds, None).await
+}
+
+async fn checkpoint_progress(
+    runtime: &Runtime, row: &mut db::Run, mut state: State, nodes: &[&Node], can_continue: bool,
+) -> ApiResult<Option<State>> {
+    let complete = nodes.iter().all(|node| state.outputs.contains_key(&node.id) || state.skipped.contains(&node.id));
+    if complete {
+        state.inputs.clear();
+        return checkpoint(runtime, row, state, "succeeded", 0).await;
+    }
+    if can_continue && runtime.readiness.accepts_work() {
+        let content = state.seal(&runtime.security, &row.id)?;
+        let revision = db::checkpoint_run_continuation(
+            &runtime.pool, &row.id, row.lease, row.revision, &content,
+        ).await?;
+        if let Some(revision) = revision {
+            row.revision = revision;
+            row.status = "running".into();
+            row.content = Some(content);
+            return Ok(Some(state));
+        }
+        return Ok(None);
+    }
+    checkpoint(runtime, row, state, "running", 0).await
+}
+
+async fn save_checkpoint(
+    runtime: &Runtime,
+    row: &db::Run,
+    state: State,
+    status: &str,
+    delay_seconds: i32,
+    waiting_request: Option<&GatewayRequestId>,
+) -> ApiResult<Option<State>> {
     let content = state.seal(&runtime.security, &row.id)?;
     db::checkpoint_run(
         &runtime.pool,
@@ -316,27 +379,28 @@ async fn checkpoint(
             status,
             content: &content,
             delay_seconds,
+            waiting_request,
         },
     )
     .await?;
-    Ok(())
+    Ok(None)
 }
 
 async fn checkpoint_artifact(
     runtime: &Runtime, row: &db::Run, state: State, node: &str, artifact: db::ToolArtifact,
-) -> ApiResult<()> {
+) -> ApiResult<Option<State>> {
     let content = state.seal(&runtime.security, &row.id)?;
     let mut tx = runtime.pool.begin().await?;
     if db::lock_active_run(&mut *tx, &row.id, row.lease).await?.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     db::insert_tool_artifact(&mut *tx, &row.id, node, &artifact).await?;
     if db::checkpoint_run(&mut *tx, db::Checkpoint {
-        id: &row.id, lease: row.lease, status: "running", content: &content, delay_seconds: 0,
+        id: &row.id, lease: row.lease, status: "running", content: &content, delay_seconds: 0, waiting_request: None,
     }).await? {
         tx.commit().await?;
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn child_output(
@@ -471,19 +535,26 @@ async fn submit(
         }, admission).await?;
         return Ok(accepted.id);
     }
-    let policies = Policies::load(&runtime.pool, scope).await?;
-    let mut matching = planner::available_offers(&catalog, Some((&policies, scope))).filter(|offer| {
+    let matches_node = |offer: &super::super::catalog::Offer| {
         public_model_id(&offer.model) == node.model && planner::offer_kind(offer) == Some(node.kind)
             && planner::media_roles_supported(offer, &roles)
             && progress.cell_processing_regions.as_ref().is_none_or(|regions|
                 super::super::data_handling::processing_within(regions, offer.data_handling.as_ref()))
-    });
-    let candidate = matching.next();
-    let pin = candidate
-        .filter(|offer| {
-            !workflow_chat && offer.adapter == Adapter::Mock && matching.all(|offer| offer.adapter == Adapter::Mock)
-        })
-        .map(|offer| offer.id.clone());
+    };
+    // Only the fixture selection uses this preliminary policy read. Real
+    // offers are selected by admission under the current routing policy.
+    let pin = if !workflow_chat && catalog.offers.iter().any(|offer| {
+        offer.adapter == Adapter::Mock && matches_node(offer)
+    }) {
+        let policies = Policies::load(&runtime.pool, scope).await?;
+        let mut matching = planner::available_offers(&catalog, Some((&policies, scope)))
+            .filter(|offer| matches_node(offer));
+        matching.next()
+            .filter(|offer| offer.adapter == Adapter::Mock && matching.all(|offer| offer.adapter == Adapter::Mock))
+            .map(|offer| offer.id.clone())
+    } else {
+        None
+    };
     let fixture = pin.is_some();
     let pin = if exact_web || node.kind == Kind::Rerank { node.pinned_offer_id.clone() } else { pin };
     let prompt = if exact_web || matches!(node.kind, Kind::Transcription | Kind::Rerank) {

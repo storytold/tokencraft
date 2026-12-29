@@ -30,7 +30,14 @@ pub(super) async fn begin<G: Send + 'static>(
     statement: &'static str,
     guard: G,
 ) -> sqlx::Result<(Started, G)> {
-    let connection = pool.acquire().await?;
+    begin_on(pool.acquire().await?, statement, guard).await
+}
+
+pub(super) async fn begin_on<G: Send + 'static>(
+    connection: sqlx::pool::PoolConnection<Postgres>,
+    statement: &'static str,
+    guard: G,
+) -> sqlx::Result<(Started, G)> {
     let mut pending = PendingBegin {
         transaction: Some(Transaction::begin(
             connection,

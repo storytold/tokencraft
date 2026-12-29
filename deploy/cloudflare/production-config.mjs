@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gatewayRoutes, releaseManifestRoute } from "./production-routes.mjs";
+import { cellReplicaConfig } from "./gateway-replicas.mjs";
 import { stagesStripeCheckout } from "./gateway-runtime.mjs";
 import { compareRelease } from "./production-release.mjs";
 
@@ -80,19 +81,44 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
 
   const providerPilot = env.TOKENCRAFT_PROVIDER_PILOT === "true";
   const artcraft = env.TOKENCRAFT_ARTCRAFT_INFERENCE === "true";
+  const rehearsal = env.TOKENCRAFT_REHEARSAL_SCOPE;
+  const databaseConnections = env.TOKENCRAFT_API_DATABASE_CONNECTIONS;
+  const streamConcurrency = env.TOKENCRAFT_API_STREAM_CONCURRENCY;
+  const providerConcurrency = env.TOKENCRAFT_PROVIDER_CONCURRENCY;
+  const workflowConcurrency = env.TOKENCRAFT_WORKFLOW_CONCURRENCY;
+  const replicas = cellReplicaConfig(env);
+  if (databaseConnections && !/^(1[0-9]|2[0-4])$/.test(databaseConnections)) {
+    throw new Error("TOKENCRAFT_API_DATABASE_CONNECTIONS must be an integer from 10 through 24");
+  }
+  if (streamConcurrency && (!/^[0-9]+$/.test(streamConcurrency)
+    || Number(streamConcurrency) < 64 || Number(streamConcurrency) > 128)) {
+    throw new Error("TOKENCRAFT_API_STREAM_CONCURRENCY must be an integer from 64 through 128");
+  }
+  if (providerConcurrency && !/^(?:[4-9]|[12][0-9]|3[0-2])$/.test(providerConcurrency)) {
+    throw new Error("TOKENCRAFT_PROVIDER_CONCURRENCY must be an integer from 4 through 32");
+  }
+  if (workflowConcurrency && !/^(?:[1-9]|1[0-6])$/.test(workflowConcurrency)) {
+    throw new Error("TOKENCRAFT_WORKFLOW_CONCURRENCY must be an integer from 1 through 16");
+  }
   const connectors = providerPilot || artcraft;
   const stripe = stagesStripeCheckout(env.TOKENCRAFT_STRIPE_CHECKOUT);
   const walletServiceId = env.TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID || undefined;
   if (walletServiceId && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(walletServiceId)) {
     throw new Error("Set the Craft Wallet VPC service ID to the private service UUID");
   }
-  if (staging && (connectors || stripe || walletServiceId || env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN ||
+  if (staging && (connectors || rehearsal || stripe || walletServiceId || env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN ||
       env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS === "false")) {
     throw new Error("Disable live provider, billing, Storage Craft, BYOK, and Workflows integrations for auth staging");
   }
-  const busyGateway = connectors || stripe;
+  const busyGateway = connectors || rehearsal || stripe;
   const workersDev = !staging || consoleOrigin.hostname.endsWith(".workers.dev");
   const disableByokAndWorkflows = env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS !== "false";
+  if (replicas?.workflows && (staging || (disableByokAndWorkflows && !rehearsal))) {
+    throw new Error("Dedicated workflow replicas require Workflows enabled in the cell or scoped to a rehearsal");
+  }
+  if (rehearsal && !disableByokAndWorkflows) {
+    throw new Error("Rehearsal requires global BYOK and Workflows to remain disabled");
+  }
   const catalog = providerPilot
     ? JSON.stringify(JSON.parse(readFileSync(new URL("provider-pilot.json", import.meta.url), "utf8")))
     : undefined;
@@ -124,6 +150,18 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
       TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID: identityService,
       TOKENCRAFT_ARTCRAFT_PORTAL_URL: portal?.href,
       TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: disableByokAndWorkflows ? "true" : undefined,
+      ...(rehearsal && { TOKENCRAFT_REHEARSAL_SCOPE: rehearsal }),
+      ...(databaseConnections && { TOKENCRAFT_API_DATABASE_CONNECTIONS: databaseConnections }),
+      ...(streamConcurrency && { TOKENCRAFT_API_STREAM_CONCURRENCY: streamConcurrency }),
+      ...(providerConcurrency && { TOKENCRAFT_PROVIDER_CONCURRENCY: providerConcurrency }),
+      ...(workflowConcurrency && { TOKENCRAFT_WORKFLOW_CONCURRENCY: workflowConcurrency }),
+      ...(replicas && {
+        TOKENCRAFT_CELL_API_REPLICAS: String(replicas.apis),
+        TOKENCRAFT_CELL_WORKER_REPLICAS: String(replicas.workers),
+        ...(replicas.workflows && { TOKENCRAFT_CELL_WORKFLOW_REPLICAS: String(replicas.workflows) }),
+        TOKENCRAFT_CELL_CONNECTION_BUDGET: String(replicas.writerBudget),
+        TOKENCRAFT_WORKER_DATABASE_CONNECTIONS: String(replicas.workerPool),
+      }),
       TOKENCRAFT_MCP_CLIENTS: JSON.stringify(mcpClients),
       TOKENCRAFT_STORAGE_CRAFT_ORIGIN: env.TOKENCRAFT_STORAGE_CRAFT_ORIGIN || undefined,
       TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID: walletServiceId ?? "",
@@ -132,8 +170,8 @@ export function renderHostedConfig({ image, revision, gatewayRevision = revision
       { binding: "TOKENCRAFT_CRAFT_IDENTITY_SERVICE", service_id: identityService },
       ...(walletServiceId ? [{ binding: "CRAFT_WALLET", service_id: walletServiceId }] : []),
     ],
-    triggers: { crons: busyGateway ? ["* * * * *"] : [] },
-    ...((busyGateway || staging) && { observability: { enabled: true, logs: { invocation_logs: false } } }),
+    triggers: { crons: busyGateway || replicas ? ["* * * * *"] : [] },
+    ...((busyGateway || staging || replicas) && { observability: { enabled: true, logs: { invocation_logs: false } } }),
     assets: {
       directory: fileURLToPath(assets),
       binding: "ASSETS",

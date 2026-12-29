@@ -104,6 +104,18 @@ pub(super) fn document(graph: &Graph, endpoint: &str, version: i32) -> Value {
                     "503":retry_response("The cell is pausing admissions or the admission database is busy. Retry with the same idempotency key."),
                     "default":gateway_error}
             }},
+            (format!("{endpoint}/runs/receipt")):{"get":{
+                "operationId":"recoverWorkflowReceipt", "x-workflow-required-scope":"runs:read",
+                "description":"Look up this application's published run by its original key without starting a run. A checked absence applies only at the reported time.",
+                "parameters":[{"in":"header","name":"Idempotency-Key","required":true,"schema":{"type":"string","minLength":8,"maxLength":128}}],
+                "responses":{
+                    "200":replay,
+                    "404":{"description":"The scope or receipt is unavailable. Only an authorized negative lookup includes the check time.",
+                        "headers":{"TokenCraft-Receipt-Checked-At":{"schema":{"type":"string","format":"date-time"}}}},
+                    "503":retry_response("Receipt reads are busy. Retry the lookup."),
+                    "default":gateway_error
+                }
+            }},
             (&run):{
                 "parameters":[run_id],
                 "get":{
@@ -338,6 +350,16 @@ mod tests {
         })).unwrap();
         let doc = document(&graph, ENDPOINT, 2);
         let paths = &doc["paths"];
+        let recovery = &paths[format!("{ENDPOINT}/runs/receipt")];
+        assert!(recovery.get("post").is_none());
+        let get = &recovery["get"];
+        assert_eq!(get["x-workflow-required-scope"], "runs:read");
+        assert_eq!(get["parameters"][0]["name"], "Idempotency-Key");
+        assert_eq!(get["parameters"][0]["required"], true);
+        assert_eq!(get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/WorkflowReceipt");
+        assert!(get["responses"].get("202").is_none());
+        assert!(get["responses"]["404"]["headers"]["TokenCraft-Receipt-Checked-At"].is_object());
         let uploads = &paths[format!("{ENDPOINT}/uploads")]["post"];
         let content = uploads["requestBody"]["content"].as_object().unwrap();
         assert_eq!(content.keys().map(String::as_str).collect::<Vec<_>>(),

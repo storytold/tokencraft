@@ -115,6 +115,28 @@ pub(super) async fn recover(
     Ok(())
 }
 
+pub(super) async fn recover_fenced(
+    pool: &db::PgPool, runtime: &ProviderRuntime, lookup: &db_queries::gateway_requests::connector_recovery::Lookup,
+) -> sqlx::Result<()> {
+    use db_queries::gateway_requests::{connector_recovery, queued_runs};
+    let Some(connector) = runtime.connectors.by_digest(&lookup.binding_digest).filter(|entry| entry.fenced_submissions)
+        else { return Ok(()) };
+    let request = &lookup.request_id;
+    let delay = match connector.lookup(request, lookup.trace_id.as_deref()).await {
+        Ok(handle) => match queued_runs::acknowledge_queue(pool, request, lookup.lease, &handle, "connector_queue").await {
+            Err(error) if queued_runs::is_handle_conflict(&error) => 500,
+            result => return result,
+        },
+        Err(ReadError::RetryAfter(delay)) => delay,
+        Err(ReadError::Unavailable) => match connector.fence_unaccepted(lookup).await {
+            Ok(true) => return connector_recovery::close_unaccepted(pool, lookup).await,
+            Err(ReadError::RetryAfter(delay)) => delay,
+            Ok(false) | Err(ReadError::Unavailable) => 500,
+        },
+    };
+    connector_recovery::defer(pool, request, lookup.lease, delay).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::CompletionTokens;

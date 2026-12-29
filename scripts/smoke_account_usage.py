@@ -361,7 +361,8 @@ def verify_history_capacity(port, directory, settings, owner, scope):
     query = "?" + urlencode(scope)
     requests = "/v1/requests" + query
     models = "/v1/model-requests" + query
-    usage = "/v1/usage" + query
+    # Use explicit pages so the two reports occupy independent report slots.
+    usage = "/v1/usage" + query + "&limit=50"
     projects = "/v1/projects?" + urlencode({"account_id": scope["account_id"]})
     expected, _ = call(port, requests, 200, headers=owner)
     assert expected["requests"]
@@ -532,9 +533,17 @@ def verify_usage_pages(port, directory, settings):
         )
         SELECT 'usage_day_fixture_' || n, :'account', :'project', 'usage_day_fixture',
                lpad(to_hex(n), 64, '0'), repeat('0', 64), 'day-client',
-               'runtime_image', 'fixture', 'self_hosted', '{}', 'connector_queue', 100, day, day, day
+               'runtime_image', 'fixture', 'self_hosted', '{}',
+               CASE WHEN n = 0 THEN 'openai_compatible_chat' ELSE 'connector_queue' END, 100, day, day, day
         FROM generate_series(0, 92) n
-        CROSS JOIN LATERAL (SELECT '2020-01-01T00:00:00Z'::timestamptz + least(n, 91) * interval '24 hours' AS day) t
+        CROSS JOIN LATERAL (SELECT '2020-01-01T00:00:00Z'::timestamptz + least(n, 91) * interval '24 hours' AS day) t;
+        INSERT INTO gateway_usage_observations (
+            account_id, request_id, attempt_number, source, output_count, reported_at,
+            input_tokens, cached_input_tokens, cache_write_input_tokens
+        )
+        SELECT account_id, id, attempt, 'local_chat_report', 0, succeeded_at, 10, cache_read, cache_write
+        FROM gateway_requests CROSS JOIN (VALUES (1, 0, NULL), (2, 3, 0)) usage(attempt, cache_read, cache_write)
+        WHERE id = 'usage_day_fixture_0'
     """, account=account, project=project)
     window = {"from": "2020-01-01", "to": "2020-04-02", "group_by": "day", "client_ref": "day-client"}
     full = page(limit=92, **window)
@@ -545,8 +554,66 @@ def verify_usage_pages(port, directory, settings):
     assert full["groups"] == first_day_page["groups"] + remaining_days["groups"]
     assert full["totals"]["requests"] == sum(row["requests"] for row in full["groups"]) == 93
     assert full["totals"]["estimated_usd_nanos"] == "9300"
+    prompt_cache = {"requests": 1, "cached_input_tokens": 3, "cache_write_input_tokens": 0}
+    assert full["totals"]["prompt_cache"] == full["groups"][0]["prompt_cache"] == prompt_cache
+    assert full["totals"]["provider_input_tokens"] == 20
     assert all(row["requests"] == 1 for row in full["groups"][:-1]) and full["groups"][-1]["requests"] == 2
     print("PASS Usage limit bounds, unattributed continuation and complete 92-day totals")
+
+
+def verify_usage_bucket_warmup(port, directory, settings):
+    owner, account, project = provision(port)
+    sql, _, _ = project_fixture_database(directory, settings)
+    sql("""
+        INSERT INTO gateway_requests (
+            id, account_id, project_id, actor_id, idempotency_digest, intent_digest, client_ref, model, offer_id,
+            provider, quote, adapter, mock_latency_ms, estimated_usd_nanos, created_at, dispatched_at, succeeded_at
+        )
+        SELECT 'usage_bucket_fixture_' || n, :'account', :'project', 'usage_bucket_fixture',
+               lpad(to_hex(n), 64, '0'), repeat('0', 64), CASE WHEN n = 1 THEN 'usage-bucket-client' END,
+               'fixture', 'fixture', 'self_hosted', '{}',
+               CASE WHEN n = 1 THEN 'openai_compatible_chat' ELSE 'mock' END,
+               CASE WHEN n <> 1 THEN 100 END, 10, at, at, at + interval '12.5 milliseconds'
+        FROM generate_series(1, 8192) n
+        CROSS JOIN LATERAL (
+            SELECT public.gateway_usage_bucket_start(statement_timestamp() - interval '30 minutes')
+                 + (n % 2) * interval '5 minutes' AS at
+        ) bucket
+    """, account=account, project=project)
+    path = "/v1/usage?" + urlencode({"account_id": account, "project_id": project})
+
+    def usage(suffix=""):
+        body, headers = call(port, path + suffix, 200, headers=owner, timeout=5)
+        assert_private_response(headers)
+        body.pop("as_of")
+        return body
+
+    assert usage()["totals"]["requests"] == 8192
+    deadline = monotonic() + 20
+    while int(sql("SELECT count(*) FROM public.gateway_usage_buckets WHERE account_id = :'account' "
+                  "AND project_id = :'project' AND captured_snapshot IS NOT NULL", account=account, project=project)) < 2:
+        assert monotonic() < deadline, "gateway did not warm both closed Usage buckets"
+        usage()
+        sleep(0.25)
+    assert usage() == usage("&limit=51")
+
+    sql("""
+        INSERT INTO gateway_usage_observations (
+            account_id, request_id, attempt_number, source, amount_usd_nanos, output_count, reported_at,
+            input_tokens, cached_input_tokens
+        ) VALUES (:'account', 'usage_bucket_fixture_1', 1, 'local_chat_report', 9, 1, now(), 4, 0)
+    """, account=account)
+    corrected = usage()
+    assert corrected == usage("&limit=51")
+    assert corrected["totals"]["provider_reported_usd_nanos"] == "9"
+    assert corrected["totals"]["prompt_cache"]["cached_input_tokens"] == 0
+    principal, _ = call(port, f"/v1/projects/{project}/service-principals?account_id={account}", 201,
+                        method="POST", headers=owner, body={
+                            "name": "bucket client", "client_ref": "usage-bucket-client", "scopes": ["usage:read"],
+                        })
+    scoped, _ = call(port, "/v1/usage", 200, headers=bearer(principal))
+    assert scoped["totals"]["requests"] == 1 and scoped["totals"]["provider_reported_usd_nanos"] == "9"
+    print("PASS default Usage warmed exact buckets, reflected late provider evidence, and respected client scope")
 
 
 def verify_key_history_pages(port, directory, settings, owner, scope, request_id, old, rotated):
@@ -840,6 +907,7 @@ def verify(gateway, admin, directory, settings, owner, account, project):
             verify_project_credential_authority(port, peer, owner, account, directory, settings)
             verify_project_grant_authority(port, peer, directory, settings)
             verify_usage_pages(peer, directory, settings)
+            verify_usage_bucket_warmup(peer, directory, settings)
             verify_key_history_pages(peer, directory, settings, owner, scope, first["id"], worker, rotated)
 
 

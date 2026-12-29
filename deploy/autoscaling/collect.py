@@ -114,11 +114,19 @@ def collect(source, token, psql):
             "stable": role_source["stable"] is True and len(by_role[role]) == desired,
             "deployment_version": role_source["deployment_version"],
         }
+    api_probes = by_role["api"]
     snapshot["api"].update(
         cpu_fraction=cpu_utilization(source["api"]["cpu_fraction"]),
-        sse_readers=sum(probe["sse_readers"] or 0 for probe in by_role["api"]),
-        sse_capacity=sum(probe["sse_capacity"] or 0 for probe in by_role["api"]),
+        sse_readers=sum(probe["sse_readers"] or 0 for probe in api_probes),
+        sse_capacity=sum(probe["sse_capacity"] or 0 for probe in api_probes),
     )
+    if api_probes and all("admission_active" in probe and "admission_capacity" in probe for probe in api_probes):
+        active = capacity = 0
+        for probe in api_probes:
+            occupied = integer(probe["admission_active"], "admission_active")
+            active += occupied
+            capacity += integer(probe["admission_capacity"], "admission_capacity", minimum=max(1, occupied))
+        snapshot["api"].update(admission_active=active, admission_capacity=capacity)
     snapshot["worker"].update(
         active_tasks=sum(probe["provider_tasks"] or 0 for probe in by_role["worker"]),
         task_capacity=sum(probe["provider_capacity"] or 0 for probe in by_role["worker"]),

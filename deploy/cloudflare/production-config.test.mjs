@@ -31,7 +31,9 @@ test("the release manifest keeps the asset bytes and overrides edge revalidation
 });
 
 test("auth staging renders an independent Worker and runs the gateway in hosted staging mode", () => {
-  const config = renderHostedConfig(stage, staging, release);
+  const config = renderHostedConfig(stage, {
+    ...staging, TOKENCRAFT_API_STREAM_CONCURRENCY: "96", TOKENCRAFT_WORKFLOW_CONCURRENCY: "8",
+  }, release);
   assert.equal(config.name, "tokencraft-console-staging");
   assert.ok(config.assets.run_worker_first.includes("/release.json"));
   assert.equal(config.workers_dev, true);
@@ -59,6 +61,9 @@ test("auth staging renders an independent Worker and runs the gateway in hosted 
   assert.equal(processEnv.COOKIE_SECURE, "true");
   assert.equal(processEnv.TOKENCRAFT_CRAFT_IDENTITY_ISSUER, staging.TOKENCRAFT_CRAFT_IDENTITY_ISSUER);
   assert.equal(processEnv.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS, "true");
+  assert.equal(processEnv.TOKENCRAFT_API_STREAM_CONCURRENCY, "96");
+  assert.equal(processEnv.TOKENCRAFT_PROVIDER_CONCURRENCY, undefined);
+  assert.equal(processEnv.TOKENCRAFT_WORKFLOW_CONCURRENCY, "8");
   assert.throws(() => gatewayRuntime({ ...bindings, TOKENCRAFT_STRIPE_CHECKOUT: "paused" }), /auth staging/);
 });
 
@@ -68,6 +73,38 @@ test("an approved staging custom domain replaces the default Worker route", () =
   }, release);
   assert.equal(config.workers_dev, false);
   assert.deepEqual(config.routes, [{ pattern: "tokencraft-staging.example.test", custom_domain: true }]);
+});
+
+test("the hosted split cell arms the scheduler and sets the independent worker connection limit", () => {
+  const config = renderHostedConfig(stage, {
+    ...staging,
+    TOKENCRAFT_CELL_API_REPLICAS: "3",
+    TOKENCRAFT_CELL_WORKER_REPLICAS: "2",
+    TOKENCRAFT_CELL_CONNECTION_BUDGET: "156",
+    TOKENCRAFT_WORKER_DATABASE_CONNECTIONS: "12",
+    TOKENCRAFT_PROVIDER_CONCURRENCY: "32",
+    TOKENCRAFT_WORKFLOW_CONCURRENCY: "8",
+  }, release);
+  assert.deepEqual(config.triggers.crons, ["* * * * *"]);
+  assert.equal(config.vars.TOKENCRAFT_CELL_API_REPLICAS, "3");
+  assert.equal(config.vars.TOKENCRAFT_CELL_WORKER_REPLICAS, "2");
+  assert.equal(config.vars.TOKENCRAFT_CELL_CONNECTION_BUDGET, "156");
+  const bindings = {
+    ...config.vars,
+    DATABASE_URL: "postgres://fixture:synthetic@db.example.test/tokencraft?sslmode=verify-full",
+    SESSION_SECRET: "fixture-session",
+    TOKENCRAFT_DEMO_PAYLOAD_KEY: "fixture-payload-key",
+    TOKENCRAFT_CRAFT_IDENTITY_SERVICE: { fetch() {} },
+    TOKENCRAFT_CRAFT_IDENTITY_SECRET: "s".repeat(43),
+  };
+  assert.equal(gatewayRuntime(bindings, "api").processEnv.TOKENCRAFT_PROCESS_ROLE, "api");
+  assert.equal(gatewayRuntime(bindings, "api").processEnv.TOKENCRAFT_WORKER_DATABASE_CONNECTIONS, undefined);
+  const worker = gatewayRuntime(bindings, "worker").processEnv;
+  assert.equal(worker.TOKENCRAFT_PROCESS_ROLE, "worker");
+  assert.equal(worker.TOKENCRAFT_WORKER_LANES, undefined);
+  assert.equal(worker.TOKENCRAFT_WORKER_DATABASE_CONNECTIONS, "12");
+  assert.equal(worker.TOKENCRAFT_PROVIDER_CONCURRENCY, "32");
+  assert.equal(worker.TOKENCRAFT_WORKFLOW_CONCURRENCY, "8");
 });
 
 test("auth staging rejects mismatched deployment and product inputs", () => {
@@ -87,6 +124,14 @@ test("auth staging rejects mismatched deployment and product inputs", () => {
     /same console and gateway revision/);
   assert.throws(() => renderHostedConfig(stage, staging, { ...release, static_preview: true }),
     /same-origin hosted console/);
+  assert.throws(() => renderHostedConfig(stage, { ...staging, TOKENCRAFT_API_STREAM_CONCURRENCY: "129" }, release),
+    /TOKENCRAFT_API_STREAM_CONCURRENCY/);
+  for (const value of ["3", "33", "24.5"]) {
+    assert.throws(() => renderHostedConfig(stage, { ...staging, TOKENCRAFT_PROVIDER_CONCURRENCY: value }, release),
+      /TOKENCRAFT_PROVIDER_CONCURRENCY/);
+  }
+  assert.throws(() => renderHostedConfig(stage, { ...staging, TOKENCRAFT_WORKFLOW_CONCURRENCY: "17" }, release),
+    /TOKENCRAFT_WORKFLOW_CONCURRENCY/);
 });
 
 test("auth staging rejects live integration settings", () => {
@@ -118,11 +163,13 @@ test("production requires Craft Auth and ignores direct issuer settings", () => 
     ...bindings,
     TOKENCRAFT_ARTCRAFT_CLIENT_ID: "unused-legacy-client",
     TOKENCRAFT_ARTCRAFT_ISSUER: "https://old.example.test/realms/legacy",
+    TOKENCRAFT_PROVIDER_CONCURRENCY: "4",
   }, release);
   assert.equal(config.name, "tokencraft-console");
   assert.ok(config.assets.run_worker_first.includes("/release.json"));
   assert.equal(config.vars.CONSOLE_ORIGIN, "https://tokencraft-console.brandon-396.workers.dev");
   assert.equal(config.vars.TOKENCRAFT_CLOUDFLARE_PROFILE, undefined);
+  assert.equal(config.vars.TOKENCRAFT_PROVIDER_CONCURRENCY, "4");
   assert.equal(config.vars.TOKENCRAFT_ARTCRAFT_CLIENT_ID, undefined);
   assert.equal(config.vars.TOKENCRAFT_ARTCRAFT_ISSUER, undefined);
   assert.equal(config.vars.TOKENCRAFT_CRAFT_IDENTITY_ISSUER, "https://auth.craft.ing/realms/artcraft");
@@ -130,4 +177,32 @@ test("production requires Craft Auth and ignores direct issuer settings", () => 
     binding: "TOKENCRAFT_CRAFT_IDENTITY_SERVICE",
     service_id: bindings.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID,
   }]);
+});
+
+test("the dedicated workflow fleet requires enabled or scoped Workflows", () => {
+  const topology = {
+    TOKENCRAFT_CELL_API_REPLICAS: "4",
+    TOKENCRAFT_CELL_WORKER_REPLICAS: "4",
+    TOKENCRAFT_CELL_WORKFLOW_REPLICAS: "4",
+    TOKENCRAFT_API_DATABASE_CONNECTIONS: "12",
+    TOKENCRAFT_CELL_CONNECTION_BUDGET: "320",
+  };
+  const production = { image, revision };
+  const bindings = {
+    ...staging,
+    ...topology,
+    TOKENCRAFT_CRAFT_IDENTITY_ORIGIN: "https://bingo.bingo.svc.cluster.local:8443",
+    TOKENCRAFT_CRAFT_IDENTITY_ISSUER: "https://auth.craft.ing/realms/artcraft",
+    TOKENCRAFT_ARTCRAFT_PORTAL_URL: "https://app.getartcraft.com/auth/craft",
+  };
+  assert.throws(() => renderHostedConfig(stage, { ...staging, ...topology }, release), /Dedicated workflow replicas/);
+  assert.throws(() => renderHostedConfig(production, bindings, release), /Dedicated workflow replicas/);
+  for (const enable of [
+    { TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: "false" },
+    { TOKENCRAFT_REHEARSAL_SCOPE: '{"synthetic":true}' },
+  ]) {
+    const config = renderHostedConfig(production, { ...bindings, ...enable }, release);
+    assert.equal(config.vars.TOKENCRAFT_CELL_WORKFLOW_REPLICAS, "4");
+    assert.deepEqual(config.triggers.crons, ["* * * * *"]);
+  }
 });

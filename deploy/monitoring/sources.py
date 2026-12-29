@@ -24,7 +24,7 @@ INSTANCE_ID = re.compile(r"[0-9a-f]{32}")
 BINDING_KINDS = ("local", "connector", "poll", "lookup")
 KINDS = {"gateway", "worker", "combined", "plugin", "compute", "upstream", "gpu"}
 REPLICA_ROLES = {"gateway": "api", "worker": "worker", "combined": "combined"}
-READ_CAPACITY_PREFIXES = ("usage_reports", "request_history")
+READ_CAPACITY_PREFIXES = ("usage_reports", "request_history", "stream_reads")
 READ_CAPACITY_GAUGES = ("active", "capacity")
 READ_CAPACITY_COUNTERS = ("rejected_total", "timed_out_total")
 CHECKS = {"database", "migrations", "worker", "provider_worker", "artifact_storage"}
@@ -340,6 +340,10 @@ def replica_sample(payload, kind):
     result = {}
     for key in ("sse_readers", "sse_capacity", "provider_tasks", "provider_capacity"):
         result[key] = None if value.get(key) is None else require_int(value[key], key, 0, 65536)
+    if "admission_active" in value or "admission_capacity" in value:
+        result["admission_capacity"] = require_int(value.get("admission_capacity"), "admission_capacity", 1, 65536)
+        result["admission_active"] = require_int(value.get("admission_active"), "admission_active", 0,
+                                                 result["admission_capacity"])
     for prefix in READ_CAPACITY_PREFIXES:
         fields = tuple(f"{prefix}_{name}" for name in (*READ_CAPACITY_GAUGES, *READ_CAPACITY_COUNTERS))
         if not any(key in value for key in fields):

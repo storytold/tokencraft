@@ -1,8 +1,6 @@
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
-use super::queue_turns::QueueLane;
-
 pub struct ClaimedQueuePoll {
     pub request_id: String,
     pub trace_id: Option<String>,
@@ -30,114 +28,62 @@ pub struct PollBindings<'a> {
     pub connectors: &'a [String],
 }
 
-pub async fn claim_queue_poll(
+pub const MAX_PROVIDER_POLL_CLAIM: usize = 8;
+
+pub async fn claim_queue_polls(
     pool: &PgPool,
     bindings: PollBindings<'_>,
-) -> sqlx::Result<Option<ClaimedQueuePoll>> {
-    let lane = QueueLane::ProviderPoll;
-    let Some(mut tx) = lane.begin(pool).await? else {
-        return Ok(None);
-    };
-    // A bounded index probe covers short bursts without scanning all active requests.
-    // When it fills, rank the full eligible set to preserve fairness across projects.
-    // Lock both rows so one busy provider run cannot hold the lane.
-    let poll = sqlx::query_as!(
+    available: usize,
+) -> sqlx::Result<Vec<ClaimedQueuePoll>> {
+    if available == 0 || bindings.connectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    claim_queue_polls_on(pool.acquire().await?, bindings, available).await
+}
+
+/// Let the scheduler size the claim after checkout. As in the pool wrapper,
+/// callers transfer a pool checkout rather than a surrounding transaction.
+pub async fn claim_queue_polls_on(
+    connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    bindings: PollBindings<'_>,
+    available: usize,
+) -> sqlx::Result<Vec<ClaimedQueuePoll>> {
+    claim_queue_polls_with_return(connection, bindings, available, drop).await
+}
+
+/// Offer only a fully consumed, successful autocommit poll claim.
+pub async fn claim_queue_polls_with_return(
+    mut connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    bindings: PollBindings<'_>,
+    available: usize,
+    after_commit: impl FnOnce(sqlx::pool::PoolConnection<sqlx::Postgres>),
+) -> sqlx::Result<Vec<ClaimedQueuePoll>> {
+    let limit = available.min(MAX_PROVIDER_POLL_CLAIM) as i64;
+    if limit == 0 || bindings.connectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_as!(
         ClaimedQueuePoll,
-        r#"WITH prefix AS MATERIALIZED (
-             SELECT p.request_id, p.poll_after, p.recheck_requested_at
-             FROM gateway_provider_runs p
-             WHERE p.binding_digest = ANY($1::text[]) AND p.poll_after IS NOT NULL
-               AND greatest(p.poll_after, p.poll_retry_after, p.lease_until) <= statement_timestamp()
-               AND p.poll_deadline > statement_timestamp()
-             ORDER BY p.binding_digest, greatest(p.poll_after, p.poll_retry_after, p.lease_until), p.request_id
-             LIMIT 1024
-           ), saturated AS MATERIALIZED (
-             SELECT count(*) = 1024 AS full_queue FROM prefix
-           ), ranked_prefix AS (
-             SELECT p.request_id, p.poll_after, r.sid,
-                    coalesce(q.turn, 0) AS turn
-             FROM prefix p
-             CROSS JOIN LATERAL (
-                 SELECT r.project_id, r.sid FROM gateway_requests r
-                 WHERE r.id = p.request_id AND r.adapter = 'connector_queue'
-                   AND num_nonnulls(r.succeeded_at, r.failed_at, r.canceled_at) = 0
-                   AND (r.uncertain_at IS NULL OR p.recheck_requested_at IS NOT NULL)
-                 LIMIT 1
-             ) r
-             LEFT JOIN gateway_queue_turns q ON q.project_id = r.project_id AND q.lane = $2
-             WHERE NOT (SELECT full_queue FROM saturated)
-             ORDER BY coalesce(q.turn, 0), p.poll_after, r.sid
-           ), ready_prefix AS (
-             SELECT candidate.id, candidate.project_id
-             FROM ranked_prefix p
-             CROSS JOIN LATERAL (
-                 SELECT r.id, r.project_id FROM gateway_requests r
-                 JOIN gateway_provider_runs run ON run.request_id = r.id
-                 WHERE r.id = p.request_id AND r.adapter = 'connector_queue'
-                   AND num_nonnulls(r.succeeded_at, r.failed_at, r.canceled_at) = 0
-                   AND (r.uncertain_at IS NULL OR run.recheck_requested_at IS NOT NULL)
-                 LIMIT 1 FOR UPDATE OF r, run SKIP LOCKED
-             ) candidate
-             ORDER BY p.turn, p.poll_after, p.sid LIMIT 1
-           ), ready_full AS (
-             SELECT r.id, r.project_id
-             FROM gateway_provider_runs p JOIN gateway_requests r ON r.id = p.request_id
-             LEFT JOIN gateway_queue_turns q ON q.project_id = r.project_id AND q.lane = $2
-             WHERE (SELECT full_queue FROM saturated)
-               AND r.adapter = 'connector_queue' AND p.binding_digest = ANY($1::text[])
-               AND p.poll_after IS NOT NULL
-               AND greatest(p.poll_after, p.poll_retry_after, p.lease_until) <= statement_timestamp()
-               AND p.poll_deadline > statement_timestamp()
-               AND num_nonnulls(r.succeeded_at, r.failed_at, r.canceled_at) = 0
-               AND (r.uncertain_at IS NULL OR p.recheck_requested_at IS NOT NULL)
-             ORDER BY coalesce(q.turn, 0), p.poll_after, r.sid
-             LIMIT 1 FOR UPDATE OF r, p SKIP LOCKED
-           ), ready AS (
-             SELECT id, project_id FROM ready_prefix
-             UNION ALL
-             SELECT id, project_id FROM ready_full
-           ), leased AS (
-             UPDATE gateway_provider_runs p SET lease_until = clock_timestamp() + interval '20 seconds',
-                 poll_retry_after = NULL
-             FROM ready WHERE p.request_id = ready.id AND p.binding_digest = ANY($1::text[])
-               AND p.poll_after IS NOT NULL
-               AND greatest(p.poll_after, p.poll_retry_after, p.lease_until) <= clock_timestamp()
-               AND p.poll_deadline > clock_timestamp()
-             RETURNING p.request_id, p.binding_digest, p.upstream_model, p.upstream_handle, p.lease_until,
-                       p.result_observed_at, ready.project_id
-           ), served AS (
-             INSERT INTO gateway_queue_turns (project_id, lane)
-             SELECT project_id, $2 FROM leased
-             ON CONFLICT (project_id, lane) DO UPDATE SET turn = excluded.turn
-           )
-           SELECT p.request_id AS "request_id!", r.adapter AS "adapter!", p.binding_digest AS "binding_digest!",
-                     p.upstream_model AS "upstream_model!", p.upstream_handle AS "handle!",
-                     coalesce((r.quote #>> '{input,workload,count}')::smallint, 1::smallint) AS "expected_outputs!",
-                     (r.quote #>> '{input,workload,duration_seconds}')::smallint AS duration_seconds,
-                     (r.quote #>> '{candidates,0,output_size,width}')::integer AS image_width,
-                     (r.quote #>> '{candidates,0,output_size,height}')::integer AS image_height,
-                     r.quote #>> '{candidates,0,applied_output,background}' AS "image_background?",
-                     r.quote #>> '{candidates,0,applied_output,format}' AS "image_format?",
-                     r.quote #> '{candidates,0,applied_output,animation}' AS "image_animation?",
-                     p.lease_until AS "lease!",
-                     r.quote #> '{input,workload}' AS "workload?",
-                     r.quote #>> '{candidates,0,applied_aspect_ratio}' AS "applied_aspect_ratio?",
-                     r.trace_id AS "trace_id?", r.admission_span_id AS "admission_span_id?",
-                     r.provider_credential_version AS "credential_version?",
-                     (p.result_observed_at IS NOT NULL) AS "result_observed!",
-                     (p.result_observed_at IS NOT NULL AND EXISTS (
-                         SELECT 1 FROM gateway_usage_observations u
-                         WHERE u.account_id = r.account_id AND u.request_id = p.request_id
-                           AND u.attempt_number = 1 AND u.source = 'connector_charge'
-                     )) AS "charge_recorded!"
-           FROM leased p JOIN gateway_requests r ON r.id = p.request_id"#,
+        r#"SELECT result_request_id AS "request_id!", result_adapter AS "adapter!",
+                  result_binding_digest AS "binding_digest!", result_upstream_model AS "upstream_model!",
+                  result_handle AS "handle!", result_expected_outputs AS "expected_outputs!",
+                  result_duration_seconds AS "duration_seconds?", result_image_width AS "image_width?",
+                  result_image_height AS "image_height?", result_image_background AS "image_background?",
+                  result_image_format AS "image_format?", result_image_animation AS "image_animation?",
+                  result_lease AS "lease!", result_workload AS "workload?",
+                  result_applied_aspect_ratio AS "applied_aspect_ratio?", result_trace_id AS "trace_id?",
+                  result_admission_span_id AS "admission_span_id?", result_credential_version AS "credential_version?",
+                  result_observed AS "result_observed!", result_charge_recorded AS "charge_recorded!"
+           FROM public.gateway_claim_provider_polls($1, $2)"#,
         bindings.connectors,
-        lane.key(),
+        limit,
     )
-    .fetch_optional(&mut *tx)
+    .fetch_all(&mut *connection)
     .await?;
-    tx.commit().await?;
-    Ok(poll)
+    if !rows.is_empty() {
+        after_commit(connection);
+    }
+    Ok(rows)
 }
 
 /// The accepted-handle index also covers the generic queue connector.
@@ -148,19 +94,28 @@ pub fn is_handle_conflict(error: &sqlx::Error) -> bool {
     })
 }
 
-pub async fn acknowledge_queue(
-    pool: &PgPool,
+// Lock the request first on paths that already require it. Check time against the
+// materialized provider row after its lock is granted. A lock-only waiter can
+// outlive its lease without a row update that would force predicate rechecking.
+pub async fn acknowledge_queue<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
     id: &str,
     lease: DateTime<Utc>,
     handle: &str,
     adapter: &str,
 ) -> sqlx::Result<()> {
     sqlx::query!(
-        "WITH locked AS (
+        "WITH eligible AS (
              SELECT id, quote #>> '{input,workload,operation}' = 'chat_batch' AS provider_batch
              FROM gateway_requests WHERE id = $1 AND adapter = $4
                AND num_nonnulls(succeeded_at, failed_at, uncertain_at, canceled_at) = 0
              FOR UPDATE
+         ),
+         locked AS MATERIALIZED (
+             SELECT eligible.*, held.lease_until AS held_until
+             FROM eligible JOIN gateway_provider_runs held ON held.request_id = eligible.id
+             WHERE held.lease_until = $2 AND held.lease_until > clock_timestamp()
+             FOR UPDATE OF held
          ), acknowledged AS (
              UPDATE gateway_provider_runs p SET upstream_handle = $3, accepted_at = clock_timestamp(),
                  request_payload = NULL, lease_until = NULL,
@@ -170,7 +125,7 @@ pub async fn acknowledge_queue(
                  poll_retry_after = NULL,
                  queue_state = 'in_queue'
              FROM locked WHERE p.request_id = locked.id AND p.lease_until = $2
-               AND p.lease_until > clock_timestamp()
+               AND locked.held_until > clock_timestamp()
              RETURNING p.request_id
          )
          UPDATE gateway_connector_completions c SET next_lookup_at = NULL
@@ -180,7 +135,7 @@ pub async fn acknowledge_queue(
         handle,
         adapter,
     )
-    .execute(pool)
+    .execute(exec)
     .await?;
     Ok(())
 }
@@ -192,18 +147,23 @@ pub struct ProviderCharge {
     pub quantity: String,
 }
 
-pub async fn record_result_observed(
-    pool: &PgPool,
+pub async fn record_result_observed<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
     task: &ClaimedQueuePoll,
     charge: Option<&ProviderCharge>,
 ) -> sqlx::Result<bool> {
     sqlx::query_scalar!(
-        r#"WITH observed AS (
-             UPDATE gateway_provider_runs SET
-                 result_observed_at = coalesce(result_observed_at, clock_timestamp()), queue_state = 'completed'
+        r#"WITH locked AS MATERIALIZED (
+             SELECT request_id, lease_until, poll_deadline FROM gateway_provider_runs
              WHERE request_id = $1 AND lease_until = $2 AND upstream_handle = $3
                AND lease_until > clock_timestamp() AND poll_deadline > clock_timestamp()
-             RETURNING request_id
+             FOR UPDATE
+         ), observed AS (
+             UPDATE gateway_provider_runs p SET
+                 result_observed_at = coalesce(p.result_observed_at, clock_timestamp()), queue_state = 'completed'
+             FROM locked WHERE p.request_id = locked.request_id AND p.lease_until = $2 AND p.upstream_handle = $3
+               AND locked.lease_until > clock_timestamp() AND locked.poll_deadline > clock_timestamp()
+             RETURNING p.request_id
          ), charged AS (
              INSERT INTO gateway_usage_observations
                (account_id, request_id, attempt_number, source, output_count, reported_at, charge_unit, charge_quantity)
@@ -219,7 +179,7 @@ pub async fn record_result_observed(
         charge.map(|charge| charge.unit.as_str()),
         charge.map(|charge| charge.quantity.as_str()),
     )
-    .fetch_one(pool)
+    .fetch_one(exec)
     .await
 }
 
@@ -229,15 +189,21 @@ pub async fn renew_publication(
     lease: DateTime<Utc>,
 ) -> sqlx::Result<Option<DateTime<Utc>>> {
     sqlx::query_scalar!(
-        r#"WITH locked AS (
+        r#"WITH eligible AS (
              SELECT id FROM gateway_requests WHERE id = $1 AND content_removed_at IS NULL
                AND num_nonnulls(succeeded_at, failed_at, canceled_at) = 0
              FOR UPDATE
+         ),
+         locked AS MATERIALIZED (
+             SELECT eligible.*, held.lease_until AS held_until, held.poll_deadline
+             FROM eligible JOIN gateway_provider_runs held ON held.request_id = eligible.id
+             WHERE held.lease_until = $2 AND held.lease_until > clock_timestamp()
+             FOR UPDATE OF held
          )
          UPDATE gateway_provider_runs p SET
              lease_until = least(clock_timestamp() + interval '20 seconds', p.poll_deadline)
          FROM locked WHERE p.request_id = locked.id AND p.lease_until = $2
-           AND p.lease_until > clock_timestamp() AND p.poll_deadline > clock_timestamp()
+           AND locked.held_until > clock_timestamp() AND locked.poll_deadline > clock_timestamp()
            AND p.result_observed_at IS NOT NULL
          RETURNING p.lease_until AS "lease!""#,
         request,
@@ -259,11 +225,17 @@ pub async fn defer_queue_poll(
     };
     // Keep the full supplier delay so a later operator recheck can honor it.
     sqlx::query!(
-        "WITH locked AS (
+        "WITH eligible AS (
              SELECT id, uncertain_at, quote #>> '{input,workload,operation}' = 'chat_batch' AS provider_batch
              FROM gateway_requests WHERE id = $1 AND adapter = $4
                AND num_nonnulls(succeeded_at, failed_at, canceled_at) = 0
              FOR UPDATE
+         ),
+         locked AS MATERIALIZED (
+             SELECT eligible.*, held.lease_until AS held_until, held.poll_deadline
+             FROM eligible JOIN gateway_provider_runs held ON held.request_id = eligible.id
+             WHERE held.lease_until = $2 AND held.lease_until > clock_timestamp()
+             FOR UPDATE OF held
          )
          UPDATE gateway_provider_runs p SET lease_until = NULL,
              poll_after = least(p.poll_deadline, greatest(
@@ -284,7 +256,7 @@ pub async fn defer_queue_poll(
                                 ELSE coalesce($3, p.queue_state) END
          FROM locked WHERE p.request_id = locked.id AND p.lease_until = $2
            AND (locked.uncertain_at IS NULL OR p.recheck_requested_at IS NOT NULL)
-           AND p.lease_until > clock_timestamp() AND p.poll_deadline > clock_timestamp()",
+           AND locked.held_until > clock_timestamp() AND locked.poll_deadline > clock_timestamp()",
         task.request_id,
         task.lease,
         state,

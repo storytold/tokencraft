@@ -279,7 +279,7 @@ def pool_times(log_offsets):
 
 
 def queue_elapsed(view):
-    times = {event["kind"]: datetime.fromisoformat(event["at"]) for event in view["events"]}
+    times = {event["kind"]: datetime.fromisoformat(event["at"].replace("Z", "+00:00")) for event in view["events"]}
     return (times["provider_submit_started"] - times["accepted"]).total_seconds() * 1000
 
 

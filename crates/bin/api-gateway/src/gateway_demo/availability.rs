@@ -57,6 +57,15 @@ impl RouteAvailability {
         input: AvailabilityInput<'_, '_>,
         additional_models: &[String],
     ) -> ApiResult<Self> {
+        Self::load_admission(connection, input, additional_models, None).await
+    }
+
+    pub(super) async fn load_admission(
+        connection: &mut sqlx::PgConnection,
+        input: AvailabilityInput<'_, '_>,
+        additional_models: &[String],
+        routing: Option<db_queries::gateway_routing_policies::AdmissionRouting>,
+    ) -> ApiResult<Self> {
         let AvailabilityInput { scope, catalog, providers, quote, policies } = input;
         quote.validate_model_selection()?;
         let offers = catalog.offers.iter().filter(|offer| {
@@ -78,8 +87,11 @@ impl RouteAvailability {
             }
             _ => BTreeMap::new(),
         };
-        let offer_holds = gateway_dispatch_controls::active_offer_holds(&mut *connection, scope.account, scope.project)
-            .await?.into_iter().map(|row| (row.offer_id, row.resume_at)).collect();
+        let (holds, cooldowns) = match routing {
+            Some(inputs) => (inputs.holds, inputs.cooldowns),
+            None => (gateway_dispatch_controls::active_offer_holds(&mut *connection, scope.account, scope.project).await?, None),
+        };
+        let offer_holds = holds.into_iter().map(|row| (row.offer_id, row.resume_at)).collect();
         let mut result = Self { model_exclusions, offer_holds, ..Self::default() };
         let Some(providers) = providers else {
             return Ok(result);
@@ -106,7 +118,10 @@ impl RouteAvailability {
             .filter_map(|offer| providers.queue_offer_binding(offer).map(|binding| (offer, binding)))
             .collect();
         if !queued.is_empty() {
-            let active = queue_cooldowns::active(&mut *connection, scope).await?;
+            let active = match cooldowns {
+                Some(active) => active,
+                None => queue_cooldowns::active(&mut *connection, scope).await?,
+            };
             result.queue = queued
                 .into_iter()
                 .filter_map(|(offer, binding)| {

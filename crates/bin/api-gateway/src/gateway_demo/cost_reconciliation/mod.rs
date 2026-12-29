@@ -420,7 +420,7 @@ async fn record(
     let mut reports = if current.tenant_credential {
         Vec::new()
     } else {
-        read_adapter_evidence(&mut tx, check).await?
+        read_adapter_evidence(&mut tx, &current.account_id, check).await?
     };
     if let Some(Ok(Some(observation))) = adapter_lookup {
         if !reports.contains(&observation) {
@@ -779,6 +779,7 @@ async fn record(
 
 async fn read_adapter_evidence(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
     check: &Check,
 ) -> sqlx::Result<Vec<adapter::Observation>> {
     if check.adapter == "openai_compatible_chat" {
@@ -789,9 +790,10 @@ async fn read_adapter_evidence(
             sqlx::query_as(
                 "SELECT source, reported_at, amount_usd_nanos, input_tokens, output_tokens
              FROM gateway_usage_observations
-             WHERE request_id = $1 AND source IN ('local_chat_report', 'local_chat_stream_partial')
+             WHERE account_id = $1 AND request_id = $2 AND source IN ('local_chat_report', 'local_chat_stream_partial')
              ORDER BY reported_at DESC LIMIT 1",
             )
+            .bind(account_id)
             .bind(&check.request_id)
             .fetch_optional(&mut **tx)
             .await?;

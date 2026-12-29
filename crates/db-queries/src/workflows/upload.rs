@@ -73,11 +73,14 @@ pub async fn read_upload<'e, E: sqlx::PgExecutor<'e>>(
     ).fetch_optional(exec).await
 }
 
-pub async fn forget_expired_uploads<'e, E: sqlx::PgExecutor<'e>>(exec: E) -> sqlx::Result<()> {
+pub async fn forget_expired_uploads<'e, E: sqlx::PgExecutor<'e>>(exec: E, scope: Option<super::WorkerScope<'_>>) -> sqlx::Result<()> {
     sqlx::query!(
         "DELETE FROM workflow_uploads WHERE id IN (
             SELECT id FROM workflow_uploads WHERE expires_at<=now()
+              AND ($1::text IS NULL OR (account_id = $1 AND project_id = $2))
             ORDER BY expires_at,id LIMIT 128 FOR UPDATE SKIP LOCKED
         )",
+        scope.map(|scope| scope.account.as_str()),
+        scope.map(|scope| scope.project.as_str()),
     ).execute(exec).await.map(|_| ())
 }

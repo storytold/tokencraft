@@ -541,6 +541,7 @@ const GOOGLE_TEST_CLIENT_ID: &str = "test-client-id.apps.googleusercontent.com";
 async fn app_with_google() -> (Router, db::PgPool) {
   let pool = db::test_fixtures::create_test_pool().await;
   let state = AppState {
+    gateway_read_pool: None,
     google: Some(Arc::new(api_gateway::auth::google::GoogleAuth::with_static_jwks(
       GOOGLE_TEST_CLIENT_ID.to_string(),
       GOOGLE_TEST_JWKS,
@@ -734,6 +735,7 @@ async fn api_status_reports_reachability_and_operator_message() {
 
   // With an operator message (API_STATUS_MESSAGE at deploy) it's surfaced verbatim.
   let state = AppState {
+    gateway_read_pool: None,
     status_message: Some("Scheduled maintenance at 03:00 UTC.".into()),
     ..test_state(pool)
   };
@@ -881,6 +883,7 @@ async fn mock_github(user_id: u64, email: &str) -> String {
 async fn app_with_github(mock_base: &str) -> (Router, db::PgPool) {
   let pool = db::test_fixtures::create_test_pool().await;
   let state = AppState {
+    gateway_read_pool: None,
     github: Some(Arc::new(api_gateway::auth::github::GithubAuth::with_endpoints(
       GITHUB_TEST_CLIENT_ID.into(),
       GITHUB_TEST_CLIENT_SECRET.into(),

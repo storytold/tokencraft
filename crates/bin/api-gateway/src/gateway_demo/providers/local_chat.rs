@@ -2,11 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use anyhow::{Context, ensure};
+use db_queries::gateway_requests::chat_recovery::{DEFAULT_WINDOW_SECONDS, MAX_WINDOW_SECONDS};
 use reqwest::Url;
 use serde::Deserialize;
 
 use super::{Binding, ChatClient, fixture_endpoint};
 use crate::gateway_demo::catalog::{Adapter, Catalog, digest};
+use crate::gateway_demo::data_handling::{DataHandling, RetentionPurpose};
 
 pub(in crate::gateway_demo) mod compute;
 use compute::ComputeBinding;
@@ -47,6 +49,9 @@ struct LocalBinding {
     consumer_byok: Option<super::super::consumer_funding::Integration>,
     #[serde(default)]
     reports_billed_usd: bool,
+    #[serde(default)]
+    receipt_lookup: bool,
+    receipt_lookup_window_seconds: Option<u16>,
 }
 
 pub(super) fn load(catalog: &Catalog) -> anyhow::Result<BTreeMap<String, Binding<ChatClient>>> {
@@ -70,7 +75,24 @@ pub(super) fn load(catalog: &Catalog) -> anyhow::Result<BTreeMap<String, Binding
         bytes.len() as u64 <= MAX_BYTES,
         "local chat bindings exceed 16 KiB"
     );
-    parse(&bytes, &names)
+    let bindings = parse(&bytes, &names)?;
+    for offer in catalog.offers.iter().filter(|offer| offer.adapter == Adapter::OpenAiCompatibleChat) {
+        if let Some(seconds) = offer.local_binding.as_deref()
+            .and_then(|name| bindings.get(name))
+            .and_then(|binding| binding.client.receipt_lookup_window())
+        {
+            ensure!(lookup_retention_allowed(offer.data_handling.as_ref(), seconds),
+                "offer {} must declare general-purpose retention covering its chat receipt lookup window", offer.id);
+        }
+    }
+    Ok(bindings)
+}
+
+pub(super) fn lookup_retention_allowed(handling: Option<&DataHandling>, seconds: u16) -> bool {
+    seconds == DEFAULT_WINDOW_SECONDS || handling.is_some_and(|data| {
+        data.retention_purpose == Some(RetentionPurpose::GeneralPurpose)
+            && data.retention_seconds.is_some_and(|retention| retention >= u32::from(seconds))
+    })
 }
 
 fn parse(
@@ -123,6 +145,13 @@ impl LocalBinding {
         let token = self.key_env.as_deref().map(bearer_key).transpose()?;
         let identity = format!("{}/v1/{}/{endpoint}", Adapter::OpenAiCompatibleChat.as_str(), self.name);
         ensure!(!self.tenant_keys || !self.reports_billed_usd, "managed billing evidence requires a managed chat binding");
+        ensure!(!self.receipt_lookup || (!self.tenant_keys && token.is_some()),
+            "chat receipt lookup requires a managed loopback binding with a service key");
+        ensure!(self.receipt_lookup_window_seconds.is_none_or(|seconds| self.receipt_lookup
+            && (DEFAULT_WINDOW_SECONDS..=MAX_WINDOW_SECONDS).contains(&seconds)),
+            "receipt_lookup_window_seconds requires receipt_lookup and a value from {DEFAULT_WINDOW_SECONDS} through {MAX_WINDOW_SECONDS}");
+        let receipt_lookup_window = self.receipt_lookup
+            .then_some(self.receipt_lookup_window_seconds.unwrap_or(DEFAULT_WINDOW_SECONDS));
         let (client, digest) = if self.tenant_keys {
             let revision = self.revision.as_deref()
                 .filter(|revision| crate::gateway_demo::catalog::valid_identifier(revision))
@@ -134,9 +163,16 @@ impl LocalBinding {
         } else {
             ensure!(self.revision.is_none(), "a chat binding revision requires tenant_keys");
             let client = ChatClient::local(endpoint, token.as_deref())?
-                .with_billing_authority(self.reports_billed_usd);
+                .with_billing_authority(self.reports_billed_usd)
+                .with_receipt_lookup(receipt_lookup_window);
             let billing = if self.reports_billed_usd { "/billed-usd-v1" } else { "" };
-            (client, digest(format!("{identity}{billing}")))
+            let identity = format!("{identity}{billing}");
+            let digest = match receipt_lookup_window {
+                None => digest(identity),
+                Some(DEFAULT_WINDOW_SECONDS) => digest(format!("{identity}/receipt-lookup-v1")),
+                Some(seconds) => digest(format!("{identity}/receipt-lookup-v1/{seconds}")),
+            };
+            (client, digest)
         };
         Ok(Binding { digest, client, consumer_byok: self.consumer_byok.clone() })
     }

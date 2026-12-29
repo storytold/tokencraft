@@ -1,8 +1,7 @@
-use chrono::{DateTime, Utc};
 use ids::GatewayRequestId;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 
-use super::{artifact_objects, RequestScope};
+use super::RequestScope;
 
 pub struct NewArtifact {
     pub slot: i16,
@@ -29,43 +28,6 @@ pub struct Artifact {
     pub object_key: Option<String>,
     pub bucket_key: Option<String>,
     pub bucket_target: Option<String>,
-}
-
-pub(super) async fn insert(
-    conn: &mut PgConnection,
-    request: &str,
-    expires_at: DateTime<Utc>,
-    artifacts: &[NewArtifact],
-) -> sqlx::Result<()> {
-    for artifact in artifacts {
-        let (payload, object_key, bucket_key) = match &artifact.data {
-            ArtifactData::Inline(bytes) => (Some(bytes.as_slice()), None, None),
-            ArtifactData::File(key) => (None, Some(key.as_str()), None),
-            ArtifactData::Bucket(key) => {
-                artifact_objects::publish(&mut *conn, request, key).await?;
-                (None, None, Some(key.as_str()))
-            }
-        };
-        sqlx::query!(
-            "INSERT INTO gateway_artifacts
-                (request_id, slot, content_type, byte_length, sha256, payload, object_key, bucket_key, expires_at, image_width, image_height)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-            request,
-            artifact.slot,
-            artifact.content_type,
-            artifact.byte_length,
-            artifact.sha256,
-            payload,
-            object_key,
-            bucket_key,
-            expires_at,
-            artifact.image_dimensions.map(|value| value.0),
-            artifact.image_dimensions.map(|value| value.1),
-        )
-        .execute(&mut *conn)
-        .await?;
-    }
-    Ok(())
 }
 
 pub async fn read<'e>(

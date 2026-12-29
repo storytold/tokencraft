@@ -1,4 +1,5 @@
 use std::{
+    error::Error as _,
     time::{Duration, Instant},
 };
 
@@ -28,9 +29,12 @@ const MAX_MEDIA_RESULT: usize = 2 * 1024 * 1024;
 const MAX_BODY_WITH_MEDIA: usize = 4 * 1024 * 1024;
 const MAX_RESULT: usize = 32 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(4);
 const FAILOVER_WINDOW: Duration = Duration::from_secs(9);
 const LEASE_MARGIN: Duration = Duration::from_secs(2);
 const UNHEALTHY_COOLDOWN: Duration = Duration::from_secs(5);
+const CHAT_ATTEMPT_HEADER: &str = "x-tokencraft-chat-attempt";
+pub(super) const CHAT_ATTEMPT_CLOSED: &str = "provider_submission_closed_before_acceptance";
 
 pub struct Completion {
     pub result: ChatResult,
@@ -98,6 +102,7 @@ pub struct ChatClient {
     destination: Destination,
     client: Client,
     reports_billed_usd: bool,
+    receipt_lookup_window: Option<u16>,
 }
 
 enum Destination {
@@ -148,6 +153,15 @@ impl ChatClient {
         self
     }
 
+    pub(super) fn with_receipt_lookup(mut self, window_seconds: Option<u16>) -> Self {
+        self.receipt_lookup_window = window_seconds;
+        self
+    }
+
+    pub(super) fn receipt_lookup_window(&self) -> Option<u16> {
+        self.receipt_lookup_window
+    }
+
     pub(super) fn requires_tenant_key(&self) -> bool {
         matches!(&self.destination, Destination::Direct { tenant_keys: true, .. })
     }
@@ -175,6 +189,8 @@ impl ChatClient {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            // Retire idle sockets before short upstream keepalive limits.
+            .pool_idle_timeout(IDLE_CONNECTION_TIMEOUT)
             .connect_timeout(Duration::from_secs(3))
             .timeout(REQUEST_TIMEOUT)
             .build()?;
@@ -182,6 +198,7 @@ impl ChatClient {
             destination,
             client,
             reports_billed_usd: false,
+            receipt_lookup_window: None,
         })
     }
 
@@ -206,7 +223,7 @@ impl ChatClient {
                 }
                 Ok(None) => break,
                 Ok(Some(_)) => return SubmitOutcome::Uncertain("provider_response_too_large"),
-                Err(_) => return SubmitOutcome::Uncertain("provider_transport_interrupted"),
+                Err(error) => return transport_interrupted(&error, "response_body", call.dispatch.as_ref()),
             }
         }
         let malformed = || SubmitOutcome::Uncertain("provider_response_unrecognized");
@@ -238,14 +255,21 @@ impl ChatClient {
     }
 
     async fn send(&self, call: &ChatCall<'_>) -> Result<Response, SubmitOutcome> {
+        self.send_with_attempt(call, None).await
+    }
+
+    async fn send_with_attempt(&self, call: &ChatCall<'_>, attempt: Option<&str>) -> Result<Response, SubmitOutcome> {
         if self.requires_tenant_key() != call.tenant_key.is_some() {
             return Err(SubmitOutcome::Rejected("provider_credential_unavailable"));
         }
         if let Destination::Compute(stack) = &self.destination {
             return self.send_compute(stack, call).await;
         }
-        let request = self.direct_request(call).map_err(SubmitOutcome::Rejected)?;
-        checked_response(request.send().await)
+        let mut request = self.direct_request(call).map_err(SubmitOutcome::Rejected)?;
+        if let Some(attempt) = attempt {
+            request = request.header("idempotency-key", attempt);
+        }
+        checked_response(request.send().await, call.dispatch.as_ref())
     }
 
     fn direct_request(&self, call: &ChatCall<'_>) -> Result<RequestBuilder, &'static str> {
@@ -347,7 +371,7 @@ impl ChatClient {
                         target.cool_down_until(Instant::now() + UNHEALTHY_COOLDOWN);
                     }
                     attempt.record(outcome, result.as_ref().ok()).await;
-                    return checked_response(result);
+                    return checked_response(result, Some(dispatch));
                 }
             };
             reason = failure.code();
@@ -430,12 +454,25 @@ fn response_limit(parameters: &ChatParameters) -> usize {
     }
 }
 
-fn checked_response(result: reqwest::Result<Response>) -> Result<Response, SubmitOutcome> {
+fn checked_response(
+    result: reqwest::Result<Response>, dispatch: Option<&ChatDispatch<'_>>,
+) -> Result<Response, SubmitOutcome> {
     match result {
         Ok(response) if response.status().is_success() => Ok(response),
         Ok(response) => Err(rejection(response.status().as_u16())),
-        Err(_) => Err(SubmitOutcome::Uncertain("provider_transport_interrupted")),
+        Err(error) => Err(transport_interrupted(&error, "response_headers", dispatch)),
     }
+}
+
+fn transport_interrupted(
+    error: &reqwest::Error, stage: &'static str, dispatch: Option<&ChatDispatch<'_>>,
+) -> SubmitOutcome {
+    let socket_error = std::iter::successors(error.source(), |&cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>().map(std::io::Error::kind));
+    tracing::warn!(stage, request_id = dispatch.map(|value| value.request_id),
+        connect = error.is_connect(), timeout = error.is_timeout(),
+        ?socket_error, "chat provider transport interrupted");
+    SubmitOutcome::Uncertain("provider_transport_interrupted")
 }
 
 fn rejection(status: u16) -> SubmitOutcome {

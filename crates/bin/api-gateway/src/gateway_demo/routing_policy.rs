@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use db_queries::{gateway_requests::{monthly_budget::ScopeLimits, RequestScope}, gateway_routing_policies};
+use db_queries::{
+    gateway_projects::principal_budget::BudgetPeriod,
+    gateway_requests::{monthly_budget::ScopeLimits, RequestScope},
+    gateway_routing_policies,
+};
 use ids::{GatewayPrincipalId, GatewayProjectKeyId};
 use serde::{Deserialize, Serialize};
 
@@ -306,7 +310,8 @@ impl Policies {
     pub(super) fn shares_connection(
         &self, catalog: &Catalog, id: &str, scope: RequestScope<'_>,
     ) -> bool {
-        catalog.connection_access.get(id).is_none_or(|access| &access.account == scope.account)
+        super::rehearsal::allow_connection(&catalog.connection_access, id, scope)
+            && catalog.connection_access.get(id).is_none_or(|access| &access.account == scope.account)
             && self.connection_projects(catalog, id).is_none_or(|projects| projects.contains(scope.project))
     }
 
@@ -386,6 +391,38 @@ impl Policies {
         Ok(policies)
     }
 
+    pub(super) async fn load_for_admission<'a>(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        scope: RequestScope<'_>,
+        access: &'a Access,
+        project_inputs: Option<gateway_routing_policies::ProjectInputs>,
+    ) -> ApiResult<(Self, Option<(&'a GatewayPrincipalId, i64, BudgetPeriod)>,
+                    Option<gateway_routing_policies::AdmissionRouting>, bool)> {
+        let Some(principal) = access.service_principal() else {
+            return Ok((Self::load_for(&mut **tx, scope, access).await?, None, None, false));
+        };
+        let (rows, budget, routing, uncapped) = match project_inputs {
+            Some((rows, budget, routing, uncapped)) => {
+                (rows, budget, Some(routing), uncapped)
+            }
+            _ => {
+                let (rows, budget) = gateway_routing_policies::current_for_principal(
+                    tx, scope.account, scope.project, principal,
+                ).await?;
+                (rows, budget, None, false)
+            }
+        };
+        let mut policies = Self::default();
+        for row in rows {
+            policies.set_current(row)?;
+        }
+        policies.subject = PolicySubject {
+            principal: Some(principal.clone()),
+            credential: access.project_credential().cloned(),
+        };
+        Ok((policies, budget.map(|(limit, period)| (principal, limit, period)), routing, uncapped))
+    }
+
     pub fn allows_provider(&self, provider: &Provider) -> bool {
         [&self.organization.policy, &self.project.policy].into_iter().all(|policy| {
             policy.allowed_providers.as_ref().is_none_or(|allowed| allowed.contains(provider))
@@ -400,6 +437,10 @@ impl Policies {
     ) -> ApiResult<Self> {
         let rows =
             gateway_routing_policies::current(exec, scope.account, Some(scope.project)).await?;
+        Self::from_rows(rows)
+    }
+
+    pub(super) fn from_rows(rows: Vec<gateway_routing_policies::PolicyRow>) -> ApiResult<Self> {
         let mut policies = Self::default();
         for row in rows {
             policies.set_current(row)?;

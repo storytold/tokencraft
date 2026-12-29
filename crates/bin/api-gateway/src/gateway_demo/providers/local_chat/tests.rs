@@ -1,14 +1,18 @@
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use axum::{body::Bytes, http::StatusCode, routing::post, Router};
+use axum::{body::Bytes, extract::ConnectInfo, http::StatusCode, routing::post, Router};
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, task::JoinHandle};
 
-use super::{parse, tenant_https_endpoint, Binding, ChatClient};
+use super::{lookup_retention_allowed, parse, tenant_https_endpoint, Binding, ChatClient};
 use crate::gateway_demo::chat_input::{ChatInput, ChatOptions};
+use crate::gateway_demo::data_handling::DataHandling;
 use crate::gateway_demo::providers::chat_transport::{ChatCall, ChatDispatch, SubmitOutcome};
+use db_queries::gateway_requests::chat_recovery::{DEFAULT_WINDOW_SECONDS, MAX_WINDOW_SECONDS};
 
 const SUCCESS: &str =
     r#"{"id":"completion-1","choices":[{"finish_reason":"stop","message":{"content":"ready"}}]}"#;
@@ -25,6 +29,20 @@ fn tenant_chat_transport_rejects_untrusted_endpoint_shapes() {
     ] {
         assert!(tenant_https_endpoint(endpoint).is_err());
     }
+}
+
+#[test]
+fn extended_chat_lookup_requires_retention_that_covers_the_window() {
+    assert!(lookup_retention_allowed(None, DEFAULT_WINDOW_SECONDS));
+    assert!(!lookup_retention_allowed(None, MAX_WINDOW_SECONDS));
+    let mut handling: DataHandling = serde_json::from_value(json!({
+        "retention_purpose": "general_purpose", "retention_seconds": 900,
+    })).unwrap();
+    assert!(!lookup_retention_allowed(Some(&handling), MAX_WINDOW_SECONDS));
+    handling.retention_seconds = Some(u32::from(MAX_WINDOW_SECONDS));
+    assert!(lookup_retention_allowed(Some(&handling), MAX_WINDOW_SECONDS));
+    handling.retention_purpose = None;
+    assert!(!lookup_retention_allowed(Some(&handling), MAX_WINDOW_SECONDS));
 }
 
 fn target(id: &str, port: u16, priority: u8) -> Value {
@@ -148,6 +166,73 @@ async fn call(client: &ChatClient, request_id: &str) -> SubmitOutcome {
             }),
         })
         .await
+}
+
+#[tokio::test]
+async fn chat_reuses_recent_connections_and_replaces_idle_ones() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&peers);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, _body: Bytes| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().unwrap().push(peer);
+                (StatusCode::OK, SUCCESS)
+            }
+        }),
+    );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+    });
+    let client = ChatClient::local(endpoint.parse().unwrap(), None).unwrap();
+    assert!(matches!(call(&client, "first").await, SubmitOutcome::Completed(_)));
+    assert!(matches!(call(&client, "second").await, SubmitOutcome::Completed(_)));
+    tokio::time::sleep(Duration::from_millis(4250)).await;
+    assert!(matches!(call(&client, "third").await, SubmitOutcome::Completed(_)));
+    task.abort();
+
+    let seen = peers.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], seen[1]);
+    assert_ne!(seen[1], seen[2]);
+}
+
+#[tokio::test]
+async fn chat_preserves_an_accepted_post_without_response_headers_as_unconfirmed() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let provider = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut length = None;
+        let mut line = String::new();
+        loop {
+            assert!(socket.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = Some(value.trim().parse().unwrap());
+            }
+            line.clear();
+        }
+        let mut body = vec![0; length.unwrap()];
+        socket.read_exact(&mut body).await.unwrap();
+        let input: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(input["messages"][0]["content"], "test");
+        drop(socket);
+        assert!(tokio::time::timeout(Duration::from_millis(250), listener.accept()).await.is_err());
+    });
+
+    let client = ChatClient::local(endpoint.parse().unwrap(), None).unwrap();
+    let outcome = call(&client, "interrupted").await;
+    provider.await.unwrap();
+    assert!(matches!(outcome, SubmitOutcome::Uncertain("provider_transport_interrupted")));
 }
 
 #[tokio::test]

@@ -1149,6 +1149,7 @@ async fn reconciles_a_direct_artcraft_id_profile_by_subject_after_fresh_sign_in(
   let (base, task) = listen(Router::new().route("/v1/products/tokencraft/*route", route_post(identity_endpoint))
     .with_state(fixture.clone())).await;
   let app = api_gateway::build_router(api_gateway::state::AppState {
+    gateway_read_pool: None,
     craft_identity: Some(Arc::new(CraftIdentity::new(&base, ISSUER, handle(1), APP, SESSION_SECRET, true).unwrap())),
     environment: config::Environment::Prod,
     ..state

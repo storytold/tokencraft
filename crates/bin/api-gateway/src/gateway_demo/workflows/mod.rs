@@ -42,15 +42,21 @@ mod web_search;
 
 const MAX_ACTIVE_RUNS_PER_WORKFLOW: i64 = 10;
 const MAX_ACTIVE_RUNS_PER_APP: i64 = 2;
+const DEFAULT_WORKFLOW_CONCURRENCY: usize = 2;
 
 pub(super) struct Security {
     payloads: SealedBytes,
     key_mac: hmac::Key,
     tools: tool_plugins::Bindings,
     upload_slots: Semaphore,
+    advance_limit: usize,
 }
 
 impl Security {
+    pub(super) fn advance_limit(&self) -> usize {
+        self.advance_limit
+    }
+
     pub fn load() -> anyhow::Result<Option<Arc<Self>>> {
         const WORKFLOW_KEY: &str = "TOKENCRAFT_WORKFLOW_KEY";
         const PAYLOAD_KEY: &str = "TOKENCRAFT_DEMO_PAYLOAD_KEY";
@@ -64,6 +70,13 @@ impl Security {
         };
         let mut security = Self::new(&secret);
         security.tools = tool_plugins::Bindings::load()?;
+        const CONCURRENCY: &str = "TOKENCRAFT_WORKFLOW_CONCURRENCY";
+        if let Some(value) = std::env::var_os(CONCURRENCY) {
+            let max = db_queries::workflows::MAX_WORKFLOW_CLAIM_BATCH;
+            security.advance_limit = value.to_str().and_then(|value| value.parse::<usize>().ok())
+                .filter(|limit| (1..=max).contains(limit))
+                .ok_or_else(|| anyhow::anyhow!("{CONCURRENCY} must be an integer between 1 and {max}"))?;
+        }
         Ok(Some(Arc::new(security)))
     }
 
@@ -73,6 +86,7 @@ impl Security {
             key_mac: hmac::Key::new(hmac::HMAC_SHA256, secret),
             tools: tool_plugins::Bindings::default(),
             upload_slots: Semaphore::new(uploads::MAX_IN_FLIGHT),
+            advance_limit: DEFAULT_WORKFLOW_CONCURRENCY,
         }
     }
 
@@ -188,6 +202,10 @@ pub(super) fn router(security: Arc<Security>) -> Router<AppState> {
             get(endpoints::contract),
         )
         .route(
+            "/v1/projects/:project/workflow-endpoints/:workflow/runs/receipt",
+            get(endpoints::app_receipt),
+        )
+        .route(
             "/v1/projects/:project/workflow-endpoints/:workflow/runs/:run",
             get(endpoints::status),
         )
@@ -211,6 +229,74 @@ pub(super) fn spawn(pool: db::PgPool, config: &DemoConfig) {
             catalog: Arc::clone(&config.catalog),
             providers: config.providers.clone(),
             readiness: Arc::clone(&config.readiness),
+            rehearsal: config.rehearsal.clone(),
         });
     }
+}
+
+pub(super) async fn provision_rehearsal(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rehearsal: &super::rehearsal::Scope,
+    provider_fanout: bool,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    use db_queries::workflows as db;
+    use ids::{WorkflowAppId, WorkflowId};
+    use serde_json::json;
+
+    let security = Security::load()?.ok_or_else(|| anyhow::anyhow!("workflow security is required"))?;
+    let actor = "synthetic-rehearsal";
+    let (title, count, graph) = if provider_fanout {
+        let title = "Synthetic two-image workflow";
+        let nodes = ["first", "second"].map(|step| json!({
+            "id": step, "title": format!("{step} image"), "kind": "image", "model": "rehearsal-media",
+            "max_usd_nanos": 0,
+            "settings": {
+                "prompt": { "source": "request", "field": format!("{step}_prompt") },
+                "aspect_ratio": { "source": "fixed", "value": "1:1" }
+            }
+        }));
+        (title, 16, json!({
+            "schema": 1, "title": title, "max_usd_nanos": 0,
+            "inputs": {
+                "first_prompt": { "title": "First prompt", "kind": "text" },
+                "second_prompt": { "title": "Second prompt", "kind": "text" }
+            },
+            "nodes": nodes,
+            "outputs": { "first_image": "first", "second_image": "second" }
+        }))
+    } else {
+        let title = "Synthetic clock";
+        (title, 1, json!({
+            "schema": 1, "title": title, "max_usd_nanos": 0, "inputs": {},
+            "nodes": [{
+                "id": "clock", "title": "Clock", "kind": "date_time", "model": "", "max_usd_nanos": 0,
+                "settings": {
+                    "timezone": { "source": "fixed", "value": "UTC" },
+                    "format": { "source": "fixed", "value": "rfc3339" }
+                }
+            }],
+            "outputs": { "time": "clock" }
+        }))
+    };
+    serde_json::from_value::<graph::Graph>(graph.clone())?.compile().map_err(anyhow::Error::msg)?;
+    let permissions = ["runs:submit".into(), "runs:read".into()];
+    let mut workflows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let workflow = WorkflowId::generate();
+        let scope = db::Scope { account: &rehearsal.account_id, project: &rehearsal.project_id, workflow: &workflow };
+        let row = db::create_workflow(&mut **tx, db::NewWorkflow { scope, title, draft: &graph, actor }).await?;
+        db::insert_version(&mut **tx, db::NewVersion { scope, version: 1, revision: row.revision, graph: &graph, actor }).await?;
+        db::configure_endpoint(&mut **tx, db::EndpointChange { scope, version: Some(1), paused: false }).await?;
+        let mut keys = Vec::with_capacity(8);
+        for index in 0..8 {
+            let app = WorkflowAppId::generate();
+            db::insert_app(&mut **tx, db::NewApp {
+                scope, id: &app, name: &format!("Synthetic app {}", index + 1), scopes: &permissions, actor,
+            }).await?;
+            keys.push(endpoints::issue_rehearsal(tx, scope, &security, app, actor, rehearsal.expires_at)
+                .await.map_err(|error| anyhow::anyhow!("{}", error.code()))?);
+        }
+        workflows.push(json!({ "id": workflow, "keys": keys }));
+    }
+    Ok(workflows)
 }

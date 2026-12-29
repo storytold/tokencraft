@@ -1,35 +1,43 @@
+use std::net::IpAddr;
+
 use chrono::Utc;
 use ids::{GatewayPrincipalId, GatewayProjectKeyId};
 use sqlx::{Postgres, Transaction};
 
 use crate::gateway_requests::RequestScope;
 
-/// Hold the exact key and principal through a write or receipt replay after checking their current scope.
+pub struct LockedCredential {
+    pub source_allowed: bool,
+    pub retry_after: i64,
+}
+
+/// Hold the exact key and principal after checking their current scope. The
+/// caller holds the account, so its network policy is stable through commit.
 pub async fn lock_credential(
     tx: &mut Transaction<'_, Postgres>,
     scope: RequestScope<'_>,
     key: &GatewayProjectKeyId,
     principal: &GatewayPrincipalId,
     permission: &str,
-) -> sqlx::Result<bool> {
-    let expires_at = sqlx::query_scalar!(
-        r#"SELECT k.expires_at
-           FROM gateway_project_keys k JOIN gateway_service_principals p
-             ON (p.account_id, p.project_id, p.id) = (k.account_id, k.project_id, k.principal_id)
-           JOIN accounts a ON a.id = k.account_id
-           WHERE k.id = $1 AND k.account_id = $2 AND k.project_id = $3 AND k.principal_id = $4
-             AND k.revoked_at IS NULL AND p.revoked_at IS NULL
-             AND public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, k.created_at, k.expires_at)
-             AND $6 = ANY(p.scopes) AND p.client_ref IS NOT DISTINCT FROM $5
-           FOR SHARE OF k, p"#,
-        key.as_str(),
+    source: Option<IpAddr>,
+    debit_submission: bool,
+) -> sqlx::Result<Option<LockedCredential>> {
+    let credential = sqlx::query!(
+        r#"SELECT expires_at AS "expires_at!", source_allowed AS "source_allowed!", retry_after AS "retry_after!"
+           FROM public.gateway_lock_project_credential($1, $2, $3, $4, $5, $6, $7::text::inet, $8)"#,
         scope.account.as_str(),
         scope.project.as_str(),
-        principal.as_str(),
         scope.client_ref,
+        principal.as_str(),
+        key.as_str(),
         permission,
+        source.map(|ip| ip.to_string()),
+        debit_submission,
     )
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(expires_at.is_some_and(|deadline| deadline > Utc::now()))
+    Ok(credential.filter(|row| row.expires_at > Utc::now()).map(|row| LockedCredential {
+        source_allowed: row.source_allowed,
+        retry_after: row.retry_after,
+    }))
 }

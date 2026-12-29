@@ -57,9 +57,14 @@ pub struct ChatError {
     body: ErrorBody,
     headers: HeaderMap,
     admission_rejection: Option<AdmissionRejection>,
+    database_interrupted: bool,
 }
 
 impl ChatError {
+    pub(super) fn database_interrupted(&self) -> bool {
+        self.database_interrupted
+    }
+
     pub(super) fn batch_code(&self) -> &'static str {
         self.body.code
     }
@@ -82,6 +87,7 @@ impl ChatError {
             },
             headers: HeaderMap::new(),
             admission_rejection: None,
+            database_interrupted: false,
         }
     }
 
@@ -148,6 +154,7 @@ impl ChatError {
 
 impl From<ApiError> for ChatError {
     fn from(error: ApiError) -> Self {
+        let database_interrupted = matches!(error, ApiError::DatabaseUnavailable);
         let retry_after = error.retry_after();
         let (status, code, message) = match error {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, "invalid_request", message),
@@ -220,7 +227,7 @@ impl From<ApiError> for ChatError {
             | ApiError::RoutingEvidenceBusy | ApiError::ModelReviewsBusy | ApiError::InputAssetCapacity
             | ApiError::ReceiptRecoveryBusy | ApiError::StatusReadBusy | ApiError::ResultReadBusy
             | ApiError::CancellationBusy | ApiError::ContentMutationBusy | ApiError::ContentReadBusy
-            | ApiError::DatabaseBusy => (
+            | ApiError::DatabaseBusy | ApiError::DatabaseUnavailable => (
                 error.status(), error.code(), error.message().into(),
             ),
             ApiError::ExportCapacity => (
@@ -253,6 +260,7 @@ impl From<ApiError> for ChatError {
             }
         };
         let mut converted = Self::new(status, code, message);
+        converted.database_interrupted = database_interrupted;
         if let Some(retry_after) = retry_after {
             converted.headers.insert(RETRY_AFTER, retry_after);
         }

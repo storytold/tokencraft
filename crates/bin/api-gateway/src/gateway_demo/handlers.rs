@@ -409,6 +409,28 @@ pub async fn recover_receipt(
     Query(scope): Query<ScopeQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    // Enabled only by the disposable scale-cell entrypoint. The regular
+    // single-key route and workflow receipt contract stay unchanged.
+    if let Some(keys) = single_header(&headers, "tokencraft-receipt-keys")? {
+        if std::env::var("TOKENCRAFT_PRIVATE_RECEIPT_BATCH").as_deref() != Ok("1")
+            || headers.contains_key("idempotency-key") || !matches!(&caller, GatewayCaller::Project(_))
+        {
+            return Err(ApiError::BadRequest("invalid receipt lookup headers".into()));
+        }
+        let access = access::resolve(&state, caller, scope, Permission::ReadRequests).await?;
+        let (items, checked_at) = requests::recover_receipt_batch(&state.pool, &access, keys).await?;
+        let mut response = Json(serde_json::json!({
+            "project_id": access.scope().project,
+            "items": items,
+        })).into_response();
+        response.headers_mut().insert("cache-control", HeaderValue::from_static("private, no-store"));
+        response.headers_mut().insert(
+            RECEIPT_CHECKED_AT_HEADER,
+            HeaderValue::from_str(&checked_at.to_rfc3339())
+                .map_err(|_| ApiError::Internal("invalid receipt lookup time".into()))?,
+        );
+        return Ok(response);
+    }
     let session = matches!(&caller, GatewayCaller::Account(Caller::Session(_)));
     let access = access::resolve(&state, caller, scope, Permission::ReadRequests).await?;
     let (request, checked_at) = requests::recover_receipt(&state.pool, &access, idempotency_key(&headers)?).await?;

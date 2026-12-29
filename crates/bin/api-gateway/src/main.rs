@@ -6,6 +6,7 @@ async fn main() -> anyhow::Result<()> {
   let mut args = std::env::args_os().skip(1);
   match args.next() {
     Some(command) if command == "catalog" => return api_gateway::catalog_command(args).await,
+    Some(command) if command == "rehearsal" => return api_gateway::rehearsal_command(args).await,
     Some(command) if command == "--version" => {
       println!(
         "api-gateway {} ({})",

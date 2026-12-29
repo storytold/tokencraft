@@ -42,6 +42,34 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("--context=test-context", run.call_args.args[0])
         self.assertIn("--replicas=4", run.call_args.args[0])
 
+    def test_sustained_api_admissions_scale_only_with_open_admissions_and_writer_headroom(self):
+        api, database = self.sample["api"], self.sample["database"]
+        api.update(admission_active=30, admission_capacity=40)
+        database["additional_connections"] = 9
+        _, state = self.tick({}, 0)
+        action, state = self.tick(state, 30)
+        self.assertEqual(action["reason"], "database connection headroom is below one replica")
+        database["additional_connections"] = 40
+        action, _ = self.tick(state, 45)
+        self.assertEqual((action["role"], action["replicas"], action["reason"]),
+                         ("api", 4, "sustained API admission occupancy"))
+        database["admissions_paused"] = True
+        action, state = self.tick(state, 45)
+        self.assertEqual(action["decision"], "hold")
+        self.assertIsNone(state["roles"]["api"]["high_since"])
+
+    def test_api_admissions_prevent_scale_in_when_cpu_and_sse_are_idle(self):
+        self.sample["api"].update(cpu_fraction=0.3, admission_active=16, admission_capacity=40)
+        state = {}
+        for offset in range(0, 315, 15):
+            action, state = self.tick(state, offset)
+            self.assertEqual(action["decision"], "hold")
+            self.assertIsNone(state["roles"]["api"]["low_since"])
+        self.sample["api"]["admission_active"] = 14
+        for offset in range(315, 616, 15):
+            action, state = self.tick(state, offset)
+        self.assertEqual((action["role"], action["replicas"]), ("api", 2))
+
     def test_worker_scale_out_requires_provider_and_writer_headroom(self):
         self.sample["worker"].update(oldest_ready_age_seconds=61, active_tasks=8, provider_headroom=False)
         _, state = self.tick({}, 0)
@@ -58,6 +86,38 @@ class PolicyTest(unittest.TestCase):
         self.config["connection_budget"] = 60
         action, _ = self.tick(state, 90)
         self.assertEqual((action["role"], action["replicas"]), ("worker", 3))
+
+    def test_worker_scale_out_fits_its_own_pool_when_an_api_replica_cannot(self):
+        del self.config["connections_per_replica"]
+        self.config["connection_budget"] = 112
+        self.config["api"]["connections_per_replica"] = 32
+        self.config["worker"].update(min=1, connections_per_replica=24)
+        self.sample["api"].update(desired=2, ready=2, cpu_fraction=0.90)
+        self.sample["worker"].update(desired=1, ready=1, oldest_ready_age_seconds=31,
+                                     active_tasks=8, provider_headroom=True)
+
+        _, state = self.tick({}, 0)
+        self.sample["database"]["additional_connections"] = 23
+        action, _ = self.tick(state, 30)
+        self.assertEqual(action["decision"], "hold")
+        self.sample["database"]["additional_connections"] = 40
+        action, _ = self.tick(state, 30)
+        self.assertEqual((action["role"], action["expected"], action["replicas"]), ("worker", 1, 2))
+
+        self.sample["worker"]["provider_headroom"] = False
+        action, _ = self.tick(state, 30)
+        self.assertEqual(action["reason"], "database connection headroom is below one replica")
+
+    def test_validate_role_pool_budgets_with_a_shared_default(self):
+        self.config["api"]["connections_per_replica"] = 32
+        self.config["connection_budget"] = 83
+        with self.assertRaisesRegex(ValueError, "connection_budget must be an integer >= 84"):
+            self.tick({}, 0)
+        self.config["connection_budget"] = 84
+        self.assertEqual(self.tick({}, 0)[0]["decision"], "hold")
+        del self.config["connections_per_replica"]
+        with self.assertRaisesRegex(ValueError, "worker.connections_per_replica must be an integer"):
+            self.tick({}, 0)
 
     def test_gap_or_rollout_resets_the_pressure_window(self):
         self.sample["api"]["cpu_fraction"] = 0.90
@@ -219,7 +279,8 @@ class PolicyTest(unittest.TestCase):
             "worker": {"desired": 1, "stable": True, "deployment_version": "21", "probe_urls": ["worker"]},
         }
         probes = {
-            "api": {"role": "api", "instance_id": "a" * 32, "ready": True, "sse_readers": 24, "sse_capacity": 32},
+            "api": {"role": "api", "instance_id": "a" * 32, "ready": True, "sse_readers": 24, "sse_capacity": 32,
+                    "admission_active": 9, "admission_capacity": 10},
             "worker": {"role": "worker", "instance_id": "b" * 32, "ready": True, "provider_tasks": 4, "provider_capacity": 4,
                        "local_bindings": [], "connector_bindings": ["1" * 64],
                        "poll_bindings": ["1" * 64, "2" * 64], "lookup_bindings": ["2" * 64]},
@@ -235,6 +296,7 @@ class PolicyTest(unittest.TestCase):
         })
         self.assertFalse(snapshot["worker"]["provider_headroom"])
         self.assertEqual(snapshot["api"]["sse_readers"], 24)
+        self.assertEqual((snapshot["api"]["admission_active"], snapshot["api"]["admission_capacity"]), (9, 10))
         self.assertEqual(snapshot["worker"]["oldest_ready_age_seconds"], 41)
         self.assertRegex(snapshot["api"]["replica_set"], r"^[0-9a-f]{64}$")
         self.assertIs(snapshot["database"]["admissions_paused"], True)
@@ -260,6 +322,13 @@ class PolicyTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "valid instance ID"):
                 collect(source, "synthetic", "psql")
         query.assert_not_called()
+        probes["alias"].update(instance_id="c" * 32)
+        probes["alias"].pop("admission_active")
+        probes["alias"].pop("admission_capacity")
+        with patch("collect.time.time", return_value=1001), \
+                patch("collect.scrape", side_effect=lambda url, _: probes[url]), \
+                patch("collect.query_database", return_value=database):
+            self.assertNotIn("admission_capacity", collect(source, "synthetic", "psql")["api"])
 
 
 if __name__ == "__main__":

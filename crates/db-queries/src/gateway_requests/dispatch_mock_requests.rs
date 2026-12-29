@@ -5,14 +5,13 @@ use super::queue_turns::QueueLane;
 /// Schedule a deterministic fixture and record its handle in one statement. There is no external IO.
 pub async fn dispatch_mock_requests(pool: &PgPool) -> sqlx::Result<u64> {
     let lane = QueueLane::MockSubmit;
-    let Some(mut tx) = lane.begin(pool).await? else {
-        return Ok(0);
-    };
+    let mut tx = lane.begin(pool).await?;
     let result = sqlx::query!(
         "WITH ranked AS (
            SELECT id, row_number() OVER (PARTITION BY project_id ORDER BY dispatch_after, sid) AS project_position
            FROM gateway_requests r
-           WHERE adapter = 'mock' AND dispatched_at IS NULL AND canceled_at IS NULL AND dispatch_after <= now()
+           WHERE current_setting('tokencraft.queue_claim_lane', true) = $1
+             AND adapter = 'mock' AND dispatched_at IS NULL AND canceled_at IS NULL AND dispatch_after <= now()
              AND NOT EXISTS (
                  SELECT 1 FROM gateway_dispatch_controls control WHERE control.account_id = r.account_id
                    AND (control.pause_all OR r.provider = ANY(control.paused_providers))

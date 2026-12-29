@@ -22,6 +22,33 @@ use crate::middleware::trace_context::{self, TraceContext, TRACE_ID_HEADER};
 use crate::middleware::key_network::{self, TrustedProxyIps};
 use crate::state::AppState;
 
+/// A split API process can receive traffic from the entire cell immediately
+/// after readiness. Open its existing main pool once, before serving. Limit
+/// simultaneous handshakes and leave pool maintenance and failover to SQLx.
+async fn warm_api_pool(pool: &db::PgPool, budget: Duration) -> sqlx::Result<()> {
+  tokio::time::timeout(budget, async {
+    let target = pool.options().get_max_connections() as usize;
+    let mut held = Vec::with_capacity(target);
+    while target - held.len() >= 3 {
+      let (a, b, c) = tokio::try_join!(pool.acquire(), pool.acquire(), pool.acquire())?;
+      held.extend([a, b, c]);
+    }
+    while held.len() < target {
+      held.push(pool.acquire().await?);
+    }
+    // SQLx asynchronously checks connections on release. No request or
+    // background task is allowed to borrow from this pool until boot finishes.
+    drop(held);
+    while pool.num_idle() < target {
+      if pool.is_closed() {
+        return Err(sqlx::Error::PoolClosed);
+      }
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+  }).await.map_err(|_| sqlx::Error::PoolTimedOut)?
+}
+
 /// Connect the DB, build state + router, and serve until shutdown.
 pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
   let role = gateway_demo::ProcessRole::load()?;
@@ -49,7 +76,10 @@ pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
     cfg.google_client_id = None;
     cfg.github_oauth = None;
   }
-  let pool = db::connect(&cfg.database_url).await?;
+  let pool = match (demo.is_some(), role) {
+    (true, _) => db::connect_gateway(&cfg.database_url, gateway_demo::configure_connections(role)?).await?,
+    (false, _) => db::connect(&cfg.database_url).await?,
+  };
   tracing::info!("connected to database");
   if let Some(demo) = &demo {
     let mut connection = pool.acquire().await?;
@@ -64,6 +94,12 @@ pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
       );
     }
     demo.verify_funding_database(&pool, is_hosted).await?;
+    drop(connection);
+    if role == gateway_demo::ProcessRole::Api && warm_api_pool(&pool, Duration::from_secs(2)).await.is_err() {
+      // Spare sockets are an optimization. Normal writer and schema probes
+      // remain authoritative even if the database cannot fill the pool now.
+      tracing::warn!("API database pool warm-up incomplete");
+    }
   }
 
   let addr = SocketAddr::from((listen_ip, cfg.api_gateway_port));
@@ -71,7 +107,7 @@ pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
   if let Some(demo) = &demo {
     gateway_demo::spawn_background_tasks(pool.clone(), demo);
     if role == gateway_demo::ProcessRole::Worker {
-      return serve(listener, gateway_demo::probe_router(demo), role, shutdown).await;
+      return serve(listener, gateway_demo::probe_router(demo, &pool), role, shutdown).await;
     }
   }
 
@@ -82,6 +118,7 @@ pub async fn run(mut cfg: config::Config) -> anyhow::Result<()> {
     None
   };
   let state = AppState {
+    gateway_read_pool: demo.as_ref().map(|_| AppState::gateway_read_pool(&pool)),
     pool,
     jwt: Arc::new(JwtKeys::new(&cfg.session_secret)),
     artcraft,
@@ -405,7 +442,7 @@ fn build_router_inner(
   let router = router.route("/v1/files", post(files::upload_file_handler));
   let router = router.merge(crate::model_reviews::router(demo.as_ref().map(gateway_demo::DemoConfig::scoped_models)));
   let router = match demo {
-    Some(demo) => gateway_demo::mount_api_routes(router, demo),
+    Some(demo) => gateway_demo::mount_api_routes(router, demo, &state.pool),
     None => router,
   }.merge(diagnostics);
   let router = match console_origin.filter(|_| is_hosted) {
@@ -422,4 +459,63 @@ fn build_router_inner(
     .layer(axum::middleware::from_fn_with_state(trusted_key_proxies, key_network::scope))
     .layer(axum::middleware::map_response(crate::middleware::cache_control::apply))
     .with_state(state)
+}
+
+#[cfg(test)]
+mod pool_startup_tests {
+  use super::*;
+  use sqlx::postgres::PgPoolOptions;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  #[tokio::test]
+  async fn closed_pool_fails_without_reopening() {
+    let pool = PgPoolOptions::new().max_connections(3).connect_lazy_with(Default::default());
+    pool.close().await;
+    assert!(matches!(warm_api_pool(&pool, Duration::from_secs(1)).await, Err(sqlx::Error::PoolClosed)));
+  }
+
+  #[tokio::test]
+  #[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
+  async fn primes_only_existing_pool_and_bounds_concurrent_handshakes() {
+    let fixture = db::test_fixtures::create_test_pool().await;
+    for size in [10, 15, 24] {
+      let active = Arc::new(AtomicUsize::new(0));
+      let peak = Arc::new(AtomicUsize::new(0));
+      let high = Arc::clone(&peak);
+      let pool = PgPoolOptions::new()
+        .max_connections(size)
+        .after_connect(move |_, _| {
+          let active = Arc::clone(&active);
+          let high = Arc::clone(&high);
+          Box::pin(async move {
+            high.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+          })
+        })
+        .connect_with(fixture.connect_options().as_ref().clone()).await.unwrap();
+      warm_api_pool(&pool, Duration::from_secs(3)).await.unwrap();
+      assert_eq!(pool.size(), size);
+      assert_eq!(pool.num_idle(), size as usize);
+      assert_eq!(pool.options().get_min_connections(), 0);
+      assert!(peak.load(Ordering::SeqCst) <= 3);
+      assert!(db::is_writable_primary(&mut pool.acquire().await.unwrap()).await.unwrap());
+      pool.close().await;
+    }
+  }
+
+  #[tokio::test]
+  #[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
+  async fn timeout_returns_checked_out_connections() {
+    let fixture = db::test_fixtures::create_test_pool().await;
+    let pool = PgPoolOptions::new().max_connections(4)
+      .connect_with(fixture.connect_options().as_ref().clone()).await.unwrap();
+    let busy = pool.acquire().await.unwrap();
+    assert!(matches!(warm_api_pool(&pool, Duration::from_millis(100)).await, Err(sqlx::Error::PoolTimedOut)));
+    drop(busy);
+    warm_api_pool(&pool, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(pool.num_idle(), 4);
+    pool.close().await;
+  }
 }

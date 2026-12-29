@@ -84,9 +84,11 @@ def hold_routing_policies(psql, directory, env):
 
 
 def verify_fallback_price_authorization(directory, psql, pg_env, account, project):
-    authorize = (ROOT / "crates/db-queries/src/gateway_requests/authorize_provider_submission.sql").read_text()
     fixture = directory / "fallback-price-boundary.sql"
-    fixture.write_text(f"BEGIN;\nPREPARE authorize(text,timestamptz,int,int,text,bigint) AS {authorize};\n" + r"""
+    fixture.write_text(r"""
+        BEGIN;
+        PREPARE authorize(text,timestamptz,int,int,text,bigint) AS
+            SELECT * FROM public.gateway_authorize_provider_submission($1, $2, $3, $4, $5, $6, NULL, NULL, NULL, NULL);
         SELECT clock_timestamp() + interval '60 seconds' AS lease,
                jsonb_build_object(
                    'expires_at', clock_timestamp() + interval '60 seconds',
@@ -254,14 +256,29 @@ def verify_chat_recovery(gateway, directory, settings, session, account, project
         # Reproduce the evidence available for an older claim without a pending marker.
         query("UPDATE gateway_requests SET chat_submission_pending = DEFAULT WHERE id = :'legacy'", **ids)
         query("UPDATE gateway_requests SET created_at = clock_timestamp() - interval '16 minutes' WHERE id = :'aged'", **ids)
+        query("""
+            UPDATE gateway_requests SET dispatched_at = statement_timestamp() - interval '10 seconds',
+                guarded_dispatch_at = statement_timestamp() - interval '10 seconds'
+            WHERE id IN (:'pending', :'sent', :'legacy');
+            UPDATE gateway_provider_runs SET lease_until = statement_timestamp() + interval '30 seconds'
+            WHERE request_id IN (:'pending', :'sent', :'legacy')
+        """, **ids)
         query("UPDATE gateway_provider_runs SET lease_until = clock_timestamp() - interval '1 second' "
-              "WHERE request_id IN (:'sent', :'pending', :'aged', :'legacy')", **ids)
+              "WHERE request_id = :'aged'", **ids)
         stack.enter_context(service("replacement-chat-worker", [gateway], directory, worker, lambda: ready(worker_port)))
 
         wait_for_status(port, pending, auth, "queued", 8)
-        assert query("SELECT md5(request_payload) FROM gateway_provider_runs WHERE request_id = :'pending'", **ids) == payload
+        assert query("SELECT md5(request_payload), lease_until IS NULL FROM gateway_provider_runs "
+                     "WHERE request_id = :'pending'", **ids) == f"{payload}|t"
+        assert query("""
+            SELECT count(*) FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id
+            WHERE r.id IN (:'sent', :'legacy') AND r.dispatched_at IS NOT NULL AND r.uncertain_at IS NULL
+                AND p.lease_until > clock_timestamp()
+        """, **ids) == "2"
         wait_for_status(port, aged, auth, "failed", 8)
         assert query("SELECT error_code FROM gateway_provider_runs WHERE request_id = :'aged'", **ids) == "queued_payload_expired"
+        query("UPDATE gateway_provider_runs SET lease_until = clock_timestamp() - interval '1 second' "
+              "WHERE request_id IN (:'sent', :'legacy')", **ids)
         for ambiguous in (sent, legacy):
             wait_for_status(port, ambiguous, auth, "awaiting_reconciliation", 8)
         assert query("SELECT count(*) FROM gateway_provider_runs WHERE request_id IN (:'sent', :'legacy') "
@@ -272,8 +289,8 @@ def verify_chat_recovery(gateway, directory, settings, session, account, project
         result, _ = call(port, pending["status_url"] + "/result", 200, headers=auth)
         assert result["result"]["text"] == "partner"
         assert supplier.requests == 2
-        print("PASS chat lease recovery preserved the unsent request, expired the aged claim, "
-              "and kept authorized and legacy claims in reconciliation")
+        print("PASS chat lease recovery requeued unsent work before expiry, expired the aged claim, "
+              "and never retried authorized or legacy claims")
 
 
 def verify_paid_chat_fallback(gateway, directory, settings, session, account, project, *, repoint=None):
@@ -647,7 +664,42 @@ def verify_provider_lock_contention(gateway, directory, settings, session, accou
                         body={"model": "example_image", "task": "text_to_image", "prompt": "Claim lock fixture",
                               "count": 1, "aspect_ratio": "1:1"})[0]
 
-        held, healthy = admit(), admit()
+        held = admit()
+        if lane == "parallel claims":
+            query("""
+                INSERT INTO gateway_queue_turns (project_id, lane) VALUES (:'project', 'provider_poll');
+                UPDATE gateway_requests SET dispatched_at = statement_timestamp() WHERE id = :'held';
+                UPDATE gateway_provider_runs SET request_payload = NULL, upstream_handle = request_id,
+                    accepted_at = statement_timestamp(), queue_state = 'in_queue',
+                    poll_after = statement_timestamp(), poll_deadline = statement_timestamp() + interval '1 minute'
+                WHERE request_id = :'held'
+            """, project=project, held=held["id"])
+            with connector.lock:
+                connector.jobs[held["id"]] = 1
+            with hold_database_locks((*psql, "-v", f"project={project}"), directory, pg_env, r"""
+                SELECT turn FROM gateway_queue_turns
+                WHERE project_id = :'project' AND lane = 'provider_poll' FOR UPDATE
+                \gset
+            """):
+                services.enter_context(service("claim-worker", [gateway], directory, worker,
+                                               lambda: call(worker_port, "/ready", (200, 503))[0] is not None))
+                eventually(lambda: query("""
+                    SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                    WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT result_request_id AS %')
+                """) == "t", "the poll claim to wait on its turn row", timeout=5)
+                healthy = admit()
+                eventually(lambda: query("""
+                    SELECT upstream_handle = request_id FROM gateway_provider_runs WHERE request_id = :'id'
+                """, id=healthy["id"]) == "t",
+                           "an independent submission to reach the connector while the poll claim waits", timeout=4)
+            for receipt in (held, healthy):
+                wait_for_status(port, receipt, auth, "succeeded", 5)
+            with connector.lock:
+                assert all(connector.jobs[receipt["id"]] == 1 for receipt in (held, healthy))
+            print("PASS an independent submission reached the connector while a poll claim waited, and both completed once")
+            return
+
+        healthy = admit()
         if lane == "queue expiry":
             query("""
                 UPDATE gateway_requests SET created_at = statement_timestamp() - interval '16 minutes'
@@ -1025,6 +1077,30 @@ def verify(gateway, directory, settings, session, account, project):
                 assert connector.jobs[request] == 1
             print(f"PASS a {gate} committed after claim requeued the job before sending it")
 
+        with hold_database_locks((*psql, "-v", f"account={account}"), directory, pg_env, r"""
+            SELECT pg_advisory_xact_lock(hashtextextended('gateway_dispatch_boundary:' || :'account', 0)) AS held
+            \gset
+            UPDATE gateway_dispatch_controls SET revision = revision + 1, paused_providers = ARRAY['self_hosted']
+            WHERE account_id = :'account';
+        """, commit=True):
+            pending = submit("boundary_image", key="dispatch-boundary-snapshot", prompt="Healthy follow-on")
+            eventually(lambda: query("""
+                SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event = 'advisory'
+                  AND query LIKE '%FROM public.gateway_authorize_provider_submission(%')
+            """) == "t", "an ordinary send to wait in its database authorization", timeout=5)
+        dispatch_revision += 1
+        eventually(lambda: query("""
+            SELECT r.dispatched_at IS NULL AND r.connector_submit_started_at IS NULL AND p.lease_until IS NULL
+            FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id WHERE r.id = :'request'
+        """, request=pending["id"]) == "t", "the pause to prevent the waiting provider send", timeout=5)
+        with connector.lock:
+            assert connector.jobs[pending["id"]] == 0
+        set_paused(False)
+        wait_for_status(port, pending, auth, "succeeded", 8)
+        with connector.lock:
+            assert connector.jobs[pending["id"]] == 1
+        print("PASS authorization observed a pause committed while it waited for the dispatch boundary")
+
         connector.started.clear()
         connector.release.clear()
         retry = submit("restart_retry_image", key="lease-before-retry", prompt="Recover retry")
@@ -1284,7 +1360,7 @@ def main():
     args = parser.parse_args()
     with TemporaryDirectory(prefix="tokencraft-provider-throttle-") as directory:
         rehearse(args.gateway.resolve(strict=True), args.admin.resolve(strict=True), Path(directory), verification=verify)
-    for lane in ("submission", "polling", "saturated polling", "queue expiry", "poll expiry"):
+    for lane in ("parallel claims", "submission", "polling", "saturated polling", "queue expiry", "poll expiry"):
         with TemporaryDirectory(prefix="tokencraft-provider-lock-") as directory:
             rehearse(args.gateway.resolve(strict=True), args.admin.resolve(strict=True), Path(directory),
                      verification=partial(verify_provider_lock_contention, lane=lane))

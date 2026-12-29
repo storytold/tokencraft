@@ -1,4 +1,4 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use axum::{
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
@@ -11,18 +11,55 @@ use tokio::sync::Semaphore;
 
 use super::{
     process::ProcessRole,
-    providers::{ProviderRuntime, MAX_PROVIDER_TASKS, MAX_SSE_READERS},
+    providers::ProviderRuntime,
     readiness::{Readiness, SetupChecks},
     read_capacity::{ReadCapacity, ReadSignals},
 };
 
 type ProbeMac = Hmac<Sha256>;
 
-// The ten-connection pool leaves two slots outside the shared budget.
-// Cancellations and credential checks can each claim one.
-pub(super) const SHARED_POOL_LIMIT: usize = 8;
+const DEFAULT_CONNECTIONS: usize = 10;
+static CONNECTIONS: OnceLock<usize> = OnceLock::new();
+
+fn pool_variable(role: ProcessRole) -> &'static str {
+    match role {
+        ProcessRole::Worker => "TOKENCRAFT_WORKER_DATABASE_CONNECTIONS",
+        ProcessRole::Api | ProcessRole::Combined => "TOKENCRAFT_API_DATABASE_CONNECTIONS",
+    }
+}
+
+// Worker processes admit workflow children through the same bounded lanes.
+// Size those lanes from the actual local pool, even when the API runs elsewhere.
+pub(crate) fn configure_connections(role: ProcessRole) -> anyhow::Result<u32> {
+    let connections = connection_limit(pool_variable(role))?;
+    CONNECTIONS.set(connections).map_err(|_| anyhow::anyhow!("gateway database budget already configured"))?;
+    Ok(connections as u32)
+}
+
+#[test]
+fn connection_budgets_follow_the_pool_owner() {
+    assert_eq!(pool_variable(ProcessRole::Worker), "TOKENCRAFT_WORKER_DATABASE_CONNECTIONS");
+    for role in [ProcessRole::Api, ProcessRole::Combined] {
+        assert_eq!(pool_variable(role), "TOKENCRAFT_API_DATABASE_CONNECTIONS");
+    }
+}
+
+fn connection_limit(name: &str) -> anyhow::Result<usize> {
+    match std::env::var(name) {
+        Ok(value) => value.parse::<usize>().ok().filter(|value| (10..=24).contains(value))
+            .ok_or_else(|| anyhow::anyhow!("{name} must be an integer from 10 through 24")),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CONNECTIONS),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// Preserve one connection each for cancellation and credential checks.
+pub(super) fn shared_pool_limit() -> usize {
+    CONNECTIONS.get().copied().unwrap_or(DEFAULT_CONNECTIONS) - 2
+}
+
 pub(super) static POOL_SLOTS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(SHARED_POOL_LIMIT)));
+    LazyLock::new(|| Arc::new(Semaphore::new(shared_pool_limit())));
 
 pub(super) struct Access {
     expected: [u8; 32],
@@ -72,13 +109,20 @@ impl Access {
 #[derive(Serialize)]
 pub(super) struct Signals {
     role: &'static str,
+    worker_lanes: Option<&'static str>,
     instance_id: String,
     ready: bool,
     checks: SetupChecks,
+    activity: super::readiness::Activity,
+    database_pool_capacity: u32,
+    database_pool_connections: u32,
+    database_pool_idle: usize,
     sse_readers: Option<usize>,
     sse_capacity: Option<usize>,
     provider_tasks: Option<usize>,
     provider_capacity: Option<usize>,
+    workflow_tasks: Option<usize>,
+    workflow_capacity: Option<usize>,
     #[serde(flatten)]
     reads: Option<ReadSignals>,
     #[serde(flatten)]
@@ -91,6 +135,7 @@ pub(super) struct Signals {
 
 pub(super) async fn inspect(
     Extension(access): Extension<Arc<Access>>,
+    Extension(pool): Extension<db::PgPool>,
     Extension(readiness): Extension<Arc<Readiness>>,
     Extension(providers): Extension<Option<Arc<ProviderRuntime>>>,
     Extension(read_capacity): Extension<ReadCapacity>,
@@ -102,21 +147,29 @@ pub(super) async fn inspect(
 
     let role = readiness.role();
     let streams = providers.as_ref().filter(|_| role.serves_api());
-    let worker = providers.as_ref().filter(|_| role.runs_workers());
+    let worker = providers.as_ref().filter(|_| readiness.runs_request_workers());
+    let workflow_capacity = readiness.workflow_capacity();
     Ok(Json(Signals {
         role: match role {
             ProcessRole::Combined => "combined",
             ProcessRole::Api => "api",
             ProcessRole::Worker => "worker",
         },
+        worker_lanes: readiness.worker_lanes().map(super::process::WorkerLanes::as_str),
         instance_id: access.instance_id.clone(),
         ready: readiness.traffic_ready(),
         checks: readiness.snapshot(true),
+        activity: readiness.activity(),
+        database_pool_capacity: pool.options().get_max_connections(),
+        database_pool_connections: pool.size(),
+        database_pool_idle: pool.num_idle(),
         sse_readers: streams
-            .map(|runtime| MAX_SSE_READERS.saturating_sub(runtime.streams.available_permits())),
-        sse_capacity: streams.map(|_| MAX_SSE_READERS),
+            .map(|runtime| runtime.stream_limit.saturating_sub(runtime.streams.available_permits())),
+        sse_capacity: streams.map(|runtime| runtime.stream_limit),
         provider_tasks: worker.map(|_| readiness.provider_tasks()),
-        provider_capacity: worker.map(|_| MAX_PROVIDER_TASKS),
+        provider_capacity: worker.map(|runtime| runtime.task_limit),
+        workflow_tasks: workflow_capacity.map(|_| readiness.workflow_tasks()),
+        workflow_capacity,
         reads: role.serves_api().then(|| read_capacity.signals()),
         writes: super::write_capacity::signals(),
         local_bindings: worker

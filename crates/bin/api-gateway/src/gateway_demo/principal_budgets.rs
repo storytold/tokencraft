@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use db_queries::{
     account_audit_logs::{self, NewAccountAuditLog},
     gateway_projects::principal_budget::{self, BudgetPeriod, PrincipalBudget},
-    gateway_requests::{monthly_budget, RequestScope},
+    gateway_requests::monthly_budget,
 };
 use enums::AuditEvent;
 use ids::{AccountId, GatewayPrincipalId, GatewayProjectId};
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::{
-    access::{self, Access},
+    access,
     client_budgets::required_limit,
     projects::{managed_project, OrganizationQuery},
     routing_policy::MAX_MONTHLY_BUDGET_NANOS,
@@ -152,19 +152,6 @@ pub(super) async fn update(
     access::lock_browser_account_admin(&mut tx, &auth, &account).await?;
     tx.commit().await?;
     Ok(Json(report))
-}
-
-pub(super) async fn admission_limit<'a>(
-    conn: &mut sqlx::PgConnection,
-    access: &'a Access,
-    scope: RequestScope<'_>,
-) -> sqlx::Result<Option<(&'a GatewayPrincipalId, i64, BudgetPeriod)>> {
-    let Some(principal) = access.service_principal() else {
-        return Ok(None);
-    };
-    Ok(principal_budget::find(conn, scope.account, scope.project, principal)
-        .await?
-        .and_then(|budget| budget.limit_usd_nanos.map(|limit| (principal, limit, budget.period))))
 }
 
 async fn view(

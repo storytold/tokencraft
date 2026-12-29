@@ -114,17 +114,25 @@ export function forwardCraftAuth(env, request) {
   }));
 }
 
-export function gatewayRuntime(env) {
+export function gatewayRuntime(env, role = "combined", workerLanes) {
   const { DATABASE_URL, SESSION_SECRET, TOKENCRAFT_DEMO_PAYLOAD_KEY, CONSOLE_ORIGIN } = env;
   const catalog = env.TOKENCRAFT_PROVIDER_CATALOG;
   const artcraft = env.TOKENCRAFT_ARTCRAFT_INFERENCE;
-  const usesConnectors = Boolean(catalog || artcraft);
+  const rehearsal = env.TOKENCRAFT_REHEARSAL_SCOPE;
+  const databaseConnections = env.TOKENCRAFT_API_DATABASE_CONNECTIONS;
+  const streamConcurrency = env.TOKENCRAFT_API_STREAM_CONCURRENCY;
+  const providerConcurrency = env.TOKENCRAFT_PROVIDER_CONCURRENCY;
+  const workflowConcurrency = env.TOKENCRAFT_WORKFLOW_CONCURRENCY;
+  const usesConnectors = Boolean(catalog || artcraft || rehearsal);
   const walletServiceId = env.TOKENCRAFT_CRAFT_WALLET_VPC_SERVICE_ID;
   if (walletServiceId && (!env.CRAFT_WALLET?.fetch ||
       !/^[A-Za-z0-9_-]{43}$/.test(env.TOKENCRAFT_CRAFT_WALLET_KEY ?? ""))) {
     throw new Error("Craft Wallet read-only billing requires the private binding and app key");
   }
   const staging = env.TOKENCRAFT_CLOUDFLARE_PROFILE === "staging";
+  if (rehearsal && env.TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS !== "true") {
+    throw new Error("Rehearsal requires global BYOK and Workflows to remain disabled");
+  }
   if (!DATABASE_URL || !SESSION_SECRET || !TOKENCRAFT_DEMO_PAYLOAD_KEY || !CONSOLE_ORIGIN) {
     throw new Error("TokenCraft gateway settings are missing");
   }
@@ -147,7 +155,8 @@ export function gatewayRuntime(env) {
       FOUNDATION_ENV: staging ? "staging" : "production",
       API_GATEWAY_PORT: String(gatewayPort),
       TOKENCRAFT_LISTEN_IP: "0.0.0.0",
-      TOKENCRAFT_PROCESS_ROLE: "combined",
+      TOKENCRAFT_PROCESS_ROLE: role,
+      ...(workerLanes && { TOKENCRAFT_WORKER_LANES: workerLanes }),
       TOKENCRAFT_CORE_CATALOG: "/tmp/tokencraft-catalog.json",
       APP_BASE_URL: CONSOLE_ORIGIN,
       COOKIE_SECURE: "true",
@@ -170,6 +179,14 @@ export function gatewayRuntime(env) {
         TOKENCRAFT_DISABLE_BYOK_AND_WORKFLOWS: "true",
       }),
       ...(usesConnectors && { TOKENCRAFT_QUEUE_STATE_ORIGIN: `http://${journalHost}` }),
+      ...(rehearsal && { TOKENCRAFT_REHEARSAL_SCOPE: rehearsal }),
+      ...(databaseConnections && { TOKENCRAFT_API_DATABASE_CONNECTIONS: databaseConnections }),
+      ...(role === "worker" && env.TOKENCRAFT_WORKER_DATABASE_CONNECTIONS && {
+        TOKENCRAFT_WORKER_DATABASE_CONNECTIONS: env.TOKENCRAFT_WORKER_DATABASE_CONNECTIONS,
+      }),
+      ...(streamConcurrency && { TOKENCRAFT_API_STREAM_CONCURRENCY: streamConcurrency }),
+      ...(providerConcurrency && { TOKENCRAFT_PROVIDER_CONCURRENCY: providerConcurrency }),
+      ...(workflowConcurrency && { TOKENCRAFT_WORKFLOW_CONCURRENCY: workflowConcurrency }),
       ...(catalog && { FAL_KEY: env.FAL_KEY, TOKENCRAFT_PROVIDER_CATALOG: catalog }),
       ...(artcraft && {
         TOKENCRAFT_ARTCRAFT_INFERENCE: artcraft,
@@ -200,6 +217,7 @@ async function nameForRuntime(env) {
     "tokencraft/cloudflare-gateway/v1", env.SOURCE_REVISION, env.TOKENCRAFT_GATEWAY_IMAGE,
     env.TOKENCRAFT_CRAFT_IDENTITY_VPC_SERVICE_ID, env.TOKENCRAFT_CRAFT_IDENTITY_ORIGIN, runtime,
     env.TOKENCRAFT_CRAFT_IDENTITY_SECRET,
+    ...(env.TOKENCRAFT_WORKER_DATABASE_CONNECTIONS ? [env.TOKENCRAFT_WORKER_DATABASE_CONNECTIONS] : []),
   ]));
   const signature = await crypto.subtle.sign("HMAC", key, identity);
   const digest = Array.from(new Uint8Array(signature, 0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");

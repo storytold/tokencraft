@@ -226,6 +226,7 @@
 !deploy/container/Dockerfile
 !deploy/container/run-demo.sh
 !deploy/container/provider-pilot.mjs
+!deploy/container/rehearsal-provider.mjs
 !deploy/cloudflare/artcraft-inference.json
 !deploy/cloudflare/provider-pilot.json
 !scripts/native_package.py

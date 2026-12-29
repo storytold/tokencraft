@@ -3,7 +3,10 @@ WITH active AS (
     FROM gateway_provider_runs p
     JOIN gateway_requests r ON r.id = p.request_id
     CROSS JOIN LATERAL (
-        SELECT least(p.poll_deadline, CASE WHEN p.accepted_at IS NULL THEN p.lease_until END) AS at
+        SELECT least(p.poll_deadline,
+                     CASE WHEN p.accepted_at IS NULL AND p.chat_recovery_attempt IS NULL
+                      AND (p.connector_attempt IS NULL OR p.poll_deadline IS NULL)
+                          THEN p.lease_until END) AS at
     ) deadline
     WHERE deadline.at IS NOT NULL AND deadline.at <= statement_timestamp()
       AND (

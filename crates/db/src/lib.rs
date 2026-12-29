@@ -41,12 +41,38 @@ pub fn verify_hosted_url(database_url: &str) -> Result<()> {
 
 /// Open a connection pool.
 pub async fn connect(database_url: &str) -> Result<PgPool> {
+    connect_with_limit(database_url, 10).await
+}
+
+/// Open a connection pool with the requested budget and standard health checks.
+pub async fn connect_with_limit(database_url: &str, max_connections: u32) -> Result<PgPool> {
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(max_connections)
         .acquire_time_level(log::LevelFilter::Debug)
         .connect(database_url)
         .await?;
     Ok(pool)
+}
+
+/// Recheck idle connections while keeping an extra network round trip off warm
+/// API and worker checkouts. Transaction errors still use the gateway's normal
+/// reconnect and replay handling.
+pub async fn connect_gateway(database_url: &str, max_connections: u32) -> Result<PgPool> {
+    use sqlx::Connection;
+    use std::time::Duration;
+
+    Ok(PgPoolOptions::new()
+        .max_connections(max_connections)
+        .test_before_acquire(false)
+        .acquire_time_level(log::LevelFilter::Debug)
+        .before_acquire(|connection, meta| Box::pin(async move {
+            if meta.idle_for >= Duration::from_secs(1) {
+                connection.ping().await?;
+            }
+            Ok(true)
+        }))
+        .connect(database_url)
+        .await?)
 }
 
 /// Apply all pending migrations (used by `admin-cli migrate`).

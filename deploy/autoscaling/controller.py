@@ -50,9 +50,14 @@ def validate_config(config):
     for field in ("cell", "context", "namespace"):
         if not isinstance(config[field], str) or not config[field].strip():
             raise ValueError(f"{field} must be a nonempty string")
-    per_replica = integer(config["connections_per_replica"], "connections_per_replica", minimum=10)
+    shared_limit = None
+    if "connections_per_replica" in config:
+        shared_limit = integer(config["connections_per_replica"], "connections_per_replica", minimum=10)
+    per_replica = {}
     for role in ROLES:
         settings = config[role]
+        per_replica[role] = integer(settings.get("connections_per_replica", shared_limit),
+                                    f"{role}.connections_per_replica", minimum=10)
         lower = integer(settings["min"], f"{role}.min", minimum=1)
         upper = integer(settings["max"], f"{role}.max", minimum=lower)
         if upper > 1000:
@@ -67,8 +72,9 @@ def validate_config(config):
     service = config["api"].get("admission_service")
     if service is not None and (not isinstance(service, str) or not ADMISSION_SERVICE.fullmatch(service)):
         raise ValueError("api.admission_service must be a libpq service name")
-    minimum_connections = sum(config[role]["min"] for role in ROLES) * per_replica
+    minimum_connections = sum(config[role]["min"] * per_replica[role] for role in ROLES)
     integer(config["connection_budget"], "connection_budget", minimum=minimum_connections)
+    return per_replica
 
 
 def signals(snapshot, admissions_open):
@@ -90,6 +96,12 @@ def signals(snapshot, admissions_open):
     cpu = cpu_utilization(api["cpu_fraction"])
     readers = integer(api["sse_readers"], "api.sse_readers")
     reader_slots = integer(api["sse_capacity"], "api.sse_capacity", minimum=readers)
+    admission_fraction = 0.0
+    if "admission_active" in api or "admission_capacity" in api:
+        admissions = integer(api.get("admission_active"), "api.admission_active")
+        admission_slots = integer(api.get("admission_capacity"), "api.admission_capacity", minimum=max(1, admissions))
+        admission_fraction = admissions / admission_slots
+    admission_pressure = admissions_open and admission_fraction >= 0.75
     tasks = integer(worker["active_tasks"], "worker.active_tasks")
     task_slots = integer(worker["task_capacity"], "worker.task_capacity", minimum=tasks)
     age = integer(worker["oldest_ready_age_seconds"], "worker.oldest_ready_age_seconds")
@@ -99,9 +111,9 @@ def signals(snapshot, admissions_open):
 
     return {
         "api": (
-            cpu >= 0.70 or (reader_slots > 0 and readers / reader_slots >= 0.75),
-            admissions_open and cpu <= 0.35 and readers == 0,
-            "sustained API CPU or SSE occupancy",
+            cpu >= 0.70 or (reader_slots > 0 and readers / reader_slots >= 0.75) or admission_pressure,
+            admissions_open and cpu <= 0.35 and readers == 0 and admission_fraction <= 0.35,
+            "sustained API admission occupancy" if admission_pressure else "sustained API CPU or SSE occupancy",
         ),
         "worker": (
             age >= 15 and task_slots > 0 and tasks / task_slots >= 0.75 and headroom,
@@ -118,7 +130,7 @@ def fresh(sampled_at, now):
 
 def decide(config, snapshot, previous, now):
     """Return an optional action and the next observation state."""
-    validate_config(config)
+    per_replica = validate_config(config)
     if previous and previous.get("cell") != config["cell"]:
         raise ValueError("controller state belongs to another cell")
     state = {
@@ -158,13 +170,14 @@ def decide(config, snapshot, previous, now):
         pressure = signals(snapshot, paused is False)
     except ValueError as error:
         return hold(str(error))
-    reserved = sum(snapshot[role]["desired"] for role in ROLES) * config["connections_per_replica"]
+    reserved = sum(snapshot[role]["desired"] * per_replica[role] for role in ROLES)
     remaining = min(free_connections, config["connection_budget"] - reserved)
 
     continuity = (previous.get("database_primary") is True and prior_at is not None
                   and sampled_at - prior_at <= MAX_SAMPLE_AGE)
     elapsed = now - state["last_action_at"] if state["last_action_at"] is not None else math.inf
     actions = []
+    blocked_by_connections = False
     for role, (high, low, reason) in pressure.items():
         settings = config[role]
         count = snapshot[role]["desired"]
@@ -182,13 +195,16 @@ def decide(config, snapshot, previous, now):
             "desired": count, "replica_set": replica_set, "high_since": high_since, "low_since": low_since,
         }
         if high and sampled_at - high_since >= UP_WINDOW and elapsed >= UP_COOLDOWN and count < settings["max"]:
-            if remaining >= config["connections_per_replica"]:
+            if remaining >= per_replica[role]:
                 actions.append((0, high_since, role == state["last_scaled_role"], role, count + 1, reason))
+            else:
+                blocked_by_connections = True
         if low and settings.get("allow_scale_in", False) and role == "api" and count > settings["min"]:
             if sampled_at - low_since >= DOWN_WINDOW and elapsed >= DOWN_COOLDOWN:
-                actions.append((1, low_since, False, role, count - 1, "sustained low API CPU and no active SSE readers"))
+                actions.append((1, low_since, False, role, count - 1,
+                                "sustained low API CPU and admission occupancy with no active SSE readers"))
     if not actions:
-        if remaining < config["connections_per_replica"]:
+        if blocked_by_connections or remaining < min(per_replica.values()):
             return {"decision": "hold", "reason": "database connection headroom is below one replica"}, state
         if paused is not False and config["api"].get("allow_scale_in") and snapshot["api"]["desired"] > config["api"]["min"]:
             return hold("API scale-in requires a fresh observation of open admissions")

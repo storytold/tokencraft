@@ -1,3 +1,8 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
+
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue},
@@ -5,23 +10,28 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Days, NaiveDate, Utc};
-use db_queries::gateway_requests::{report_usage, UsageClassification, UsageFilter, UsageRow};
-use ids::GatewayProjectId;
+use db_queries::gateway_requests::{report_usage, usage_buckets, UsageClassification, UsageFilter, UsageRow};
+use ids::{AccountId, GatewayProjectId};
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
 use super::access::{self, Access, GatewayCaller, Permission, ScopeQuery};
 use super::catalog::{alternate_model_id, valid_identifier, Provider};
 use super::read_capacity::ReadCapacity;
+use super::readiness::Readiness;
 use super::requests::validate_app_ref;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
+mod buckets;
 mod csv;
 pub(super) mod response_cache;
 
 const DEFAULT_PAGE_SIZE: u16 = 50;
 const MAX_REPORT_DAYS: u16 = 92;
 const MAX_EXPORT_GROUPS: u16 = 2_000;
+const MAX_SHARED_SUMMARIES: usize = 64;
+const MAX_SUMMARY_CALLERS: usize = 32;
 // A one-group page can end at the null group, before any named key.
 const UNATTRIBUTED_CURSOR: &str = "!";
 const PAIRED_CURSOR_PREFIX: &str = "g2~";
@@ -201,7 +211,7 @@ impl From<UsageRow> for UsageMetrics {
     }
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 struct UsageGroup {
     key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -215,7 +225,7 @@ struct UsageGroup {
     metrics: UsageMetrics,
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 pub struct UsageReport {
     #[schema(value_type = String)]
     project_id: GatewayProjectId,
@@ -268,11 +278,12 @@ impl UsageReport {
 pub async fn report(
     State(state): State<AppState>,
     Extension(capacity): Extension<ReadCapacity>,
+    Extension(readiness): Extension<Arc<Readiness>>,
     caller: GatewayCaller,
     Query(query): Query<UsageQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<UsageReport>> {
-    authorized_report(&state, &capacity, caller, query, headers, ReportSize::Page).await.map(Json)
+    authorized_report(&state, &capacity, caller, query, headers, ReportSize::Page, Some(&readiness)).await.map(Json)
 }
 
 #[utoipa::path(
@@ -296,7 +307,7 @@ pub(super) async fn report_csv(
     Query(query): Query<UsageQuery>,
     headers: HeaderMap,
 ) -> ApiResult<([(header::HeaderName, HeaderValue); 2], String)> {
-    let report = authorized_report(&state, &capacity, caller, query, headers, ReportSize::Export).await?;
+    let report = authorized_report(&state, &capacity, caller, query, headers, ReportSize::Export, None).await?;
     let filename = format!("attachment; filename=\"tokencraft-usage-{}.csv\"", report.window.from);
     let filename = HeaderValue::from_str(&filename)
         .map_err(|_| ApiError::Internal("could not name the usage export".into()))?;
@@ -309,6 +320,53 @@ pub(super) async fn report_csv(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportSize { Page, Export }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct SummaryScope {
+    account: AccountId,
+    project: GatewayProjectId,
+    client: Option<String>,
+    from: NaiveDate,
+    to: NaiveDate,
+}
+
+// Only concurrent default JSON reports share a snapshot. The map never owns
+// a result, so the next cohort observes a new database snapshot.
+#[derive(Default)]
+pub(super) struct SharedSummaries {
+    active: Mutex<HashMap<SummaryScope, Weak<OnceCell<UsageReport>>>>,
+    buckets: buckets::BucketWarmers,
+}
+
+impl SharedSummaries {
+    fn join(&self, key: SummaryScope) -> ApiResult<Option<Arc<OnceCell<UsageReport>>>> {
+        let mut active = self.active.lock().unwrap();
+        if let Some(report) = active.get(&key).and_then(Weak::upgrade) {
+            return if Arc::strong_count(&report) <= MAX_SUMMARY_CALLERS {
+                Ok(Some(report))
+            } else {
+                Err(ApiError::UsageCapacity)
+            };
+        }
+        active.retain(|_, report| report.strong_count() != 0);
+        if active.len() >= MAX_SHARED_SUMMARIES {
+            return Ok(None);
+        }
+        let report = Arc::new(OnceCell::new());
+        active.insert(key, Arc::downgrade(&report));
+        Ok(Some(report))
+    }
+}
+
+impl UsageQuery {
+    fn is_default_summary(&self) -> bool {
+        matches!(self, Self {
+            from: None, to: None, client_ref: None, app_ref: None, api_key_ref: None,
+            credential_id: None, provider: None, model: None, group_by: GroupBy::Provider,
+            secondary_group_by: None, after: None, limit: None, ..
+        })
+    }
+}
+
 async fn authorized_report(
     state: &AppState,
     capacity: &ReadCapacity,
@@ -316,17 +374,59 @@ async fn authorized_report(
     mut query: UsageQuery,
     headers: HeaderMap,
     size: ReportSize,
+    readiness: Option<&Arc<Readiness>>,
 ) -> ApiResult<UsageReport> {
     let requested = ScopeQuery {
         account_id: query.account_id.take(),
         project_id: query.project_id.take(),
     };
     let access = access::resolve(state, caller, requested, Permission::ReadUsage).await?;
-    let report = aggregate(&state.pool, capacity, &access, query, size, None).await?;
+    let summary_scope = if size == ReportSize::Page && query.is_default_summary() {
+        let scope = access.for_client(None)?;
+        let window = ReportWindow::resolve(None, None)?;
+        query.from = Some(window.from);
+        query.to = Some(window.to);
+        Some(SummaryScope {
+            account: scope.account.clone(),
+            project: scope.project.clone(),
+            client: scope.client_ref.map(str::to_owned),
+            from: window.from,
+            to: window.to,
+        })
+    } else {
+        None
+    };
+    let summaries = capacity.summaries();
+    let project_summary = summary_scope.as_ref().filter(|key| key.client.is_none());
+    let bucketed = project_summary.is_some_and(|key| summaries.buckets.prefer_snapshot(key));
+    let shared = summary_scope.as_ref().map(|key| summaries.join(key.clone())).transpose()
+        .map_err(|error| capacity.reject_usage(error))?.flatten();
+    let report = match shared {
+        Some(report) => report.get_or_try_init(|| aggregate(&state.pool, capacity, &access, query, size, None, bucketed))
+            .await.cloned(),
+        None => aggregate(&state.pool, capacity, &access, query, size, None, bucketed).await,
+    };
+    let report = match report {
+        Err(ApiError::UsageReportTimeout) => {
+            if let (Some(readiness), Some(key)) = (readiness, project_summary) {
+                summaries.buckets.schedule(&state.pool, capacity, readiness, key.clone(), false);
+            }
+            return Err(ApiError::UsageReportTimeout);
+        }
+        result => result?,
+    };
     let current = access::ReadRecheck { state, headers }
         .authorize(access.scope(), Permission::ReadUsage)
         .await?;
-    report.confirm_scope(&current)
+    let report = report.confirm_scope(&current)?;
+    if let Some(key) = project_summary {
+        if report.totals.requests < buckets::MIN_RECEIPTS {
+            summaries.buckets.record_small_report(key);
+        } else if let Some(readiness) = readiness {
+            summaries.buckets.schedule(&state.pool, capacity, readiness, key.clone(), true);
+        }
+    }
+    Ok(report)
 }
 
 pub(super) async fn report_for(
@@ -336,7 +436,7 @@ pub(super) async fn report_for(
     query: UsageQuery,
     classification: Option<UsageClassification<'_>>,
 ) -> ApiResult<UsageReport> {
-    aggregate(pool, capacity, access, query, ReportSize::Page, classification).await
+    aggregate(pool, capacity, access, query, ReportSize::Page, classification, false).await
 }
 
 async fn aggregate(
@@ -346,6 +446,7 @@ async fn aggregate(
     query: UsageQuery,
     size: ReportSize,
     classification: Option<UsageClassification<'_>>,
+    bucketed: bool,
 ) -> ApiResult<UsageReport> {
     if query.account_id.is_some() || query.project_id.is_some() {
         return Err(ApiError::BadRequest("usage scope comes from authorization".into()));
@@ -390,12 +491,17 @@ async fn aggregate(
         after: after.as_ref().map(|(primary, secondary)| (primary.as_deref(), secondary.as_deref())),
         classification,
     };
-    let mut rows = capacity
-        .usage(pool, async |connection| {
-            report_usage(connection, scope, filter, i64::from(page_size) + 2).await
-        })
-        .await?
-        .into_iter();
+    let limit = i64::from(page_size) + 2;
+    let rows = if bucketed {
+        capacity.usage_snapshot(pool, async |connection| {
+            usage_buckets::report(connection, scope, filter.from, filter.to, limit).await
+        }).await?
+    } else {
+        capacity.usage(pool, async |connection| {
+            report_usage(connection, scope, filter, limit).await
+        }).await?
+    };
+    let mut rows = rows.into_iter();
     let totals = rows
         .next()
         .filter(|row| row.is_total)
@@ -474,4 +580,63 @@ fn encode_cursor(group: &UsageGroup, group_by: GroupBy, secondary: Option<GroupB
     let bytes = serde_json::to_vec(&(group_by, secondary, &group.key, group.secondary_key.as_ref().and_then(Option::as_ref)))
         .map_err(|_| ApiError::Internal("could not encode the usage group cursor".into()))?;
     Ok(format!("{PAIRED_CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_summaries_share_only_an_active_matching_scope() {
+        let reports = SharedSummaries::default();
+        let account = AccountId::generate();
+        let project = GatewayProjectId::generate();
+        let window = ReportWindow::resolve(None, None).unwrap();
+        let scope = |client: Option<&str>| SummaryScope {
+            account: account.clone(),
+            project: project.clone(),
+            client: client.map(str::to_owned),
+            from: window.from,
+            to: window.to,
+        };
+
+        assert!(reports.buckets.prefer_snapshot(&scope(None)));
+        reports.buckets.record_small_report(&scope(None));
+        assert!(!reports.buckets.prefer_snapshot(&scope(None)));
+        assert!(reports.buckets.prefer_snapshot(&scope(Some("client-a"))));
+        assert!(SharedSummaries::default().buckets.prefer_snapshot(&scope(None)));
+
+        let all_clients = reports.join(scope(None)).unwrap().unwrap();
+        let same = reports.join(scope(None)).unwrap().unwrap();
+        let client = reports.join(scope(Some("client-a"))).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&all_clients, &same));
+        assert!(!Arc::ptr_eq(&all_clients, &client));
+
+        let previous = Arc::downgrade(&all_clients);
+        drop(same);
+        drop(all_clients);
+        let next = reports.join(scope(None)).unwrap().unwrap();
+        assert!(previous.upgrade().is_none());
+        assert!(!std::ptr::eq(previous.as_ptr(), Arc::as_ptr(&next)));
+    }
+
+    #[test]
+    fn default_summary_waiters_are_bounded() {
+        let reports = SharedSummaries::default();
+        let account = AccountId::generate();
+        let project = GatewayProjectId::generate();
+        let window = ReportWindow::resolve(None, None).unwrap();
+        let scope = || SummaryScope {
+            account: account.clone(),
+            project: project.clone(),
+            client: None,
+            from: window.from,
+            to: window.to,
+        };
+        let mut callers: Vec<_> = (0..MAX_SUMMARY_CALLERS)
+            .map(|_| reports.join(scope()).unwrap().unwrap()).collect();
+        assert!(matches!(reports.join(scope()), Err(ApiError::UsageCapacity)));
+        callers.pop();
+        assert!(reports.join(scope()).unwrap().is_some());
+    }
 }

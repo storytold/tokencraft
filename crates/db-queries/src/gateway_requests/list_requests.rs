@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use ids::GatewayRequestId;
+use ids::{GatewayRequestId, WorkflowRunId};
 use sqlx::{PgExecutor, Postgres, QueryBuilder};
 
 use super::{CostState, RequestDiagnostic, RequestRow, RequestScope, RequestStatus, RequestTraceRow};
@@ -205,6 +205,24 @@ pub async fn get_request<'e, E: PgExecutor<'e>>(
 ) -> sqlx::Result<Option<RequestRow>> {
     let mut query = scoped_request_query(scope, id);
     push_details(&mut query, false);
+    query.build_query_as().fetch_optional(exec).await
+}
+
+/// Read the workflow's own child without assembling public receipt details.
+pub async fn workflow_child_progress<'e>(
+    exec: impl PgExecutor<'e>,
+    scope: RequestScope<'_>,
+    run: &WorkflowRunId,
+    id: &GatewayRequestId,
+) -> sqlx::Result<Option<(RequestStatus, bool)>> {
+    let mut query = scoped_request_query(scope, id);
+    query
+        .push("SELECT lifecycle.status, r.adapter = 'mock'")
+        .push(REQUEST_SOURCE)
+        .push(ATTEMPT)
+        .push(STATUS)
+        .push("WHERE r.actor_id = ")
+        .push_bind(run.as_str());
     query.build_query_as().fetch_optional(exec).await
 }
 

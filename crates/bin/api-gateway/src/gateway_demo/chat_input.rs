@@ -217,6 +217,23 @@ impl Message {
         }))
     }
 
+    // Waiting holds the normalized message in memory. Check allocation
+    // capacity, including spare bytes in a deserialized or shortened string.
+    pub(super) fn reader_wait_fits(messages: &Vec<Self>) -> bool {
+        if messages.is_empty() || messages.capacity() > 16 {
+            return false;
+        }
+        let mut available = 16 * 1024_usize;
+        for message in messages {
+            let Some(Content::Text(text)) = &message.content else { return false };
+            if !message.is_text_only() || message.tool_calls.capacity() != 0 || text.capacity() > available {
+                return false;
+            }
+            available -= text.capacity();
+        }
+        true
+    }
+
     pub(super) fn is_text_only(&self) -> bool {
         !matches!(self.role, Role::Tool) && self.tool_calls.is_empty() && self.tool_call_id.is_none()
             && match &self.content {
@@ -1178,4 +1195,32 @@ pub(super) struct FunctionDelta {
     pub(super) name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) arguments: Option<String>,
+}
+
+#[cfg(test)]
+mod reader_wait_tests {
+    use super::{Message, Role};
+
+    #[test]
+    fn reader_wait_bounds_allocated_text_across_turns() {
+        let mut v = vec![Message::plain(Role::System, "s".repeat(8192)), Message::plain(Role::User, "x".repeat(8192))];
+        assert!(Message::reader_wait_fits(&v));
+        v.push(Message::plain(Role::User, "z".into()));
+        assert!(!Message::reader_wait_fits(&v));
+        let mut text = String::with_capacity(16385);
+        text.push('a');
+        assert!(!Message::reader_wait_fits(&vec![Message::plain(Role::User, text)]));
+        let mut oversized = Vec::with_capacity(17);
+        oversized.push(Message::plain(Role::User, "a".into()));
+        assert!(!Message::reader_wait_fits(&oversized));
+    }
+
+    #[test]
+    fn rich_or_tool_messages_keep_immediate_admission() {
+        let parts: Vec<Message> = serde_json::from_str(
+            r#"[{"role":"user","content":[{"type":"text","text":"ok"}]}]"#,
+        ).unwrap();
+        assert!(!Message::reader_wait_fits(&parts));
+        assert!(!Message::reader_wait_fits(&vec![Message::plain(Role::Tool, "result".into())]));
+    }
 }

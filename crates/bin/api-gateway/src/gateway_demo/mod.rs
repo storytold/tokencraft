@@ -65,6 +65,7 @@ mod provider_impact;
 mod discovery;
 mod exports;
 mod features;
+pub(crate) mod rehearsal;
 mod generation_metadata;
 mod handlers;
 mod history_histogram;
@@ -109,9 +110,10 @@ mod quote;
 mod quote_seals;
 mod readiness;
 mod read_capacity;
-pub(crate) use read_capacity::{community_read, credential_read, scope_read, CredentialRead};
+pub(crate) use read_capacity::{community_read, credential_read, scope_read, CredentialRead, ProjectReads};
 pub(crate) use readiness::Shutdown;
 mod capacity;
+pub(crate) use capacity::configure_connections;
 mod transaction_start;
 mod write_capacity;
 mod request_capacity;
@@ -385,7 +387,6 @@ enum RequestErrorResponse {
 }
 
 pub(crate) struct DemoConfig {
-    role: ProcessRole,
     quote_seals: Arc<quote_seals::QuoteSeals>,
     readiness: Arc<readiness::Readiness>,
     capacity_access: Option<Arc<capacity::Access>>,
@@ -405,6 +406,7 @@ pub(crate) struct DemoConfig {
     inference_apps: Option<inference_apps::Settings>,
     workload_trust: Option<Arc<workload_identity::Trust>>,
     workflows: Option<Arc<workflows::Security>>,
+    rehearsal: Option<Arc<rehearsal::Scope>>,
 }
 
 #[derive(Clone)]
@@ -482,6 +484,7 @@ pub(crate) fn startup_config(
     console_origin: &str,
     role: ProcessRole,
 ) -> anyhow::Result<Option<DemoConfig>> {
+    let worker_lanes = process::WorkerLanes::load(role)?;
     let Some(path) = std::env::var_os("TOKENCRAFT_CORE_CATALOG") else {
         anyhow::ensure!(role == ProcessRole::Combined, "separate process roles require the scoped gateway profile");
         anyhow::ensure!(
@@ -550,17 +553,28 @@ pub(crate) fn startup_config(
             consumer_funding::validate_test_checkout_bindings(&catalog, runtime)?;
         }
     }
+    let workflows = workflows::Security::load()?;
+    anyhow::ensure!(
+        worker_lanes != process::WorkerLanes::Workflows || workflows.is_some(),
+        "workflow-only workers require a workflow or persistent payload key",
+    );
+    let workflow_capacity = workflows.as_deref()
+        .filter(|_| role.runs_workers() && worker_lanes != process::WorkerLanes::Requests)
+        .map(workflows::Security::advance_limit);
     let readiness = Arc::new(readiness::Readiness::new(
         role,
+        worker_lanes,
         providers.is_some(),
+        workflow_capacity,
         providers.as_ref().and_then(|runtime| runtime.artifact_storage.as_deref())
             .map_or("postgresql", artifact_storage::ArtifactStorage::backend),
     ));
+    let request_workers = readiness.runs_request_workers();
+    let rehearsal = rehearsal::Scope::load(&catalog.connection_access)?;
     Ok(Some(DemoConfig {
-        role,
         quote_seals: Arc::new(quote_seals::QuoteSeals::new(session_secret)),
         readiness,
-        fal_billing: if role.runs_workers() {
+        fal_billing: if request_workers {
             cost_reconciliation::FalBilling::load(environment, providers.as_deref())?.map(Arc::new)
         } else {
             None
@@ -580,7 +594,8 @@ pub(crate) fn startup_config(
         mcp: if role.serves_api() { mcp::Settings::from_env(session_secret)? } else { None },
         inference_apps: if role.serves_api() { inference_apps::Settings::from_env(session_secret, hosted)? } else { None },
         workload_trust: if role.serves_api() { workload_identity::Trust::load(session_secret)?.map(Arc::new) } else { None },
-        workflows: workflows::Security::load()?,
+        workflows,
+        rehearsal,
     }))
 }
 
@@ -848,10 +863,12 @@ fn router(config: DemoConfig) -> Router<AppState> {
         Some(settings) => router.merge(inference_apps::router(settings)),
         None => router,
     };
-    let router = if let Some(security) = config.workflows.filter(|_| features.workflows) {
-        router.merge(workflows::router(security))
-    } else {
-        router
+    let router = match (config.workflows, config.rehearsal) {
+        (Some(security), _) if features.workflows => router.merge(workflows::router(security)),
+        (Some(security), Some(scope)) => router.merge(workflows::router(security).route_layer(
+            axum::middleware::from_fn_with_state(scope, rehearsal::workflow_scope),
+        )),
+        _ => router,
     };
     let router = router
         .layer(Extension(features))
@@ -889,10 +906,11 @@ fn router(config: DemoConfig) -> Router<AppState> {
         .layer(DefaultBodyLimit::max(8192))
 }
 
-pub(crate) fn probe_router<S: Clone + Send + Sync + 'static>(config: &DemoConfig) -> Router<S> {
+pub(crate) fn probe_router<S: Clone + Send + Sync + 'static>(config: &DemoConfig, pool: &db::PgPool) -> Router<S> {
     let router = Router::new().route("/ready", get(readiness::ready));
     let router = if let Some(access) = &config.capacity_access {
-        router.route("/internal/capacity", get(capacity::inspect).layer(Extension(Arc::clone(access))))
+        router.route("/internal/capacity", get(capacity::inspect)
+            .layer((Extension(Arc::clone(access)), Extension(pool.clone()))))
     } else {
         router
     };
@@ -903,8 +921,8 @@ pub(crate) fn probe_router<S: Clone + Send + Sync + 'static>(config: &DemoConfig
         .layer(axum::middleware::map_response(crate::middleware::cache_control::apply))
 }
 
-pub(crate) fn mount_api_routes(base: Router<AppState>, config: DemoConfig) -> Router<AppState> {
-    let probes = probe_router(&config);
+pub(crate) fn mount_api_routes(base: Router<AppState>, config: DemoConfig, pool: &db::PgPool) -> Router<AppState> {
+    let probes = probe_router(&config, pool);
     let readiness = Arc::clone(&config.readiness);
     base.merge(router(config))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -921,16 +939,18 @@ pub(crate) fn spawn_background_tasks(pool: db::PgPool, config: &DemoConfig) {
         Arc::clone(checkout).spawn(Arc::clone(&config.readiness));
     }
     if let Some(storage) = config.providers.as_ref().and_then(|runtime| runtime.artifact_storage.as_ref()) {
-        Arc::clone(storage).spawn(pool.clone(), Arc::clone(&config.readiness), config.role.runs_workers());
+        Arc::clone(storage).spawn(pool.clone(), Arc::clone(&config.readiness), config.readiness.runs_request_workers());
     }
 
-    if !config.role.runs_workers() {
+    if config.readiness.workflow_capacity().is_some() {
+        workflows::spawn(pool.clone(), config);
+    }
+    if !config.readiness.runs_request_workers() {
         return;
     }
     if let Some(wallet) = config.craft_wallet.as_ref().filter(|wallet| wallet.sandbox()) {
         craft_wallet::spawn(pool.clone(), Arc::clone(wallet), Arc::clone(&config.readiness));
     }
-    workflows::spawn(pool.clone(), config);
     cost_reconciliation::spawn(
         pool.clone(), config.fal_billing.clone(), config.providers.clone(), Arc::clone(&config.readiness),
     );

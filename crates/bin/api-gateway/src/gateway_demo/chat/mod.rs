@@ -40,8 +40,9 @@ use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 
 use crate::{
+    auth::service::sha256_hex,
     error::{ApiError, ApiResult},
-    middleware::api_caller::ensure_single_key_header,
+    middleware::api_caller::{ensure_single_key_header, presented_key, PresentedKey},
     state::AppState,
 };
 
@@ -554,12 +555,17 @@ pub(super) async fn bearer(headers: &HeaderMap, state: &AppState) -> Result<Gate
 struct ReadAccess {
     location: RequestLocation,
     headers: HeaderMap,
+    project_key_hash: Option<String>,
 }
 
 impl ReadAccess {
     fn new(scope: RequestScope<'_>, headers: &HeaderMap) -> Result<Self, ChatError> {
         let mut authorization = HeaderMap::new();
         authorization.insert(AUTHORIZATION, bearer_header(headers)?);
+        let project_key_hash = match presented_key(&authorization)? {
+            Some(PresentedKey::Project(token)) => Some(sha256_hex(token)),
+            _ => None,
+        };
         Ok(Self {
             location: RequestLocation {
                 account_id: scope.account.clone(),
@@ -567,6 +573,7 @@ impl ReadAccess {
                 client_ref: scope.client_ref.map(str::to_owned),
             },
             headers: authorization,
+            project_key_hash,
         })
     }
 
@@ -590,15 +597,9 @@ impl ReadAccess {
     }
 
     async fn confirm_content(&self, state: &AppState, id: &GatewayRequestId) -> Result<(), ChatError> {
-        match chat_streams::content_availability(&state.pool, self.scope(), id)
+        require_content(chat_streams::content_availability(&state.pool, self.scope(), id)
             .await
-            .map_err(ApiError::from)?
-        {
-            Some(ContentAvailability::Available) => Ok(()),
-            Some(ContentAvailability::Removed) => Err(result_removed()),
-            Some(ContentAvailability::Expired) => Err(result_expired()),
-            None => Err(ApiError::NotFound("request not found".into()).into()),
-        }
+            .map_err(ApiError::from)?)
     }
 
     async fn metadata(
@@ -606,6 +607,15 @@ impl ReadAccess {
     ) -> Result<super::request_metadata::RequestMetadata, ChatError> {
         if !include { return Ok(Default::default()); }
         Ok(super::request_metadata::retained(&state.pool, Some(runtime), self.scope(), id).await?.metadata)
+    }
+}
+
+fn require_content(availability: Option<ContentAvailability>) -> Result<(), ChatError> {
+    match availability {
+        Some(ContentAvailability::Available) => Ok(()),
+        Some(ContentAvailability::Removed) => Err(result_removed()),
+        Some(ContentAvailability::Expired) => Err(result_expired()),
+        None => Err(ApiError::NotFound("request not found".into()).into()),
     }
 }
 
@@ -792,7 +802,21 @@ async fn execute_inner(
         return Ok(responses::background::admitted(accepted, replayed, scope, access.is_session(), tier, preset_header, labels, &response_context, routing));
     }
     let stream_slot = if admission.stream {
-        Some(runtime.streams.clone().try_acquire_owned().map_err(|_| {
+        // An available reader still accepts every supported stream. Only
+        // small plain chats can wait, before any write or provider dispatch.
+        let can_wait = || {
+            matches!(wire, Wire::Chat { .. }) && !has_metadata
+                && matches!(admission.selection, QuoteSelection::Chat)
+                && admission.input.model.capacity() <= 256
+                && admission.input.preferred_providers.is_none()
+                && admission.input.provider.is_none()
+                && admission.input.coding_benchmark.is_none()
+                && admission.chat_parameters.is_empty()
+                && admission.messages.as_ref().is_some_and(Message::reader_wait_fits)
+                && headers.len() <= 64
+                && headers.iter().map(|(name, value)| name.as_str().len() + value.len()).sum::<usize>() <= 8192
+        };
+        Some(runtime.acquire_reader(scope.account.as_str(), can_wait).await.ok_or_else(|| {
             ChatError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "stream_capacity",

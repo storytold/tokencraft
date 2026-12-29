@@ -27,6 +27,7 @@ pub struct UsageClassification<'a> {
     pub labels: &'a serde_json::Value,
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct UsageRow {
     pub observed_at: DateTime<Utc>,
     pub group_key: Option<String>,
@@ -57,10 +58,11 @@ pub struct UsageRow {
     pub cache_write_input_tokens: Option<i64>,
     pub prompt_cache_requests: i64,
     pub avg_success_latency_ms: Option<i64>,
+    pub latency_sum_ms: Option<String>,
     pub funding: Option<serde_json::Value>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct UsageChargeTotal {
     pub provider: String,
     pub unit: String,
@@ -137,93 +139,143 @@ pub async fn report_usage<'e, E: PgExecutor<'e>>(
             SELECT DISTINCT ON (s.request_id) s.request_id, s.amount_usd_nanos
             FROM settlement_probe s WHERE NOT (SELECT use_index FROM settlement_probe_full)
             ORDER BY s.request_id, s.revision DESC
-          ), activity AS MATERIALIZED (
-            SELECT r.model, r.client_ref, r.app_ref, r.actor_id, r.funding_mode,
-                 CASE $16::text
-                   WHEN 'provider' THEN r.provider
-                   WHEN 'model' THEN r.model
-                   WHEN 'client' THEN r.client_ref
-                   WHEN 'app' THEN r.app_ref
-                   WHEN 'api_key' THEN CASE WHEN left(r.actor_id, 4) IN ('svc_', 'key_') THEN r.actor_id END
-                   WHEN 'day' THEN to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
-                 END AS secondary_group_key,
-                 r.estimated_usd_nanos, r.succeeded_at, r.canceled_at, r.created_at, r.failed_at, r.uncertain_at,
-                 r.provider, u.charge_unit, u.charge_quantity,
-                 r.adapter <> 'mock' AS provider_request,
-                 u.mock_reported, u.provider_reported, u.provider_reports_missing_cost, u.output_count,
-                 u.input_tokens, u.output_tokens, u.reasoning_tokens, u.cached_input_tokens, u.cache_write_input_tokens,
-                 CASE WHEN (SELECT use_index FROM settlement_probe_full) THEN (
-                   SELECT amount_usd_nanos FROM gateway_supplier_settlements
-                   WHERE request_id = r.id ORDER BY revision DESC LIMIT 1
-                 ) ELSE settled.amount_usd_nanos END AS supplier_settled
-            FROM scoped_requests r
-            LEFT JOIN LATERAL (
-              SELECT sum(o.amount_usd_nanos) FILTER (WHERE o.source = 'mock_provider') AS mock_reported,
-                     sum(o.amount_usd_nanos) FILTER (
-                         WHERE o.source NOT IN ('mock_provider', 'connector_charge')) AS provider_reported,
-                     count(*) FILTER (WHERE o.source NOT IN ('mock_provider', 'connector_charge')
-                         AND o.amount_usd_nanos IS NULL) AS provider_reports_missing_cost,
-                     sum(o.output_count) FILTER (WHERE o.source <> 'connector_charge') AS output_count,
-                     sum(o.input_tokens) FILTER (WHERE o.source <> 'connector_charge') AS input_tokens,
-                     sum(o.output_tokens) FILTER (WHERE o.source <> 'connector_charge') AS output_tokens,
-                     sum(o.reasoning_tokens) FILTER (WHERE o.source = 'local_chat_report') AS reasoning_tokens,
-                     sum(o.cached_input_tokens) FILTER (WHERE o.source = 'local_chat_report') AS cached_input_tokens,
-                     sum(o.cache_write_input_tokens) FILTER (WHERE o.source = 'local_chat_report') AS cache_write_input_tokens,
-                     max(o.charge_unit) FILTER (
-                         WHERE o.attempt_number = 1 AND o.source = 'connector_charge') AS charge_unit,
-                     max(o.charge_quantity) FILTER (
-                         WHERE o.attempt_number = 1 AND o.source = 'connector_charge') AS charge_quantity
-              FROM gateway_usage_observations o
-              WHERE o.account_id = r.account_id AND o.request_id = r.id
-            ) u ON true
-            LEFT JOIN latest_settlement settled ON settled.request_id = r.id
-          ), grouped_activity AS NOT MATERIALIZED (
-            SELECT a.*,
+          ), grouped_requests AS MATERIALIZED (
+            -- Reuse the scoped receipt projection for the independent report totals.
+            SELECT r.id, r.provider, r.funding_mode, r.estimated_usd_nanos,
+                r.adapter <> 'mock' AS provider_request,
+                r.succeeded_at IS NOT NULL AS succeeded,
+                r.canceled_at IS NOT NULL AS canceled,
+                r.failed_at IS NOT NULL AS failed,
+                r.uncertain_at IS NOT NULL AS awaiting_reconciliation,
+                num_nonnulls(r.succeeded_at, r.canceled_at, r.failed_at, r.uncertain_at) = 0 AS in_progress,
+                extract(epoch FROM r.succeeded_at - r.created_at) * 1000 AS success_latency_ms,
                 CASE $8::text
-                    WHEN 'provider' THEN a.provider
-                    WHEN 'model' THEN a.model
-                    WHEN 'client' THEN a.client_ref
-                    WHEN 'app' THEN a.app_ref
-                    WHEN 'api_key' THEN CASE WHEN left(a.actor_id, 4) IN ('svc_', 'key_') THEN a.actor_id END
-                    WHEN 'day' THEN to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+                    WHEN 'provider' THEN r.provider
+                    WHEN 'model' THEN r.model
+                    WHEN 'client' THEN r.client_ref
+                    WHEN 'app' THEN r.app_ref
+                    WHEN 'api_key' THEN CASE WHEN left(r.actor_id, 4) IN ('svc_', 'key_') THEN r.actor_id END
+                    WHEN 'day' THEN to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
                     WHEN 'credential_windows' THEN windows.period
-                END AS group_key
-            FROM activity a
-            LEFT JOIN LATERAL (
+                END AS group_key,
+                CASE $16::text
+                    WHEN 'provider' THEN r.provider
+                    WHEN 'model' THEN r.model
+                    WHEN 'client' THEN r.client_ref
+                    WHEN 'app' THEN r.app_ref
+                    WHEN 'api_key' THEN CASE WHEN left(r.actor_id, 4) IN ('svc_', 'key_') THEN r.actor_id END
+                    WHEN 'day' THEN to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+                END AS secondary_group_key
+            FROM scoped_requests r
+            CROSS JOIN LATERAL (
+                SELECT NULL::text AS period WHERE $8 <> 'credential_windows'
+                UNION ALL
                 SELECT period FROM (VALUES
                     ('daily', date_trunc('day', statement_timestamp(), 'UTC')),
                     ('weekly', date_trunc('week', statement_timestamp(), 'UTC')),
                     ('monthly', date_trunc('month', statement_timestamp(), 'UTC')),
                     ('lifetime', '-infinity'::timestamptz)
                 ) calendar(period, starts_at)
-                WHERE $8 = 'credential_windows' AND a.created_at >= starts_at
-            ) windows ON true
+                WHERE $8 = 'credential_windows' AND r.created_at >= starts_at
+            ) windows
+          ), cohort_shape AS MATERIALIZED (
+            -- Bound the probe. Small reports use receipt index lookups even on a large ledger.
+            SELECT count(*) = 4096 AS wide FROM (SELECT 1 FROM grouped_requests LIMIT 4096) probe
+          ), report_observations AS NOT MATERIALIZED (
+            SELECT account_id, request_id, attempt_number, source, amount_usd_nanos, output_count,
+                   input_tokens, output_tokens, reasoning_tokens, cached_input_tokens, cache_write_input_tokens,
+                   charge_unit, charge_quantity
+            FROM gateway_usage_observations
+          ), small_cohort_observations AS MATERIALIZED (
+            -- A compact interval of request IDs can be read in one index scan.
+            -- Always join back to the scoped rows. IDs need not be time ordered.
+            WITH bounds AS MATERIALIZED (
+                SELECT min(id) AS lo, max(id) AS hi,
+                       -- At most 4,095 grouped rows. For 256 or more, try two observations per row plus one overflow sentinel.
+                       count(*) * 2 + 1 AS cap
+                FROM grouped_requests
+                WHERE NOT (SELECT wide FROM cohort_shape)
+                  AND $8 = 'provider' AND $16::text IS NULL
+                  AND $5::text IS NULL AND $6::text IS NULL AND $7::text IS NULL
+                  AND $11::text IS NULL AND $13::text IS NULL AND $14::text IS NULL
+                  AND $18::text IS NULL
+            ), probe AS MATERIALIZED (
+                SELECT o.* FROM report_observations o
+                WHERE o.account_id = $1 AND o.request_id BETWEEN
+                    (SELECT lo FROM bounds) AND (SELECT hi FROM bounds)
+                  AND (SELECT cap FROM bounds) > 512
+                LIMIT (SELECT cap FROM bounds)
+            ), full_scan AS MATERIALIZED (
+                SELECT (SELECT cap FROM bounds) > 512
+                    AND count(*) < (SELECT cap FROM bounds) AS complete FROM probe
+            )
+            SELECT o.*, r.group_key, r.secondary_group_key, r.provider
+            FROM grouped_requests r JOIN probe o ON o.request_id = r.id
+            WHERE (SELECT complete FROM full_scan)
+            UNION ALL
+            SELECT observed.*, r.group_key, r.secondary_group_key, r.provider
+            FROM grouped_requests r
+            CROSS JOIN LATERAL (
+                SELECT o.* FROM report_observations o
+                WHERE o.account_id = $1 AND o.request_id = r.id
+                OFFSET 0
+            ) observed
+            WHERE NOT (SELECT wide FROM cohort_shape) AND NOT (SELECT complete FROM full_scan)
+          ), scoped_observations AS NOT MATERIALIZED (
+            SELECT * FROM small_cohort_observations
+            UNION ALL
+            SELECT o.*, r.group_key, r.secondary_group_key, r.provider
+            FROM grouped_requests r
+            JOIN report_observations o ON o.account_id = $1 AND o.request_id = r.id
+            WHERE (SELECT wide FROM cohort_shape)
+          ), usage_totals AS (
+            -- Aggregate usage at the report dimensions. Joining a per-receipt
+            -- usage aggregate to the same receipts again costs a second wide join.
+            SELECT group_key, secondary_group_key, GROUPING(group_key) = 1 AS is_total,
+                 sum(amount_usd_nanos) FILTER (WHERE source = 'mock_provider')::text AS mock_reported_usd_nanos,
+                 sum(amount_usd_nanos) FILTER (WHERE source NOT IN ('mock_provider', 'connector_charge'))::text
+                    AS provider_reported_usd_nanos,
+                 count(*) FILTER (WHERE source NOT IN ('mock_provider', 'connector_charge')
+                     AND amount_usd_nanos IS NULL) AS provider_reports_missing_cost,
+                 sum(output_count) FILTER (WHERE source <> 'connector_charge') AS completed_outputs,
+                 sum(input_tokens) FILTER (WHERE source <> 'connector_charge') AS provider_input_tokens,
+                 sum(output_tokens) FILTER (WHERE source <> 'connector_charge') AS provider_output_tokens,
+                 sum(reasoning_tokens) FILTER (WHERE source = 'local_chat_report') AS provider_reasoning_tokens,
+                 sum(cached_input_tokens) FILTER (WHERE source = 'local_chat_report') AS cached_input_tokens,
+                 sum(cache_write_input_tokens) FILTER (WHERE source = 'local_chat_report') AS cache_write_input_tokens,
+                 -- A receipt can have multiple observations and can enter each credential window once.
+                 CASE WHEN $8 = 'credential_windows' THEN count(DISTINCT (request_id, group_key))
+                    FILTER (WHERE source = 'local_chat_report'
+                        AND (cached_input_tokens IS NOT NULL OR cache_write_input_tokens IS NOT NULL))
+                 ELSE count(DISTINCT request_id) FILTER (WHERE source = 'local_chat_report'
+                     AND (cached_input_tokens IS NOT NULL OR cache_write_input_tokens IS NOT NULL)) END AS prompt_cache_requests
+            FROM scoped_observations
+            GROUP BY GROUPING SETS ((), (group_key, secondary_group_key))
+          ), activity AS NOT MATERIALIZED (
+            SELECT r.*,
+                CASE WHEN (SELECT use_index FROM settlement_probe_full) THEN (
+                    SELECT amount_usd_nanos FROM gateway_supplier_settlements
+                    WHERE request_id = r.id ORDER BY revision DESC LIMIT 1
+                ) ELSE settled.amount_usd_nanos END AS supplier_settled
+            FROM grouped_requests r
+            LEFT JOIN latest_settlement settled ON settled.request_id = r.id
           ), totals AS (
             SELECT group_key, secondary_group_key, GROUPING(group_key) = 1 AS is_total,
               count(*) AS requests,
-              count(succeeded_at) AS succeeded,
-              count(canceled_at) AS canceled,
-              count(failed_at) AS failed,
-              count(uncertain_at) AS awaiting_reconciliation,
-              count(*) FILTER (WHERE num_nonnulls(succeeded_at, canceled_at, failed_at, uncertain_at) = 0) AS in_progress,
+              count(*) FILTER (WHERE succeeded) AS succeeded,
+              count(*) FILTER (WHERE canceled) AS canceled,
+              count(*) FILTER (WHERE failed) AS failed,
+              count(*) FILTER (WHERE awaiting_reconciliation) AS awaiting_reconciliation,
+              count(*) FILTER (WHERE in_progress) AS in_progress,
               count(*) FILTER (WHERE provider_request) AS provider_requests,
-              coalesce(sum(output_count), 0)::bigint AS completed_outputs,
               coalesce(sum(estimated_usd_nanos), 0)::text AS estimated_usd_nanos,
               coalesce(sum(estimated_usd_nanos)
-                FILTER (WHERE num_nonnulls(succeeded_at, canceled_at, failed_at, uncertain_at) = 0), 0)::text AS in_progress_estimated_usd_nanos,
-              coalesce(sum(mock_reported), 0)::text AS mock_reported_usd_nanos,
-              sum(provider_reported)::text AS provider_reported_usd_nanos,
+                FILTER (WHERE in_progress), 0)::text AS in_progress_estimated_usd_nanos,
               sum(supplier_settled)::text AS supplier_settled_usd_nanos,
               count(supplier_settled) AS supplier_settled_requests,
-              coalesce(sum(provider_reports_missing_cost), 0)::bigint AS provider_reports_missing_cost,
-              sum(input_tokens)::bigint AS provider_input_tokens,
-              sum(output_tokens)::bigint AS provider_output_tokens,
-              sum(reasoning_tokens)::bigint AS provider_reasoning_tokens,
-              sum(cached_input_tokens)::bigint AS cached_input_tokens,
-              sum(cache_write_input_tokens)::bigint AS cache_write_input_tokens,
-              count(*) FILTER (WHERE cached_input_tokens IS NOT NULL OR cache_write_input_tokens IS NOT NULL) AS prompt_cache_requests,
-              round(avg(extract(epoch FROM succeeded_at - created_at) * 1000))::bigint AS avg_success_latency_ms
-            FROM grouped_activity GROUP BY GROUPING SETS ((), (group_key, secondary_group_key))
+              sum(success_latency_ms)::text AS latency_sum_ms,
+              round(avg(success_latency_ms))::bigint AS avg_success_latency_ms
+            FROM activity GROUP BY GROUPING SETS ((), (group_key, secondary_group_key))
           ), page AS (
             SELECT * FROM totals
             WHERE is_total OR NOT $15::boolean
@@ -233,18 +285,27 @@ pub async fn report_usage<'e, E: PgExecutor<'e>>(
                     OR secondary_group_key COLLATE "C" > $17))
             ORDER BY is_total DESC, group_key COLLATE "C" NULLS FIRST,
                      secondary_group_key COLLATE "C" NULLS FIRST LIMIT $10
+          ), charge_observations AS NOT MATERIALIZED (
+            SELECT provider, group_key, secondary_group_key, charge_unit, charge_quantity
+            FROM small_cohort_observations
+            WHERE source = 'connector_charge' AND attempt_number = 1
+            UNION ALL
+            SELECT r.provider, r.group_key, r.secondary_group_key, o.charge_unit, o.charge_quantity
+            FROM grouped_requests r
+            JOIN report_observations o ON o.account_id = $1 AND o.request_id = r.id
+               AND o.source = 'connector_charge' AND o.attempt_number = 1
+            WHERE (SELECT wide FROM cohort_shape)
           ), charges_by_unit AS (
             -- Keep every charge in the grand total and build breakdowns for this page.
             SELECT page.group_key, page.secondary_group_key, GROUPING(page.group_key) = 1 AS is_total,
                    a.provider, a.charge_unit,
                    sum(a.charge_quantity)::text AS quantity, count(*) AS observations
-            FROM grouped_activity a
+            FROM charge_observations a
             LEFT JOIN page ON NOT page.is_total
               AND (page.group_key IS NULL) = (a.group_key IS NULL)
               AND coalesce(page.group_key, '') = coalesce(a.group_key, '')
               AND (page.secondary_group_key IS NULL) = (a.secondary_group_key IS NULL)
               AND coalesce(page.secondary_group_key, '') = coalesce(a.secondary_group_key, '')
-            WHERE a.charge_unit IS NOT NULL
             GROUP BY GROUPING SETS ((a.provider, a.charge_unit),
                                     (page.group_key, page.secondary_group_key, page.is_total, a.provider, a.charge_unit))
             HAVING GROUPING(page.group_key) = 1 OR page.is_total IS FALSE
@@ -257,7 +318,7 @@ pub async fn report_usage<'e, E: PgExecutor<'e>>(
             SELECT group_key, CASE WHEN funding_mode IN ('managed_credits', 'provider_account') THEN funding_mode
                                    ELSE 'unclassified' END AS funding_mode,
                 count(*) AS requests, sum(estimated_usd_nanos)::text AS estimated_usd_nanos
-            FROM grouped_activity WHERE $8 = 'credential_windows'
+            FROM grouped_requests WHERE $8 = 'credential_windows'
             GROUP BY group_key, 2
           ), funding AS (
             SELECT group_key, jsonb_object_agg(funding_mode, jsonb_build_object(
@@ -279,16 +340,21 @@ pub async fn report_usage<'e, E: PgExecutor<'e>>(
             succeeded AS "succeeded!", canceled AS "canceled!", failed AS "failed!",
             awaiting_reconciliation AS "awaiting_reconciliation!", in_progress AS "in_progress!",
             provider_requests AS "provider_requests!",
-            completed_outputs AS "completed_outputs!",
+            coalesce(u.completed_outputs, 0) AS "completed_outputs!",
             estimated_usd_nanos AS "estimated_usd_nanos!",
             in_progress_estimated_usd_nanos AS "in_progress_estimated_usd_nanos!",
-            mock_reported_usd_nanos AS "mock_reported_usd_nanos!",
-            provider_reported_usd_nanos, provider_reports_missing_cost AS "provider_reports_missing_cost!",
+            coalesce(u.mock_reported_usd_nanos, '0') AS "mock_reported_usd_nanos!",
+            u.provider_reported_usd_nanos, coalesce(u.provider_reports_missing_cost, 0) AS "provider_reports_missing_cost!",
             coalesce(charges.metrics, '[]'::jsonb) AS "provider_charges!: sqlx::types::Json<Vec<UsageChargeTotal>>",
             supplier_settled_usd_nanos, supplier_settled_requests AS "supplier_settled_requests!",
-            provider_input_tokens, provider_output_tokens, provider_reasoning_tokens, cached_input_tokens, cache_write_input_tokens,
-            prompt_cache_requests AS "prompt_cache_requests!", avg_success_latency_ms, funding.metrics AS funding
-          FROM page totals LEFT JOIN charges ON charges.is_total = totals.is_total
+            u.provider_input_tokens, u.provider_output_tokens, u.provider_reasoning_tokens, u.cached_input_tokens,
+            u.cache_write_input_tokens, coalesce(u.prompt_cache_requests, 0) AS "prompt_cache_requests!",
+            avg_success_latency_ms, latency_sum_ms, funding.metrics AS funding
+          FROM page totals
+          LEFT JOIN usage_totals u ON u.is_total = totals.is_total
+            AND u.group_key IS NOT DISTINCT FROM totals.group_key
+            AND u.secondary_group_key IS NOT DISTINCT FROM totals.secondary_group_key
+          LEFT JOIN charges ON charges.is_total = totals.is_total
             AND charges.group_key IS NOT DISTINCT FROM totals.group_key
             AND charges.secondary_group_key IS NOT DISTINCT FROM totals.secondary_group_key
           LEFT JOIN funding ON funding.group_key = totals.group_key

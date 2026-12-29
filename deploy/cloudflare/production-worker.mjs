@@ -1,6 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { gatewayRoutes, releaseManifest, releaseManifestRoute } from "./production-routes.mjs";
 import { craftAuthHost, forwardCraftAuth, gatewayName, gatewayPort, gatewayRuntime, journalHost, stagesStripeCheckout, walletHost } from "./gateway-runtime.mjs";
+import { gatewayReplicaProcess, gatewayReplicaPool, replicaProbePath, replicaWarmPath } from "./gateway-replicas.mjs";
 import { forwardWalletRead } from "./wallet-outbound.mjs";
 
 export { ProviderJobState, ProviderStateOutbound } from "./provider-job-state.mjs";
@@ -40,9 +41,25 @@ export class CraftAuthOutbound extends WorkerEntrypoint {
 export class Gateway extends DurableObject {
   startup;
   ready = false;
+  nextWorkerRefresh = 0;
+
+  // A worker that is busy polling PostgreSQL can still look inactive to its
+  // Durable Object. Cover delayed cron ticks while this API is serving traffic.
+  // Rate-limit per API object, never per request or edge isolate.
+  refreshWorkers() {
+    const now = Date.now();
+    if (now < this.nextWorkerRefresh) return;
+    const pool = gatewayReplicaPool(this.env);
+    if (!pool) return;
+    this.nextWorkerRefresh = now + 30_000;
+    this.ctx.waitUntil(pool.warmWorkers().catch(() => {
+      console.warn("TokenCraft worker readiness refresh failed");
+    }));
+  }
 
   async start(container) {
-    const { usesConnectors, walletServiceId, entrypoint, processEnv } = gatewayRuntime(this.env);
+    const { role, workerLanes } = gatewayReplicaProcess(this.ctx.id.name);
+    const { usesConnectors, walletServiceId, entrypoint, processEnv } = gatewayRuntime(this.env, role, workerLanes);
     if (usesConnectors) {
       await container.interceptOutboundHttp(journalHost, this.ctx.exports.ProviderStateOutbound);
     }
@@ -62,21 +79,26 @@ export class Gateway extends DurableObject {
       });
     }
     const keepWarm = usesConnectors || stagesStripeCheckout(this.env.TOKENCRAFT_STRIPE_CHECKOUT);
-    await container.setInactivityTimeout(keepWarm ? 90_000 : idleTimeoutMs);
-    const port = container.getTcpPort(gatewayPort);
+    await container.setInactivityTimeout(role === "combined" ? (keepWarm ? 90_000 : idleTimeoutMs) : 120_000);
     const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
-      try {
-        const ready = await port.fetch("http://container/ready", { signal: AbortSignal.timeout(1_500) });
-        const healthy = ready.ok && ready.headers.get("TokenCraft-Source-Revision") === this.env.SOURCE_REVISION;
-        await ready.body?.cancel();
-        if (healthy) return;
-      } catch {
-        // A cold container may take time to bind its HTTP port.
-      }
+      if (await this.checkReady(container)) return;
       await scheduler.wait(300);
     }
     throw new Error("TokenCraft container did not report release readiness");
+  }
+
+  async checkReady(container, timeout = 1_500) {
+    try {
+      const response = await container.getTcpPort(gatewayPort).fetch("http://container/ready", {
+        signal: AbortSignal.timeout(timeout),
+      });
+      const ready = response.ok && response.headers.get("TokenCraft-Source-Revision") === this.env.SOURCE_REVISION;
+      await response.body?.cancel();
+      return ready;
+    } catch {
+      return false;
+    }
   }
 
   async warm() {
@@ -97,9 +119,18 @@ export class Gateway extends DurableObject {
 
   async fetch(request) {
     try {
-      await this.warm();
       const container = this.ctx.container;
       const { pathname, search } = new URL(request.url);
+      if (pathname === replicaWarmPath) await this.warm();
+      if (pathname === replicaProbePath || pathname === replicaWarmPath) {
+        const ready = container.running && await this.checkReady(container, 800);
+        return new Response(null, { status: ready ? 204 : 503 });
+      }
+      const { role } = gatewayReplicaProcess(this.ctx.id.name);
+      if (role === "worker") return new Response(null, { status: 404 });
+      if (role === "combined") await this.warm();
+      if (role === "api") this.refreshWorkers();
+      if (!container.running) return gatewayUnavailable();
       const upstream = new URL("http://container");
       upstream.pathname = pathname;
       upstream.search = search;
@@ -112,7 +143,15 @@ export class Gateway extends DurableObject {
 
 export default {
   async scheduled(_event, env) {
-    if (!env.TOKENCRAFT_PROVIDER_CATALOG && !env.TOKENCRAFT_ARTCRAFT_INFERENCE &&
+    const pool = gatewayReplicaPool(env);
+    if (pool) {
+      const { apisReady, workersReady, workflowsReady } = await pool.warm();
+      if (!apisReady || !workersReady || workflowsReady === 0) {
+        throw new Error("A TokenCraft cell role has no ready replicas");
+      }
+      return;
+    }
+    if (!env.TOKENCRAFT_PROVIDER_CATALOG && !env.TOKENCRAFT_ARTCRAFT_INFERENCE && !env.TOKENCRAFT_REHEARSAL_SCOPE &&
         !stagesStripeCheckout(env.TOKENCRAFT_STRIPE_CHECKOUT)) return;
     const instance = await gatewayInstance(env);
     const response = await instance.fetch(new Request(`${env.CONSOLE_ORIGIN}/ready`));
@@ -120,7 +159,7 @@ export default {
     if (!response.ok) throw new Error("TokenCraft gateway is unavailable");
   },
 
-  fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === releaseManifestRoute) return releaseManifest(env.ASSETS, request);
     const isGatewayRoute = gatewayRoutes.some((path) =>
@@ -135,6 +174,13 @@ export default {
     headers.set("X-Forwarded-Proto", "https");
     headers.set("X-Forwarded-Host", url.host);
     const forwarded = new Request(request, { headers, redirect: "manual" });
-    return gatewayInstance(env).then((instance) => instance.fetch(forwarded)).catch(gatewayUnavailable);
+    try {
+      const pool = gatewayReplicaPool(env);
+      if (pool) return await pool.forward(forwarded, ctx) ?? gatewayUnavailable();
+      const instance = await gatewayInstance(env);
+      return await instance.fetch(forwarded);
+    } catch {
+      return gatewayUnavailable();
+    }
   },
 };

@@ -1,22 +1,33 @@
 use std::future::Future;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc, LazyLock,
 };
 use std::time::Duration;
 
 use serde::Serialize;
 use sqlx::{PgConnection, Postgres, Transaction};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use super::capacity::POOL_SLOTS;
 use super::transaction_start;
+use super::usage::SharedSummaries;
 use crate::error::{ApiError, ApiResult};
+use crate::state::GATEWAY_READ_CONNECTIONS;
+
+mod project_reads;
+pub(crate) use project_reads::ProjectReads;
+mod stream_pages;
+pub(super) use stream_pages::StreamPages;
 
 // History and reports share four slots. Routing must remain available while
 // those slots are busy, including when a submission first needs a quote.
 const MAX_READS: usize = 4;
 const MAX_HISTORY_READS: usize = 2;
+// Allow one additional wave of reports to wait before opening a transaction.
+// Neither the shared read ceiling nor the database pool grows with the queue.
+const MAX_USAGE_WAITERS: usize = MAX_READS;
+const USAGE_QUEUE_WAIT: Duration = Duration::from_millis(200);
 const MAX_HISTORY_WAITERS: usize = 2;
 const HISTORY_QUEUE_WAIT: Duration = Duration::from_millis(75);
 const MAX_ROUTING_READS: usize = 2;
@@ -31,6 +42,16 @@ const CHAT_READ_DEADLINE_MS: i32 = 1_000;
 const SHORT_READ_WAIT: Duration = Duration::from_millis(500);
 const SHORT_STATEMENT_MS: i32 = 350;
 const CREDENTIAL_READ_LIMIT: usize = 4;
+const RESERVED_KEY_STATEMENTS: usize = 4;
+const RESERVED_STREAM_STATEMENTS: usize = 3;
+const SHARED_GATEWAY_STATEMENTS: usize =
+    GATEWAY_READ_CONNECTIONS as usize - RESERVED_KEY_STATEMENTS - RESERVED_STREAM_STATEMENTS;
+static SHARED_GATEWAY_READS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(SHARED_GATEWAY_STATEMENTS));
+static KEY_READS: LazyLock<GatewayReadLane> =
+    LazyLock::new(|| GatewayReadLane::new(RESERVED_KEY_STATEMENTS));
+static STREAM_READS: LazyLock<GatewayReadLane> =
+    LazyLock::new(|| GatewayReadLane::new(RESERVED_STREAM_STATEMENTS));
 const SNAPSHOT_READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const AUTHORITY_READ: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
 static COMMUNITY_READS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
@@ -72,9 +93,61 @@ impl Lane {
     }
 }
 
+struct GatewayReadLane {
+    reserved: Lane,
+    shared_active: AtomicUsize,
+}
+
+impl GatewayReadLane {
+    fn new(reserved: usize) -> Self {
+        Self { reserved: Lane::new(reserved), shared_active: AtomicUsize::new(0) }
+    }
+
+    fn active(&self) -> usize {
+        self.reserved.active() + self.shared_active.load(Ordering::Relaxed)
+    }
+
+    fn capacity(&self) -> usize {
+        self.reserved.limit + SHARED_GATEWAY_STATEMENTS
+    }
+
+    async fn acquire<'a>(&'a self, shared: &'a Semaphore) -> Result<GatewayReadPermit<'a>, AcquireError> {
+        // Use the class reservation first so the other class can borrow the
+        // shared connection while we still have dedicated headroom.
+        tokio::select! {
+            biased;
+            permit = self.reserved.permits.acquire() => {
+                Ok(GatewayReadPermit { _permit: permit?, shared_active: None })
+            }
+            permit = shared.acquire() => {
+                let permit = permit?;
+                self.shared_active.fetch_add(1, Ordering::Relaxed);
+                Ok(GatewayReadPermit { _permit: permit, shared_active: Some(&self.shared_active) })
+            }
+        }
+    }
+}
+
+struct GatewayReadPermit<'a> {
+    _permit: SemaphorePermit<'a>,
+    shared_active: Option<&'a AtomicUsize>,
+}
+
+impl Drop for GatewayReadPermit<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.shared_active {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Shared {
     permits: Arc<Semaphore>,
     usage: Lane,
+    usage_waiters: Semaphore,
+    usage_queue_full: AtomicU64,
+    usage_queue_expired: AtomicU64,
+    summaries: SharedSummaries,
     history: Lane,
     history_waiters: Semaphore,
     routing: Lane,
@@ -82,6 +155,9 @@ struct Shared {
 
 #[derive(Serialize)]
 pub(super) struct ReadSignals {
+    usage_reports_waiting: usize,
+    usage_queue_full_total: u64,
+    usage_queue_expired_total: u64,
     usage_reports_active: usize,
     usage_reports_capacity: usize,
     usage_reports_rejected_total: u64,
@@ -118,10 +194,16 @@ pub(super) struct ReadSignals {
     export_reads_capacity: usize,
     export_reads_rejected_total: u64,
     export_reads_timed_out_total: u64,
+    #[serde(flatten)]
+    project_totals: project_reads::Totals,
     credential_reads_active: usize,
     credential_reads_capacity: usize,
     credential_reads_rejected_total: u64,
     credential_reads_timed_out_total: u64,
+    stream_reads_active: usize,
+    stream_reads_capacity: usize,
+    stream_reads_rejected_total: u64,
+    stream_reads_timed_out_total: u64,
     scope_reads_active: usize,
     scope_reads_capacity: usize,
     scope_reads_rejected_total: u64,
@@ -139,15 +221,31 @@ impl ReadCapacity {
         Self(Arc::new(Shared {
             permits: Arc::new(Semaphore::new(MAX_READS)),
             usage: Lane::new(MAX_READS),
+            usage_waiters: Semaphore::new(MAX_USAGE_WAITERS),
+            usage_queue_full: AtomicU64::new(0),
+            usage_queue_expired: AtomicU64::new(0),
+            summaries: SharedSummaries::default(),
             history: Lane::new(MAX_HISTORY_READS),
             history_waiters: Semaphore::new(MAX_HISTORY_WAITERS),
             routing: Lane::new(MAX_ROUTING_READS),
         }))
     }
 
+    pub(super) fn summaries(&self) -> &SharedSummaries {
+        &self.0.summaries
+    }
+
+    pub(super) fn reject_usage(&self, error: ApiError) -> ApiError {
+        self.0.usage.rejected.fetch_add(1, Ordering::Relaxed);
+        error
+    }
+
     pub(super) fn signals(&self) -> ReadSignals {
         let Shared { usage, history, routing, .. } = &*self.0;
         ReadSignals {
+            usage_reports_waiting: MAX_USAGE_WAITERS - self.0.usage_waiters.available_permits(),
+            usage_queue_full_total: self.0.usage_queue_full.load(Ordering::Relaxed),
+            usage_queue_expired_total: self.0.usage_queue_expired.load(Ordering::Relaxed),
             usage_reports_active: usage.active(),
             usage_reports_capacity: usage.limit,
             usage_reports_rejected_total: usage.rejected.load(Ordering::Relaxed),
@@ -184,10 +282,17 @@ impl ReadCapacity {
             export_reads_capacity: EXPORT_READS.limit,
             export_reads_rejected_total: EXPORT_READS.rejected.load(Ordering::Relaxed),
             export_reads_timed_out_total: EXPORT_READS.timed_out.load(Ordering::Relaxed),
-            credential_reads_active: CREDENTIAL_READ_LIMIT - CREDENTIAL_SLOTS.available_permits(),
-            credential_reads_capacity: CREDENTIAL_READ_LIMIT,
-            credential_reads_rejected_total: CREDENTIAL_READS.iter().map(|lane| lane.rejected.load(Ordering::Relaxed)).sum(),
-            credential_reads_timed_out_total: CREDENTIAL_READS.iter().map(|lane| lane.timed_out.load(Ordering::Relaxed)).sum(),
+            project_totals: project_reads::totals(),
+            credential_reads_active: CREDENTIAL_READ_LIMIT - CREDENTIAL_SLOTS.available_permits() + KEY_READS.active(),
+            credential_reads_capacity: CREDENTIAL_READ_LIMIT + KEY_READS.capacity(),
+            credential_reads_rejected_total: CREDENTIAL_READS.iter().chain(std::iter::once(&KEY_READS.reserved))
+                .map(|lane| lane.rejected.load(Ordering::Relaxed)).sum(),
+            credential_reads_timed_out_total: CREDENTIAL_READS.iter().chain(std::iter::once(&KEY_READS.reserved))
+                .map(|lane| lane.timed_out.load(Ordering::Relaxed)).sum(),
+            stream_reads_active: STREAM_READS.active(),
+            stream_reads_capacity: STREAM_READS.capacity(),
+            stream_reads_rejected_total: STREAM_READS.reserved.rejected.load(Ordering::Relaxed),
+            stream_reads_timed_out_total: STREAM_READS.reserved.timed_out.load(Ordering::Relaxed),
             scope_reads_active: SCOPE_READS.active(),
             scope_reads_capacity: SCOPE_READS.limit,
             scope_reads_rejected_total: SCOPE_READS.rejected.load(Ordering::Relaxed),
@@ -203,7 +308,15 @@ impl ReadCapacity {
         pool: &db::PgPool,
         query: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
     ) -> ApiResult<T> {
-        self.read(pool, ReadKind::Usage, query).await
+        self.read(pool, ReadKind::Usage { snapshot: false }, query).await
+    }
+
+    pub(super) async fn usage_snapshot<T>(
+        &self,
+        pool: &db::PgPool,
+        query: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
+    ) -> ApiResult<T> {
+        self.read(pool, ReadKind::Usage { snapshot: true }, query).await
     }
 
     pub(super) async fn history<T>(
@@ -234,6 +347,39 @@ impl ReadCapacity {
             .await.ok()?.ok()
     }
 
+    async fn usage_permits(&self, pool_slots: &Arc<Semaphore>) -> Option<ReadPermits> {
+        let lane = &self.0.usage.permits;
+        let shared = &self.0.permits;
+        let immediate = || {
+            let lane = Arc::clone(lane).try_acquire_owned().ok()?;
+            let group = Arc::clone(shared).try_acquire_owned().ok()?;
+            let pool = Arc::clone(pool_slots).try_acquire_owned().ok()?;
+            Some(ReadPermits { _lane: lane, _group: Some(group), _pool: pool })
+        };
+        if let Some(permits) = immediate() {
+            return Some(permits);
+        }
+
+        let Ok(_waiting) = self.0.usage_waiters.try_acquire() else {
+            self.0.usage_queue_full.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        // Keep the same slot and pool ceilings. Brief bursts can wait before
+        // opening a transaction, and acquire the pool permit last.
+        match tokio::time::timeout(USAGE_QUEUE_WAIT, async {
+            let lane = Arc::clone(lane).acquire_owned().await.ok()?;
+            let group = Arc::clone(shared).acquire_owned().await.ok()?;
+            let pool = Arc::clone(pool_slots).acquire_owned().await.ok()?;
+            Some(ReadPermits { _lane: lane, _group: Some(group), _pool: pool })
+        }).await {
+            Ok(permits) => permits,
+            Err(_) => {
+                self.0.usage_queue_expired.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
     async fn read<T>(
         &self,
         pool: &db::PgPool,
@@ -241,28 +387,45 @@ impl ReadCapacity {
         query: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
     ) -> ApiResult<T> {
         let (lane, deadline, timed_out) = match kind {
-            ReadKind::Usage => (&self.0.usage, REPORT_DEADLINE_MS, ApiError::UsageReportTimeout),
+            ReadKind::Usage { .. } => (&self.0.usage, REPORT_DEADLINE_MS, ApiError::UsageReportTimeout),
             ReadKind::History { .. } => (&self.0.history, HISTORY_DEADLINE_MS, ApiError::RequestHistoryTimeout),
         };
         let reject = || {
             lane.rejected.fetch_add(1, Ordering::Relaxed);
             match kind {
-                ReadKind::Usage => ApiError::UsageCapacity,
+                ReadKind::Usage { .. } => ApiError::UsageCapacity,
                 ReadKind::History { .. } => ApiError::RequestHistoryCapacity,
             }
         };
-        let lane_permit = match kind {
-            ReadKind::Usage => Arc::clone(&lane.permits).try_acquire_owned().map_err(|_| reject())?,
-            ReadKind::History { .. } => self.history_slot().await.ok_or_else(reject)?,
+        let permits = match kind {
+            ReadKind::Usage { .. } => self.usage_permits(&POOL_SLOTS).await.ok_or_else(reject)?,
+            ReadKind::History { .. } => {
+                let lane = self.history_slot().await.ok_or_else(reject)?;
+                let shared = Arc::clone(&self.0.permits).try_acquire_owned().map_err(|_| reject())?;
+                let pool = Arc::clone(&POOL_SLOTS).try_acquire_owned().map_err(|_| reject())?;
+                ReadPermits { _lane: lane, _group: Some(shared), _pool: pool }
+            }
         };
-        let shared_permit = Arc::clone(&self.0.permits).try_acquire_owned().map_err(|_| reject())?;
-        let pool_permit = Arc::clone(&POOL_SLOTS).try_acquire_owned().map_err(|_| reject())?;
-        let permits = ReadPermits { _lane: lane_permit, _group: Some(shared_permit), _pool: pool_permit };
-        let active = tokio::time::timeout(CONNECTION_WAIT, ActiveRead::begin(pool, "BEGIN READ ONLY", permits))
+        let snapshot_report = matches!(kind, ReadKind::Usage { snapshot: true });
+        let statement = if snapshot_report { SNAPSHOT_READ } else { "BEGIN READ ONLY" };
+        let active = tokio::time::timeout(CONNECTION_WAIT, ActiveRead::begin(pool, statement, permits))
             .await.map_err(|_| reject())??;
         // Report windows vary, and an exact trace can match one request or a large caller batch.
-        let custom_plan = matches!(kind, ReadKind::Usage | ReadKind::History { exact_trace: true });
-        active.query(deadline, custom_plan, query).await.map_err(|error| {
+        let custom_plan = matches!(kind, ReadKind::Usage { .. } | ReadKind::History { exact_trace: true });
+        let result = active.query(deadline, custom_plan, query);
+        let result = if snapshot_report {
+            // The bucket lookup, ledger intervals, and merge share one report deadline.
+            match tokio::time::timeout(Duration::from_millis(deadline as u64), result).await {
+                Ok(result) => result,
+                Err(_) => {
+                    lane.timed_out.fetch_add(1, Ordering::Relaxed);
+                    return Err(timed_out);
+                }
+            }
+        } else {
+            result.await
+        };
+        result.map_err(|error| {
             if query_canceled(&error) {
                 lane.timed_out.fetch_add(1, Ordering::Relaxed);
                 timed_out
@@ -344,6 +507,38 @@ pub(crate) async fn credential_read<T>(
     let lane = &CREDENTIAL_READS[kind as usize];
     let begin = begin_authorization_read(pool, lane, AUTHORITY_READ);
     run_scoped_read(lane, || ApiError::DatabaseBusy, begin, query).await
+}
+
+pub(super) async fn key_statement<T>(
+    pool: Option<&db::PgPool>, main: &db::PgPool, kind: CredentialRead,
+    query: impl AsyncFnOnce(&mut PgConnection) -> ApiResult<T>,
+) -> ApiResult<T> {
+    match pool {
+        Some(pool) => gateway_statement(pool, &KEY_READS, query).await,
+        None => credential_read(main, kind, query).await,
+    }
+}
+
+pub(super) async fn stream_statement<T>(
+    pool: &db::PgPool,
+    query: impl AsyncFnOnce(&mut PgConnection) -> ApiResult<T>,
+) -> ApiResult<T> {
+    gateway_statement(pool, &STREAM_READS, query).await
+}
+
+async fn gateway_statement<T>(
+    pool: &db::PgPool, lane: &GatewayReadLane,
+    query: impl AsyncFnOnce(&mut PgConnection) -> ApiResult<T>,
+) -> ApiResult<T> {
+    let slot = tokio::time::timeout(SCOPED_QUEUE_WAIT, lane.acquire(&SHARED_GATEWAY_READS)).await;
+    let Ok(Ok(_permit)) = slot else {
+        lane.reserved.rejected.fetch_add(1, Ordering::Relaxed);
+        return Err(ApiError::DatabaseBusy);
+    };
+    within_scoped_deadline(&lane.reserved, || ApiError::DatabaseBusy, async {
+        let mut connection = pool.acquire().await?;
+        query(&mut connection).await
+    }).await
 }
 
 pub(crate) async fn scope_read<T>(
@@ -560,7 +755,7 @@ fn query_canceled(error: &sqlx::Error) -> bool {
 
 #[derive(Clone, Copy)]
 enum ReadKind {
-    Usage,
+    Usage { snapshot: bool },
     History { exact_trace: bool },
 }
 
@@ -601,10 +796,11 @@ impl ActiveRead {
         let transaction = self.transaction.as_mut().expect("read transaction");
         sqlx::query(
             "SELECT set_config('statement_timeout',
-                       LEAST($1, COALESCE(NULLIF(setting::int, 0), $1))::text, true),
+                       least($1, coalesce(nullif(
+                           (extract(epoch FROM current_setting('statement_timeout')::interval) * 1000)::int, 0),
+                           $1))::text, true),
                     set_config('plan_cache_mode', CASE WHEN $2 THEN 'force_custom_plan'
-                               ELSE current_setting('plan_cache_mode') END, true)
-             FROM pg_settings WHERE name = 'statement_timeout'",
+                               ELSE current_setting('plan_cache_mode') END, true)",
         )
         .bind(deadline)
         .bind(custom_plan)
@@ -640,6 +836,40 @@ mod tests {
 
     use super::*;
     use tokio::time::{sleep, timeout};
+
+    #[tokio::test]
+    async fn gateway_read_lanes_share_one_slot_and_protect_both_reservations() {
+        let keys = GatewayReadLane::new(RESERVED_KEY_STATEMENTS);
+        let streams = GatewayReadLane::new(RESERVED_STREAM_STATEMENTS);
+        let shared = Semaphore::new(SHARED_GATEWAY_STATEMENTS);
+        let mut stream_permits = Vec::new();
+        for _ in 0..streams.capacity() {
+            stream_permits.push(streams.acquire(&shared).await.unwrap());
+        }
+        let mut key_permits = Vec::new();
+        for _ in 0..RESERVED_KEY_STATEMENTS {
+            key_permits.push(keys.acquire(&shared).await.unwrap());
+        }
+        assert_eq!((keys.active(), streams.active()), (4, 4));
+
+        let mut canceled = Box::pin(streams.acquire(&shared));
+        std::future::poll_fn(|cx| {
+            assert!(canceled.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        drop(canceled);
+        assert!(timeout(Duration::from_millis(5), keys.acquire(&shared)).await.is_err());
+
+        // The last stream held the shared permit. A key can borrow it next.
+        drop(stream_permits.pop());
+        key_permits.push(keys.acquire(&shared).await.unwrap());
+        assert_eq!((keys.active(), streams.active()), (5, 3));
+        assert!(timeout(Duration::from_millis(5), streams.acquire(&shared)).await.is_err());
+        drop(key_permits);
+        drop(stream_permits);
+        assert_eq!((keys.active(), streams.active()), (0, 0));
+        assert_eq!(shared.available_permits(), SHARED_GATEWAY_STATEMENTS);
+    }
 
     #[test]
     fn stored_result_slot_stays_reserved_while_transport_owns_the_bytes() {
@@ -682,6 +912,52 @@ mod tests {
         assert_eq!(capacity.0.history_waiters.available_permits(), MAX_HISTORY_WAITERS);
         drop((admitted, admitted_next));
         assert_eq!(capacity.signals().request_history_active, 0);
+    }
+
+    #[tokio::test]
+    async fn usage_waiters_are_bounded_without_adding_pool_connections() {
+        use std::task::Poll;
+
+        let capacity = ReadCapacity::new();
+        let pool = Arc::new(Semaphore::new(1));
+        let occupied = pool.try_acquire().unwrap();
+        let mut pending: Vec<_> = (0..MAX_USAGE_WAITERS)
+            .map(|_| Box::pin(capacity.usage_permits(&pool)))
+            .collect();
+        let mut excess = std::pin::pin!(capacity.usage_permits(&pool));
+        std::future::poll_fn(|cx| {
+            for waiter in &mut pending {
+                assert!(waiter.as_mut().poll(cx).is_pending());
+            }
+            assert!(matches!(excess.as_mut().poll(cx), Poll::Ready(None)));
+            Poll::Ready(())
+        }).await;
+        assert_eq!(pool.available_permits(), 0);
+        assert_eq!(capacity.signals().usage_reports_waiting, MAX_USAGE_WAITERS);
+        assert_eq!(capacity.signals().usage_queue_full_total, 1);
+        assert_eq!(capacity.signals().usage_queue_expired_total, 0);
+        // A cancelled waiter frees its queue, lane and shared reservations.
+        drop(pending.pop().unwrap());
+        assert_eq!(capacity.signals().usage_reports_waiting, MAX_USAGE_WAITERS - 1);
+        assert_eq!(capacity.0.permits.available_permits(), 1);
+        drop(occupied);
+        for waiter in pending {
+            let admitted = waiter.await.unwrap();
+            assert_eq!(pool.available_permits(), 0);
+            drop(admitted);
+        }
+        assert_eq!(capacity.signals().usage_reports_waiting, 0);
+        assert_eq!(pool.available_permits(), 1);
+
+        // A report that times out drops its reservation and leaves the waiter reusable.
+        let occupied = pool.try_acquire().unwrap();
+        assert!(capacity.usage_permits(&pool).await.is_none());
+        assert_eq!(capacity.signals().usage_queue_expired_total, 1);
+        assert_eq!(capacity.signals().usage_queue_full_total, 1);
+        assert_eq!(capacity.0.usage_waiters.available_permits(), MAX_USAGE_WAITERS);
+        assert_eq!(capacity.0.permits.available_permits(), MAX_READS);
+        assert_eq!(capacity.signals().usage_reports_active, 0);
+        drop(occupied);
     }
 
     #[tokio::test]

@@ -129,6 +129,10 @@ impl CatalogStore {
         &self.reviewed
     }
 
+    pub(super) fn has_rate_feed(&self) -> bool {
+        self.feed_path.is_some()
+    }
+
     pub(super) fn current(&self) -> Arc<Catalog> {
         Arc::clone(
             &self

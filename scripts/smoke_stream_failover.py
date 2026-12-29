@@ -1,6 +1,7 @@
 """Verify live DNS discovery and chat stream recovery in a disposable cell."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from csv import DictReader
 from http.client import HTTPConnection, IncompleteRead
@@ -212,6 +213,9 @@ def frames(response):
 
 
 def verify_buffered_replay(ingress, auth, other, supplier, psql, directory, pg_env, query):
+    # Only the peer serves buffered replays here. Its main-pool buffered read
+    # lane has two slots and is separate from the dedicated stream read pool.
+    buffered_read_limit = 2
     prompt = "Recover the original buffered response"
     responses = {"model": MODEL, "input": prompt, "max_output_tokens": 32, "store": False}
     headers = {**auth, "Idempotency-Key": "buffered-recovery", "X-TokenCraft-App-Ref": "buffered-recovery"}
@@ -267,7 +271,8 @@ def verify_buffered_replay(ingress, auth, other, supplier, psql, directory, pg_e
                       AND mode = 'AccessShareLock' AND NOT granted;
                 """))
 
-            eventually(lambda: waiting_for_usage() >= 2, "completed buffered replies to reach the usage lock", timeout=3)
+            eventually(lambda: waiting_for_usage() >= buffered_read_limit,
+                       "completed buffered replies to reach the usage lock", timeout=3)
             waiters = 0
             for _ in range(28):
                 waiters = max(waiters, waiting_for_usage())
@@ -277,7 +282,7 @@ def verify_buffered_replay(ingress, auth, other, supplier, psql, directory, pg_e
             recovered, _ = call(ingress, "/v1/requests/receipt", 200, headers=headers, timeout=2)
             assert recovered["id"] == receipt["TokenCraft-Request-Id"]
             print(f"The independent buffered receipt took {(monotonic() - started) * 1000:.1f} ms", flush=True)
-            assert waiters == 2, waiters
+            assert waiters == buffered_read_limit, waiters
         for client in buffered:
             with client.getresponse() as replay:
                 assert replay.status == 200 and replay.headers["TokenCraft-Request-Id"] == receipt["TokenCraft-Request-Id"]
@@ -305,9 +310,12 @@ def run(gateway, directory, settings, session, account, project):
     psql = (postgres_bin() / "psql", "-XqAtw", "-v", "ON_ERROR_STOP=1")
     capacity_token = token_hex(32)
 
-    def readers(port):
+    def capacity(port):
         status, _ = call(port, "/internal/capacity", 200, headers={"Authorization": f"Bearer {capacity_token}"})
-        return status["sse_readers"]
+        return status
+
+    def readers(port):
+        return capacity(port)["sse_readers"]
 
     with ExitStack() as stack:
         supplier = stack.enter_context(serve(Inference()))
@@ -482,9 +490,12 @@ def run(gateway, directory, settings, session, account, project):
         assert supplier.submissions == 1
         print("PASS a stream without usage replayed through DONE while usage storage was locked")
 
+        read_limit = capacity(peer)["stream_reads_capacity"]
+        page_readers = 2
         with ExitStack() as readers_in_replay:
             with hold_database_locks(psql, directory, pg_env, "LOCK TABLE gateway_chat_deltas IN ACCESS EXCLUSIVE MODE;"):
                 replays = [readers_in_replay.enter_context(stream(peer, submission, body)) for _ in range(10)]
+                assert page_readers < read_limit < len(replays), read_limit
                 assert all(response.headers["TokenCraft-Request-Id"] == request_id for response in replays)
 
                 def waiting_for_deltas():
@@ -498,18 +509,32 @@ def run(gateway, directory, settings, session, account, project):
                 def readers_waiting():
                     nonlocal waiters
                     waiters = waiting_for_deltas()
-                    return len(waiters) >= 2
+                    return len(waiters) >= page_readers
 
                 eventually(readers_waiting, "replay readers to reach the held lock", timeout=3)
                 print(f"Observed {len(waiters)} blocked delta reads for {len(replays)} stream replays", flush=True)
                 started = monotonic()
                 assert call(peer, path, 200, headers=auth, timeout=2)[0]["id"] == request_id
                 print(f"The independent receipt took {(monotonic() - started) * 1000:.1f} ms", flush=True)
-                assert len(waiters) == 2, waiters
+                assert len(waiters) == page_readers, waiters
+
+                def credential_waiters():
+                    return int(command(*psql, "-c", """
+                        SELECT count(*) FROM pg_locks WHERE relation = 'gateway_project_keys'::regclass
+                          AND mode = 'AccessShareLock' AND NOT granted;
+                    """, cwd=directory, env=pg_env)) >= 3
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    with hold_database_locks(psql, directory, pg_env,
+                                             "LOCK TABLE gateway_project_keys IN ACCESS EXCLUSIVE MODE;"):
+                        lookups = [pool.submit(call, peer, path, 200, headers=auth, timeout=4) for _ in range(3)]
+                        eventually(credential_waiters, "three credential reads while page readers are occupied", timeout=2)
+                    assert all(lookup.result()[0]["id"] == request_id for lookup in lookups)
+                print("PASS three reserved credential reads completed while both page readers were occupied")
 
                 def reads_retried():
                     current = waiting_for_deltas()
-                    return len(current) == 2 and current.isdisjoint(waiters)
+                    return len(current) == page_readers and current.isdisjoint(waiters)
 
                 eventually(reads_retried, "timed-out delta reads to be replaced within capacity", timeout=4)
                 assert call(peer, path, 200, headers=auth, timeout=2)[0]["id"] == request_id

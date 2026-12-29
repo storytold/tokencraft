@@ -98,6 +98,7 @@ pub enum ApiError {
   PasswordCapacity,
   ImageCapacity,
   DatabaseBusy,
+  DatabaseUnavailable,
   NotImplemented(String),
   ServiceUnavailable(String),
   DatabaseWait(String),
@@ -168,7 +169,7 @@ impl ApiError {
       | Self::ContentMutationBusy | Self::ContentReadBusy
       | Self::PasswordCapacity | Self::ImageCapacity | Self::UsageCapacity | Self::UsageReportTimeout
       | Self::RequestHistoryCapacity | Self::RequestHistoryTimeout | Self::RoutingEvidenceBusy | Self::ModelReviewsBusy
-      | Self::DatabaseBusy | Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+      | Self::DatabaseBusy | Self::DatabaseUnavailable | Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
       Self::DatabaseWait(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
   }
@@ -226,7 +227,7 @@ impl ApiError {
       Self::ImageCapacity => "image_processing_capacity",
       Self::DatabaseBusy => "database_busy",
       Self::NotImplemented(_) => "not_implemented",
-      Self::ServiceUnavailable(_) => "service_unavailable",
+      Self::DatabaseUnavailable | Self::ServiceUnavailable(_) => "service_unavailable",
       Self::DatabaseWait(_) | Self::Internal(_) => "internal_error",
     }
   }
@@ -275,6 +276,7 @@ impl ApiError {
       Self::PasswordCapacity => PASSWORD_CAPACITY_MESSAGE,
       Self::ImageCapacity => IMAGE_CAPACITY_MESSAGE,
       Self::DatabaseBusy => "Database work is busy. Retry after 2 seconds.",
+      Self::DatabaseUnavailable => "The database is temporarily unavailable. Retry after 2 seconds. Use the original idempotency key for submissions.",
       Self::BadRequest(m)
       | Self::ChatRouteUnavailable(_, m)
       | Self::OutboundChatTextBlocked(m)
@@ -304,7 +306,7 @@ impl ApiError {
       | Self::ImageCapacity | Self::UsageCapacity | Self::RequestHistoryCapacity
       | Self::RoutingEvidenceBusy | Self::ModelReviewsBusy | Self::ReceiptRecoveryBusy
       | Self::StatusReadBusy | Self::ResultReadBusy | Self::CancellationBusy | Self::ContentMutationBusy
-      | Self::ContentReadBusy | Self::DatabaseBusy => {
+      | Self::ContentReadBusy | Self::DatabaseBusy | Self::DatabaseUnavailable => {
         Some(HeaderValue::from_static("2"))
       }
       _ => None,
@@ -334,12 +336,46 @@ impl IntoResponse for ApiError {
 impl From<sqlx::Error> for ApiError {
   fn from(e: sqlx::Error) -> Self {
     let code = e.as_database_error().and_then(|error| error.code());
+    if database_connection_interrupted(&e, code.as_deref()) {
+      tracing::debug!(sqlstate = code.as_deref(), "database connection unavailable");
+      return ApiError::DatabaseUnavailable;
+    }
+    match code.as_deref() {
+      Some("TCA01") => {
+        if let Some(seconds) = e.as_database_error()
+          .and_then(|error| error.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+          .and_then(|error| error.detail())
+          .and_then(|detail| detail.parse::<i64>().ok())
+          .filter(|seconds| *seconds > 0)
+        {
+          return ApiError::SubmissionRateLimit(seconds);
+        }
+      }
+      Some("TCA02") => return ApiError::Unauthorized("invalid project credential".into()),
+      Some("TCA03") => return ApiError::Forbidden("organization key access is restricted to approved networks".into()),
+      Some("TCA04") => return ApiError::Conflict("workflow execution is no longer active".into()),
+      Some("TCA05") => return ApiError::QuoteStale,
+      Some("TCA06") => return ApiError::Unauthorized("invalid workflow credential".into()),
+      Some("TCA07") => return ApiError::Forbidden("requires runs:submit".into()),
+      Some("TCA08") => return ApiError::Forbidden("reuse requires runs:read and outputs:read".into()),
+      _ => (),
+    }
     let message = format!("db error: {e}");
     if matches!(code.as_deref(), Some("55P03" | "57014")) {
       return ApiError::DatabaseWait(message);
     }
     ApiError::Internal(message)
   }
+}
+
+pub(crate) fn database_connection_interrupted(error: &sqlx::Error, code: Option<&str>) -> bool {
+  use std::io::ErrorKind;
+
+  matches!(code, Some("08000" | "08001" | "08003" | "08006" | "08007" | "25006" | "57P01" | "57P02" | "57P03"))
+    || matches!(error, sqlx::Error::Io(cause) if matches!(cause.kind(),
+      ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted
+      | ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused | ErrorKind::TimedOut
+      | ErrorKind::NotConnected | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable))
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;

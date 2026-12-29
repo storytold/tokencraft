@@ -77,6 +77,7 @@ async fn signup(app: &Router, pool: &db::PgPool) -> (String, UserId, AccountId) 
 async fn scoped_preset_lifecycle_preserves_versions_and_rejects_client_access() {
     let pool = db::test_fixtures::create_test_pool().await;
     let state = AppState {
+        gateway_read_pool: None,
         pool: pool.clone(),
         jwt: Arc::new(JwtKeys::new("fixture-secret")),
         cookie_domain: "localhost".into(),

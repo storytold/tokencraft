@@ -50,6 +50,7 @@ BEGIN
                                 'gateway_management_keys', 'gateway_management_key_receipts', 'gateway_catalog_watches',
                                 'gateway_catalog_releases', 'gateway_inference_apps', 'gateway_inference_authorizations',
                                 'gateway_request_metadata', 'gateway_response_context', 'gateway_dispatch_offer_holds',
+                                'gateway_submission_commit_checks',
                                 'gateway_provider_dispatch_evidence',
                                 'workflow_run_review_requests', 'workflow_run_review_decisions')
           AND c.relname NOT IN ('gateway_credit_accounts', 'gateway_credit_holds', 'gateway_credit_postings',
@@ -100,6 +101,11 @@ BEGIN
     IF to_regclass('public.gateway_request_metadata') IS NOT NULL THEN
         EXECUTE format('REVOKE ALL ON TABLE public.gateway_request_metadata FROM PUBLIC, %I', runtime_name);
         EXECUTE format('GRANT SELECT, INSERT, DELETE ON TABLE public.gateway_request_metadata TO %I', runtime_name);
+    END IF;
+
+    IF to_regclass('public.gateway_submission_commit_checks') IS NOT NULL THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.gateway_submission_commit_checks FROM PUBLIC, %I', runtime_name);
+        EXECUTE format('GRANT SELECT, INSERT, DELETE ON TABLE public.gateway_submission_commit_checks TO %I', runtime_name);
     END IF;
 
     IF to_regclass('public.gateway_response_context') IS NOT NULL THEN

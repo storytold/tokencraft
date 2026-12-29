@@ -36,59 +36,141 @@ pub struct NewGatewayRequest<'a> {
     pub chat_session_group_id: Option<&'a str>,
 }
 
+// Keep the single-row and joint inserts on the same checked projection.
+macro_rules! insert_sql {
+    ($request:ident, $prefix:literal, $suffix:literal $(, $arg:expr)* $(,)?) => {
+        sqlx::query!(
+            $prefix + "INSERT INTO gateway_requests
+             (id, account_id, project_id, actor_id, idempotency_digest, intent_digest, client_ref, model, offer_id,
+              provider, quote, adapter, mock_latency_ms, estimated_usd_nanos, webhook_subscription_id,
+              budget_reserved_usd_nanos, app_ref,
+              trace_id, admission_span_id, caller_trace_id, caller_span_id,
+              client_budget_revision, client_budget_limit_usd_nanos, provider_credential_scope_id,
+              provider_credential_binding_slot, provider_credential_version, workflow_budget_month_start, workflow_app_id,
+              admitting_key_id, routing_decision_us, routing_decision_source, chat_session_group_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+                     $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
+                     CASE WHEN $30::bigint IS NOT NULL THEN 'gateway_admission_monotonic' END, $31)
+             ON CONFLICT (account_id, project_id, actor_id, idempotency_digest) DO NOTHING" + $suffix,
+            $request.id.as_str(),
+            $request.key.scope.account.as_str(),
+            $request.key.scope.project.as_str(),
+            $request.key.actor_id,
+            $request.key.idempotency_digest,
+            $request.intent_digest,
+            $request.client_ref,
+            $request.model,
+            $request.offer_id,
+            $request.provider,
+            $request.quote,
+            $request.adapter,
+            $request.mock_latency_ms,
+            $request.estimated_usd_nanos,
+            $request.webhook_subscription.map(GatewayWebhookSubscriptionId::as_str),
+            $request.budget_reserved_usd_nanos,
+            $request.app_ref,
+            $request.correlation.trace_id,
+            $request.correlation.admission_span_id,
+            $request.correlation.caller.map(|(trace_id, _)| trace_id),
+            $request.correlation.caller.map(|(_, span_id)| span_id),
+            $request.client_budget.map(|(revision, _)| revision),
+            $request.client_budget.map(|(_, limit)| limit),
+            $request.credential.map(|key| {
+                if key.organization { $request.key.scope.account.as_str() } else { $request.key.scope.project.as_str() }
+            }),
+            $request.credential.map(|key| key.binding.as_str()),
+            $request.credential.map(|key| key.version),
+            $request.workflow_budget_month_start,
+            $request.workflow_app_id,
+            $request.admitting_key_id,
+            $request.routing_decision_us,
+            $request.chat_session_group_id,
+            $($arg,)*
+        )
+    };
+}
+
 pub async fn insert_request<'e, E: PgExecutor<'e>>(
     exec: E,
     request: NewGatewayRequest<'_>,
 ) -> sqlx::Result<bool> {
-    let affected = sqlx::query!(
-        "INSERT INTO gateway_requests
-         (id, account_id, project_id, actor_id, idempotency_digest, intent_digest, client_ref, model, offer_id,
-          provider, quote, adapter, mock_latency_ms, estimated_usd_nanos, webhook_subscription_id,
-          budget_reserved_usd_nanos, app_ref,
-          trace_id, admission_span_id, caller_trace_id, caller_span_id,
-          client_budget_revision, client_budget_limit_usd_nanos, provider_credential_scope_id,
-          provider_credential_binding_slot, provider_credential_version, workflow_budget_month_start, workflow_app_id,
-          admitting_key_id, routing_decision_us, routing_decision_source, chat_session_group_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                 $21, $22, $23, $24, $25, $26, $27, $28, $29, $30,
-                 CASE WHEN $30::bigint IS NOT NULL THEN 'gateway_admission_monotonic' END, $31)
-         ON CONFLICT (account_id, project_id, actor_id, idempotency_digest) DO NOTHING",
-        request.id.as_str(),
-        request.key.scope.account.as_str(),
-        request.key.scope.project.as_str(),
-        request.key.actor_id,
-        request.key.idempotency_digest,
-        request.intent_digest,
-        request.client_ref,
-        request.model,
-        request.offer_id,
-        request.provider,
-        request.quote,
-        request.adapter,
-        request.mock_latency_ms,
-        request.estimated_usd_nanos,
-        request.webhook_subscription.map(GatewayWebhookSubscriptionId::as_str),
-        request.budget_reserved_usd_nanos,
-        request.app_ref,
-        request.correlation.trace_id,
-        request.correlation.admission_span_id,
-        request.correlation.caller.map(|(trace_id, _)| trace_id),
-        request.correlation.caller.map(|(_, span_id)| span_id),
-        request.client_budget.map(|(revision, _)| revision),
-        request.client_budget.map(|(_, limit)| limit),
-        request.credential.map(|key| {
-            if key.organization { request.key.scope.account.as_str() } else { request.key.scope.project.as_str() }
-        }),
-        request.credential.map(|key| key.binding.as_str()),
-        request.credential.map(|key| key.version),
-        request.workflow_budget_month_start,
-        request.workflow_app_id,
-        request.admitting_key_id,
-        request.routing_decision_us,
-        request.chat_session_group_id,
-    )
+    let affected = insert_sql!(request, "", "")
     .execute(exec)
     .await?
     .rows_affected();
     Ok(affected == 1)
+}
+
+/// For one new project-key admission, stage the receipt, its provider run,
+/// and the existing deferred credit check together. Only a receipt returned
+/// by INSERT can create a job or spend credit. The caller still owns commit.
+pub async fn insert_project_submission(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request: NewGatewayRequest<'_>,
+    run: super::NewProviderRun<'_>,
+    source: Option<std::net::IpAddr>,
+    deadline: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    if request.id != run.request || request.admitting_key_id.is_none() {
+        return Err(sqlx::Error::Protocol("inconsistent project submission".into()));
+    }
+    insert_with_credit(tx, request, run, super::submission_limits::RequestCredit::ProjectKey(source), deadline).await
+}
+
+/// Only after lock_child_admission and the subsequent replay check. The
+/// existing deferred trigger rechecks the scoped lease after waiting for
+/// credit. A conflict cannot stage a marker, queue a job or debit a bucket.
+pub async fn insert_child_submission(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request: NewGatewayRequest<'_>,
+    run: super::NewProviderRun<'_>,
+    parent: &ids::WorkflowRunId,
+    lease: i64,
+    deadline: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    if request.id != run.request || request.key.actor_id != parent.as_str() || request.admitting_key_id.is_some() {
+        return Err(sqlx::Error::Protocol("inconsistent child submission".into()));
+    }
+    insert_with_credit(tx, request, run, super::submission_limits::RequestCredit::WorkflowChild(lease), deadline).await
+}
+
+async fn insert_with_credit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request: NewGatewayRequest<'_>,
+    run: super::NewProviderRun<'_>,
+    credit: super::submission_limits::RequestCredit,
+    deadline: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    let (kind, source, lease) = credit.staging_fields();
+    let row = insert_sql!(
+        request,
+        "WITH receipt AS (",
+        r#" RETURNING id
+         ), queued AS (
+             INSERT INTO gateway_provider_runs
+                (request_id, binding_digest, upstream_model, request_payload, approved_fallback_targets,
+                 chat_session_digest, tool_quality_cohort)
+             SELECT id, $32, $33, $34, $35, $36, $37 FROM receipt
+             RETURNING request_id
+         ), staged AS MATERIALIZED (
+             SELECT public.gateway_stage_submission_credit(
+                 request_id, $38, $39, NULL, $40::text::inet, $41, $42, false
+             ) FROM queued
+         )
+         SELECT 1 AS "inserted!" FROM staged"#,
+        run.binding_digest,
+        run.upstream_model,
+        run.payload,
+        run.approved_fallback_targets,
+        run.chat_session_digest,
+        run.tool_quality_cohort,
+        kind,
+        request.key.scope.client_ref,
+        source,
+        lease,
+        deadline,
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.is_some())
 }

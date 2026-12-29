@@ -27,7 +27,7 @@ pub use create_principal::{create_principal, NewPrincipal};
 pub use create_project::create_project;
 pub use delete_grant::{delete_grant, delete_member_grants};
 pub use ensure_default::ensure_default;
-pub use find_credential::find_credential;
+pub use find_credential::{DeliveryRead, delivery_checks, MAX_DELIVERY_READS, find_credential, find_credential_for_source, find_credential_with_chat_content, find_project_credentials};
 pub use insert_key::{insert_key, NewProjectKey};
 pub use is_owner_default_project::is_owner_default_project;
 pub use list_grants::list_grants;
@@ -73,6 +73,7 @@ pub struct KeyRow {
 }
 
 pub struct CredentialScope {
+    pub source_allowed: bool,
     pub key_id: GatewayProjectKeyId,
     pub account_id: AccountId,
     pub project_id: GatewayProjectId,

@@ -13,12 +13,21 @@ pub async fn primary_pause_state<'e>(executor: impl PgExecutor<'e>) -> Result<Op
 /// Hold the shared table lock until the admission transaction ends. The read
 /// gets a fresh snapshot in the caller's READ COMMITTED transaction.
 pub async fn lock_and_read_pause(conn: &mut PgConnection) -> Result<bool> {
-    sqlx::query("LOCK TABLE public.gateway_admission_control IN ACCESS SHARE MODE")
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query_scalar("SELECT paused FROM public.gateway_admission_control WHERE singleton")
-        .fetch_one(conn)
-        .await
+    use sqlx::Row;
+
+    // Simple query protocol sends both commands together. Keep them separate
+    // statements: the READ COMMITTED snapshot for SELECT must follow the lock.
+    let rows = sqlx::raw_sql(
+        "LOCK TABLE public.gateway_admission_control IN ACCESS SHARE MODE;
+         SELECT paused FROM public.gateway_admission_control WHERE singleton",
+    )
+    .fetch_all(conn)
+    .await?;
+    match rows.as_slice() {
+        [row] => row.try_get(0),
+        [] => Err(sqlx::Error::RowNotFound),
+        _ => Err(sqlx::Error::Protocol("ambiguous admission control state".into())),
+    }
 }
 
 pub async fn set_paused(pool: &PgPool, paused: bool) -> Result<()> {

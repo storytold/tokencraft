@@ -11,7 +11,8 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
-    anthropic, read_completion, request_headers, requests, responses, result_removed, routing_metadata,
+    access, anthropic, read_completion, request_headers, requests, require_content, responses, result_expired,
+    result_removed, routing_metadata, GatewayCaller, Permission, ScopeQuery,
     supported_finish_reason, wait_for_change, AcceptedRequest, ChatError, ReadAccess, RequestStatus, Usage, Wire,
     X_SHOULD_RETRY,
 };
@@ -20,12 +21,31 @@ use crate::gateway_demo::chat_input::{ChatDelta, ChatResult};
 use crate::gateway_demo::providers::{stream_chunk_purpose, ProviderRuntime};
 use crate::gateway_demo::read_capacity;
 use crate::state::AppState;
+use crate::middleware::key_network;
 
 const WAIT: Duration = Duration::from_secs(45);
 const DELIVERY_WAIT: Duration = Duration::from_secs(10);
 const DETACH_WRITE_WAIT: Duration = Duration::from_secs(1);
 const MAX_POLL_DELAY: Duration = Duration::from_millis(400);
+const MAX_QUEUED_POLL_DELAY: Duration = Duration::from_secs(1);
+const IDLE_AUTH_INTERVAL: Duration = Duration::from_secs(1);
 type Sender = mpsc::Sender<Result<Event, Infallible>>;
+
+// The reader's existing deadline bounds recovery. Keep the cursor and the
+// already queued frames in place, including while rechecking authorization.
+async fn retry_read<T, Fut>(mut read: impl FnMut() -> Fut) -> Result<T, ChatError>
+where
+    Fut: Future<Output = Result<T, ChatError>>,
+{
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match read().await {
+            Err(error) if error.database_interrupted() || error.batch_code() == "database_busy" =>
+                wait_for_change(&mut delay, MAX_POLL_DELAY).await,
+            result => return result,
+        }
+    }
+}
 
 pub(super) fn response(
     state: AppState,
@@ -52,7 +72,8 @@ pub(super) fn response(
         include_routing,
     };
     let (send, receive) = mpsc::channel(8);
-    tokio::spawn(reader.run(send, permit));
+    // A spawned stream must continue applying the verified ingress network.
+    tokio::spawn(key_network::with_source(key_network::source(), reader.run(send, permit)));
     (
         response,
         Sse::new(ReceiverStream::new(receive)).keep_alive(KeepAlive::default()),
@@ -151,25 +172,56 @@ impl Reader {
         let mut response_started = false;
         let mut item_started = false;
         let mut delay = Duration::from_millis(100);
+        let mut queued_delay = delay;
+        let wake = self.runtime.stream_wakes.subscribe(id.as_str());
+        let mut next_idle_check = tokio::time::Instant::now();
         loop {
-            let batch = read_capacity::chat_read(
-                &self.state.pool,
-                &self.runtime.stream_batch_reads,
-                async |connection| chat_streams::read(connection, scope, id, after).await,
-            )
-                .await
-                .map_err(ApiError::from)?;
-            let Some(page) = batch else {
+            // Subscribe before reading the durable state so a worker update
+            // during that read can wake the stream as soon as the read ends.
+            let changed = wake.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let batch = retry_read(|| self.read_page(after)).await?;
+            let Some(mut page) = batch else {
                 wait_for_change(&mut delay, MAX_POLL_DELAY).await;
                 continue;
             };
-            self.read.confirm(&self.state).await?;
+            let exposes_output = page.as_ref().is_none_or(|page| {
+                !page.chunks.is_empty() || page.content_removed_at.is_some()
+                    || !matches!(page.status, RequestStatus::Queued | RequestStatus::Running)
+                    || (!response_started && self.model.is_some() && !matches!(self.wire, Wire::Chat { .. }))
+            });
+            // If this page emits nothing, the check after reading the terminal
+            // result is the one that protects the remaining output.
+            let terminal_only = page.as_ref().is_some_and(|page| {
+                matches!(page.status, RequestStatus::Succeeded)
+                    && page.chunks.is_empty()
+                    && page.content_removed_at.is_none()
+                    && response_started
+                    && (!matches!(self.wire, Wire::Chat { .. }) || item_started)
+            });
+            // Plain chat can read its final page and completion before one live
+            // authorization check. Neither result can become visible before
+            // that check, and Delivery rechecks after an output queue wait.
+            let completion = if !terminal_only && matches!(self.wire, Wire::Chat { include_usage: false })
+                && page.as_ref().is_some_and(|page| page.status == RequestStatus::Succeeded
+                    && page.content_removed_at.is_none() && page.chunks.len() < chat_streams::PAGE_SIZE)
+            {
+                Some(match page.as_mut().and_then(|page| page.plain_completion.take()) {
+                    Some(completion) => Ok(completion),
+                    None => retry_read(|| self.read_result(false)).await,
+                })
+            } else {
+                None
+            };
+            if !terminal_only && (exposes_output || tokio::time::Instant::now() >= next_idle_check) {
+                let check_content = completion.is_some() || page.as_ref().is_some_and(|page| !page.chunks.is_empty());
+                retry_read(|| self.confirm_delivery(check_content)).await?;
+                next_idle_check = tokio::time::Instant::now() + IDLE_AUTH_INTERVAL;
+            }
             let page = page.ok_or_else(|| ApiError::NotFound("request not found".into()))?;
             if page.content_removed_at.is_some() {
                 return Err(result_removed());
-            }
-            if !page.chunks.is_empty() {
-                self.read.confirm_content(&self.state, id).await?;
             }
             let created = page.created_at.timestamp();
             let model = self.model.as_deref().unwrap_or(&page.model);
@@ -186,7 +238,7 @@ impl Reader {
             };
             if !response_started && (self.model.is_some() || has_output) {
                 let sent = if let Some(lifecycle) = lifecycle.as_ref() {
-                    let metadata = self.read.metadata(&self.state, &self.runtime, id, self.has_metadata).await?;
+                    let metadata = retry_read(|| self.read.metadata(&self.state, &self.runtime, id, self.has_metadata)).await?;
                     self.emit_all(delivery, responses_stream.created(lifecycle, metadata))
                         .await?
                 } else if matches!(self.wire, Wire::Anthropic) {
@@ -271,17 +323,31 @@ impl Reader {
                 continue;
             }
             match page.status {
-                RequestStatus::Queued | RequestStatus::Running => {
-                    wait_for_change(&mut delay, MAX_POLL_DELAY).await;
+                RequestStatus::Queued => {
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = wait_for_change(&mut queued_delay, MAX_QUEUED_POLL_DELAY) => {}
+                    }
+                }
+                RequestStatus::Running => {
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = wait_for_change(&mut delay, MAX_POLL_DELAY) => {}
+                    }
                 }
                 RequestStatus::Succeeded => {
-                    let include_usage = !matches!(self.wire, Wire::Chat { include_usage: false });
-                    let completion = read_completion(
-                        &self.state.pool, &self.runtime.stream_batch_reads, scope, id, include_usage,
-                    ).await;
-                    self.read.confirm(&self.state).await?;
-                    self.read.confirm_content(&self.state, id).await?;
-                    let completion = completion?;
+                    let completion = match completion {
+                        Some(completion) => completion?,
+                        None => {
+                            let include_usage = !matches!(self.wire, Wire::Chat { include_usage: false });
+                            let completion = match page.plain_completion {
+                                Some(completion) => Ok(completion),
+                                None => retry_read(|| self.read_result(include_usage)).await,
+                            };
+                            retry_read(|| self.confirm_delivery(true)).await?;
+                            completion?
+                        }
+                    };
                     let usage = Usage::from_completion(&completion);
                     let result: ChatResult = requests::decode_provider_result(&self.runtime, id, &completion.payload)?;
                     if result.text.len() != sent_bytes {
@@ -292,7 +358,7 @@ impl Reader {
                     if let Some(lifecycle) = &lifecycle {
                         let reason = supported_finish_reason(result.finish_reason.as_deref())?;
                         let completed_at = completion.succeeded_at.timestamp();
-                        let metadata = self.read.metadata(&self.state, &self.runtime, id, self.has_metadata).await?;
+                        let metadata = retry_read(|| self.read.metadata(&self.state, &self.runtime, id, self.has_metadata)).await?;
                         let response =
                             lifecycle.terminal(result, reason, completed_at, usage, metadata).with_routing(routing);
                         self.emit_all(delivery, responses_stream.finish(lifecycle, response))
@@ -394,15 +460,57 @@ impl Reader {
             .await
     }
 
+    async fn read_page(&self, after: i16) -> Result<Option<Option<chat_streams::StreamPage>>, ChatError> {
+        let scope = self.read.scope();
+        let id = &self.accepted.id;
+        let prefetch = matches!(self.wire, Wire::Chat { include_usage: false });
+        match self.state.gateway_read_pool.as_ref() {
+            Some(pool) => Ok(Some(self.runtime.stream_pages.read(pool, scope, id, after, prefetch).await?)),
+            None => Ok(read_capacity::chat_read(&self.state.pool, &self.runtime.stream_batch_reads,
+                async |connection| chat_streams::read(connection, scope, id, after, prefetch).await,
+            ).await.map_err(ApiError::from)?),
+        }
+    }
+
+    async fn read_result(&self, include_usage: bool) -> Result<chat_streams::CompletedChat, ChatError> {
+        let scope = self.read.scope();
+        let id = &self.accepted.id;
+        match self.state.gateway_read_pool.as_ref() {
+            Some(pool) => read_capacity::stream_statement(pool, async |connection| {
+                Ok(chat_streams::completed(connection, scope, id, include_usage).await?)
+            }).await?.ok_or_else(result_expired),
+            None => read_completion(&self.state.pool, &self.runtime.stream_batch_reads, scope, id, include_usage).await,
+        }
+    }
+
+    async fn confirm_delivery(&self, check_content: bool) -> Result<(), ChatError> {
+        let id = &self.accepted.id;
+        let scope = self.read.scope();
+        if let (Some(pool), Some(hash)) = (&self.state.gateway_read_pool, &self.read.project_key_hash) {
+            // Each event still gets a new post-fetch check. Keep the caller's
+            // source and scope attached even when sharing a statement.
+            let (key, content) = pool
+                .delivery_check(hash, key_network::source(), scope, check_content.then_some(id))
+                .await?
+                .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
+            key_network::require_allowed(key.source_allowed)?;
+            let query = ScopeQuery {
+                account_id: Some(scope.account.as_str().to_owned()),
+                project_id: Some(scope.project.as_str().to_owned()),
+            };
+            access::resolve(&self.state, GatewayCaller::Project(key), query, Permission::ReadRequests)
+                .await?.confirm_read_scope(scope)?;
+            return if check_content { require_content(content) } else { Ok(()) };
+        }
+        self.read.confirm(&self.state).await?;
+        if check_content {
+            self.read.confirm_content(&self.state, id).await?;
+        }
+        Ok(())
+    }
+
     async fn emit(&self, delivery: &mut Delivery<'_>, event: Event) -> Result<bool, ChatError> {
-        delivery
-            .emit(event, || async {
-                self.read.confirm(&self.state).await?;
-                self.read
-                    .confirm_content(&self.state, &self.accepted.id)
-                    .await
-            })
-            .await
+        delivery.emit(event, || retry_read(|| self.confirm_delivery(true))).await
     }
 
     async fn emit_all(

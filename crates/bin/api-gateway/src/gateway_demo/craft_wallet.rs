@@ -900,6 +900,7 @@ mod tests {
         assert_eq!(run.request_id, request.as_str());
         let authorized = begin_provider_submission(&pool, &run, DispatchAuthorization {
             organization: 0, project: 0, alternate_estimated_usd_nanos: None, credential_model: None,
+            chat_recovery: None,
         }).await.unwrap();
         assert!(authorized, "the shared-wallet hold authorizes the provider send");
         sqlx::query(

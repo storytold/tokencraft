@@ -17,6 +17,7 @@ pub const JWT_SECRET: &str = "test-secret";
 
 pub fn test_state(pool: db::PgPool) -> AppState {
   AppState {
+    gateway_read_pool: None,
     pool,
     jwt: Arc::new(JwtKeys::new(JWT_SECRET)),
     artcraft: None,

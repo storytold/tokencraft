@@ -37,7 +37,7 @@ If cancellation returns `503 cancellation_busy`, wait for `Retry-After` and retr
 
 An application can have two active runs across all its keys and API replicas. A workflow can have ten active runs across all applications and draft tests. Queued, running, reconciling, and review-paused runs count toward capacity. On `429` with `active_request_limit`, wait for the `Retry-After` delay and retry with the same body and idempotency key. An identical replay of an already admitted run still returns its receipt.
 
-Draft tests and published runs can return `503 database_busy` when admission reaches its database limit. Wait for `Retry-After` and retry with the same body and idempotency key.
+Draft tests and published runs can return `503 database_busy` when admission reaches its database limit. Wait for `Retry-After` and retry with the same body and idempotency key. A writer interruption can return `503 service_unavailable` after the run commits. Retry the original body and idempotency key with the same authority. A matching committed run returns its existing receipt.
 
 Fetch an output's download URL while its content is available. On `503 artifact_download_capacity`, wait for `Retry-After` and retry the same download.
 
@@ -59,9 +59,13 @@ For `503 receipt_recovery_busy`, wait the number of seconds in `Retry-After` and
 
 Workflow versions pin the graph. The backend checkpoints runs under database leases and replays child admission using a stable step key. Each generation step passes the current project allocation and provider policy checks. Each tool step pins a reviewed project binding and an operation revision. Media results are accessed under the workflow's existing project and app scope.
 
+If the worker cannot check a child receipt because the database is busy, it queues the same step for another attempt within the run deadline. The next attempt checks the original step key before it can admit a new child.
+
 Admission reserves the sum of the generation step caps. The reservation counts toward organization and project estimate budgets, the published app's client budgets, and any budget for the supplied customer reference. A run that exceeds a monthly budget returns `409 monthly_budget_exceeded` before any step is admitted. Other client limits return `409 client_budget_exceeded`. Each admitted child transfers its estimated spend from the run reservation into its own budget record in the same transaction. Ending a run releases the unused reservation. Monthly accounting uses the parent's original UTC month. Daily and weekly client accounting uses the child's admission time and includes outstanding reservations across reset boundaries. [Client budget windows](api-contracts.md#limit-a-clients-estimated-spend)
 
-Runs have a 30-minute deadline. When the worker processes a due run past that deadline, PostgreSQL records `expired` and releases its unused reservation even if the saved checkpoint is unreadable. The status endpoint reports `run_deadline_exceeded`. Workers need a current lease to start a child or save a checkpoint. Previously admitted children retain their own execution and accounting.
+Runs have a 30-minute deadline. When the worker processes a due run past that deadline, PostgreSQL records `expired` and releases its unused reservation even if the saved checkpoint is unreadable. The status endpoint reports `run_deadline_exceeded`. Workers need a current lease to start a child or save a checkpoint. A claim lasts eight seconds. After saving a completed provider step, a worker can advance one more step under the same lease. The claimed work shares a 45-second budget, with lease renewals during longer advances. A worker that loses its claim resumes from the saved checkpoint after reclaiming the run. A completed checkpoint or parked review keeps its own schedule. Previously admitted children retain their own execution and accounting.
+
+A lease renewal skips a workflow row held by another transaction. The worker checks again on its next renewal tick. Lease and deadline checks still protect child admission and checkpoints.
 
 Use the uploaded-file source in the step inspector when a workflow starts from existing media. For opt-in binding setup, upload API examples, and the typed tool standard, see [Media tool plugins](media-tools.md).
 

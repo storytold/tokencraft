@@ -1,5 +1,5 @@
 use ids::GatewayRequestId;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 
 pub async fn reserve(
     pool: &PgPool,
@@ -13,23 +13,6 @@ pub async fn reserve(
         .bind(target)
         .execute(pool)
         .await?;
-    Ok(())
-}
-
-pub(super) async fn publish(conn: &mut PgConnection, request: &str, key: &str) -> sqlx::Result<()> {
-    // Publish the reference and terminal request in the same transaction. Once a
-    // cleaner has claimed a reservation, an overlapping writer must retry.
-    let result = sqlx::query(
-        "UPDATE gateway_artifact_objects SET cleanup_at = NULL
-         WHERE object_key = $1 AND request_id = $2 AND NOT deleting AND cleanup_at IS NOT NULL",
-    )
-    .bind(key)
-    .bind(request)
-    .execute(conn)
-    .await?;
-    if result.rows_affected() != 1 {
-        return Err(sqlx::Error::RowNotFound);
-    }
     Ok(())
 }
 

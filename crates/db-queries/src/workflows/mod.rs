@@ -8,6 +8,12 @@ pub struct Scope<'a> {
     pub workflow: &'a WorkflowId,
 }
 
+#[derive(Clone, Copy)]
+pub struct WorkerScope<'a> {
+    pub account: &'a AccountId,
+    pub project: &'a GatewayProjectId,
+}
+
 #[derive(serde::Serialize)]
 pub struct Workflow {
     pub id: WorkflowId,
@@ -80,6 +86,7 @@ pub struct AppKey {
 }
 
 pub struct Credential {
+    pub source_allowed: bool,
     pub key_id: WorkflowKeyId,
     pub account_id: AccountId,
     pub project_id: GatewayProjectId,
@@ -124,8 +131,6 @@ pub use has_passed_test::*;
 mod find_replay;
 pub use find_replay::*;
 
-mod count_active_runs;
-pub use count_active_runs::*;
 
 mod create_run;
 pub use create_run::*;

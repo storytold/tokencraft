@@ -8,7 +8,7 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use db_queries::{
     gateway_requests::{self, submission_limits, RequestScope},
-    gateway_routing_policies, gateway_webhooks, workflows as db,
+    gateway_routing_policies, workflows as db,
 };
 use ids::{AccountId, GatewayProjectId, GatewayRequestId, WorkflowAppId, WorkflowId, WorkflowKeyId, WorkflowRunId};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -18,8 +18,8 @@ use sqlx::{Postgres, Transaction};
 use super::super::{
     access as native_access, artifacts, catalog_refresh::CatalogStore, handlers, providers::ProviderRuntime, requests,
     decisions::{Answer, AnswerSpec},
-    read_capacity::{content_read, credential_read, CredentialRead, LockingRead},
-    routing_policy::Policies, write_capacity::WriteKind,
+    read_capacity::{content_read, key_statement, CredentialRead, LockingRead},
+    routing_policy::Policies, write_capacity::{Submission, WriteKind},
 };
 use super::graph::{Graph, InputValues, MediaReference, Output, Value, ValueType};
 use super::management::{self, ConsoleQuery, Project};
@@ -120,16 +120,24 @@ impl AppKey {
         permission: Permission,
         reusing: bool,
     ) -> ApiResult<()> {
-        let scopes = db::lock_credential(tx, scope, &self.principal, &self.key)
-            .await?
-            .ok_or_else(invalid_credential)?;
-        crate::middleware::key_network::require(&mut **tx, scope.account).await?;
-        require_scope(&scopes, permission)?;
-        if reusing {
-            require_reuse(&scopes)?;
-        }
-        Ok(())
+        let credential = db::lock_credential(
+            tx, scope, &self.principal, &self.key, crate::middleware::key_network::source(), false,
+        )
+        .await?;
+        check_app_credential(credential, permission, reusing).map(|_| ())
     }
+}
+
+fn check_app_credential(
+    credential: Option<db::LockedCredential>, permission: Permission, reusing: bool,
+) -> ApiResult<i64> {
+    let credential = credential.ok_or_else(invalid_credential)?;
+    crate::middleware::key_network::require_allowed(credential.source_allowed)?;
+    require_scope(&credential.scopes, permission)?;
+    if reusing {
+        require_reuse(&credential.scopes)?;
+    }
+    Ok(credential.retry_after)
 }
 
 struct App {
@@ -189,6 +197,7 @@ impl RunAuthority<'_> {
 
 struct AccessInput<'a> {
     pool: &'a sqlx::PgPool,
+    read_pool: Option<&'a sqlx::PgPool>,
     security: &'a Security,
     headers: &'a HeaderMap,
     project: &'a GatewayProjectId,
@@ -207,9 +216,10 @@ impl AccessInput<'_> {
             return Err(invalid_credential());
         }
         let digest = self.security.digest(raw.as_bytes());
-        let app = credential_read(self.pool, CredentialRead::WorkflowKey, async |connection| {
-            let app = db::find_credential(&mut *connection, &digest).await?.ok_or_else(invalid_credential)?;
-            crate::middleware::key_network::require(connection, &app.account_id).await?;
+        let app = key_statement(self.read_pool, self.pool, CredentialRead::WorkflowKey, async |connection| {
+            let app = db::find_credential(connection, &digest, crate::middleware::key_network::source())
+                .await?.ok_or_else(invalid_credential)?;
+            crate::middleware::key_network::require_allowed(app.source_allowed)?;
             Ok(app)
         }).await?;
         if &app.project_id != self.project || &app.workflow_id != self.workflow {
@@ -416,12 +426,26 @@ async fn admit(
     let intent_digest = args.security.digest(&intent);
     let authority = args.origin.authority();
     let actor = authority.actor();
-    let mut admission = WriteKind::Admission.begin(args.pool, args.scope.account).await?;
+    let mut admission = WriteKind::submit(args.pool, args.scope.account, Submission::Workflow).await?;
     let tx = admission.transaction();
-    authority.lock_subject(tx, args.scope, management::missing).await?;
-    let row = db::lock_workflow(&mut **tx, args.scope)
-        .await?
-        .ok_or_else(management::missing)?;
+    let lookup = || db::ReplayLookup { scope: args.scope, actor, digest: &key_digest };
+    // Preserve validation order for draft tests, reuse and media references.
+    // Only a plain app invocation can front-load all four opening queries.
+    let plain_app = matches!(&args.origin, Origin::App(_)) && reuse_run_id.is_none()
+        && !inputs.values().any(|value| matches!(value, Value::MediaReference(_)));
+    let opened = if plain_app {
+        match db::open_workflow_app(tx, lookup()).await? {
+            db::AppOpening::Missing => return Err(management::missing()),
+            db::AppOpening::Paused => return Err(ApiError::AdmissionsPaused),
+            db::AppOpening::Existing(replay) => {
+                return replay_admission(tx, &authority, args.scope, replay, &intent_digest, false).await;
+            }
+            db::AppOpening::Open(endpoint, policies) => Some((endpoint, policies)),
+        }
+    } else {
+        authority.lock_subject(tx, args.scope, management::missing).await?;
+        None
+    };
     let mut requires_output_access = reuse_run_id.is_some();
     let application = if let Origin::App(app) = &args.origin {
         for input in inputs.values() {
@@ -440,46 +464,38 @@ async fn admit(
     } else {
         None
     };
-    if let Some(replay) = db::find_replay(
-        &mut **tx,
-        db::ReplayLookup {
-            scope: args.scope,
-            actor,
-            digest: &key_digest,
-        },
-    )
-    .await?
-    {
-        authority.lock_write(tx, args.scope, Permission::Submit, requires_output_access).await?;
-        if replay.intent_digest != intent_digest {
-            return Err(ApiError::Conflict(
-                "the idempotency key belongs to a different invocation".into(),
-            ));
+    if opened.is_none() {
+        if let Some(replay) = db::find_replay(&mut **tx, lookup()).await? {
+            return replay_admission(tx, &authority, args.scope, replay, &intent_digest, requires_output_access).await;
         }
-        return receipt(args.scope, replay.id, replay.version, true);
-    }
-    if ::db::admission_control::lock_and_read_pause(tx).await? {
-        return Err(ApiError::AdmissionsPaused);
+        if ::db::admission_control::lock_and_read_pause(tx).await? {
+            return Err(ApiError::AdmissionsPaused);
+        }
     }
 
+    // Validate the proposed run while edits and unrelated submissions can continue.
+    let mut published_policies = None;
     let (version, revision, mut definition) = match args.origin.revision() {
-        Some(revision) if revision == row.revision => (None, revision, row.draft),
-        Some(_) => {
-            return Err(ApiError::Conflict(
-                "the draft changed before the test was submitted".into(),
-            ))
+        Some(revision) => {
+            let row = db::find_workflow(&mut **tx, args.scope).await?.ok_or_else(management::missing)?;
+            if revision != row.revision {
+                return Err(ApiError::Conflict("the draft changed before the test was submitted".into()));
+            }
+            (None, revision, row.draft)
         }
         None => {
+            let (row, policies) = match opened {
+                Some(inputs) => inputs,
+                None => db::published_admission(&mut **tx, args.scope).await?.ok_or_else(management::missing)?,
+            };
+            published_policies = Some(policies);
             if row.paused {
                 return Err(ApiError::Conflict("the workflow endpoint is paused".into()));
             }
-            let version = row
-                .active_version
+            let version = row.active_version
                 .ok_or_else(|| ApiError::Conflict("publish a workflow version first".into()))?;
-            let release = db::find_version(&mut **tx, args.scope, version)
-                .await?
-                .ok_or_else(management::missing)?;
-            (Some(version), release.draft_revision, release.graph)
+            let (revision, graph) = row.draft_revision.zip(row.graph).ok_or_else(management::missing)?;
+            (Some(version), revision, graph)
         }
     };
     let graph = management::decode(definition.clone())?;
@@ -524,29 +540,31 @@ async fn admit(
         project: args.scope.project,
         client_ref: client_ref.or(application_ref),
     };
-    let policies = Policies::load(&mut **tx, request_scope).await?;
+    let policies = match published_policies {
+        Some(rows) => Policies::from_rows(rows)?,
+        None => Policies::load(&mut **tx, request_scope).await?,
+    };
     planner::validate_models(&graph, &catalog, args.providers, request_scope, &policies)
         .map_err(ApiError::BadRequest)?;
-    let active = db::count_active_runs(&mut **tx, args.scope, application, MAX_ACTIVE_RUNS_PER_WORKFLOW)
-        .await?;
-    if active.workflow >= MAX_ACTIVE_RUNS_PER_WORKFLOW || active.application >= MAX_ACTIVE_RUNS_PER_APP {
-        return Err(ApiError::ActiveRequestLimit { retry_after_seconds: Some(2) });
-    }
     let id = WorkflowRunId::generate();
     let content = progress.seal(args.security, &id)?;
-    let webhook_subscription_id = match application {
-        Some(app) => gateway_webhooks::active_workflow_subscription(&mut **tx, args.scope, app).await?,
-        None => None,
+    let app_credit = match &authority {
+        RunAuthority::App(key) => Some(db::AppSubmissionCredit {
+            key: &key.key,
+            source: crate::middleware::key_network::source(),
+            reusing: requires_output_access,
+        }),
+        _ => None,
     };
-    db::create_run(
-        &mut **tx,
+    match db::create_or_replay_run(
+        tx,
         db::NewRun {
             scope: args.scope,
             id: &id,
             actor,
             version,
             client_ref,
-            webhook_subscription_id: webhook_subscription_id.as_deref(),
+            application,
             budget_reserved_usd_nanos: budget_reserved,
             draft_revision: revision,
             idempotency_digest: &key_digest,
@@ -554,18 +572,53 @@ async fn admit(
             graph: &definition,
             content: &content,
         },
+        MAX_ACTIVE_RUNS_PER_WORKFLOW,
+        MAX_ACTIVE_RUNS_PER_APP,
+        app_credit,
     )
-    .await?;
+    .await?
+    {
+        db::RunAdmission::Created => {}
+        db::RunAdmission::Replayed(replay) => {
+            return replay_admission(tx, &authority, args.scope, replay, &intent_digest, requires_output_access).await;
+        }
+        db::RunAdmission::Missing => return Err(management::missing()),
+        db::RunAdmission::DraftChanged => return Err(ApiError::Conflict(
+            "the draft changed before the test was submitted".into(),
+        )),
+        db::RunAdmission::Paused => return Err(ApiError::Conflict("the workflow endpoint is paused".into())),
+        db::RunAdmission::VersionChanged => return Err(ApiError::DatabaseBusy),
+        db::RunAdmission::AtCapacity => {
+            return Err(ApiError::ActiveRequestLimit { retry_after_seconds: Some(2) });
+        }
+    };
     if budget_reserved > 0 {
         budget::verify_reservation(tx, request_scope, &policies, application_ref).await?;
     }
-    let retry_after = submission_limits::consume(tx, args.scope.account).await?;
-    authority.lock_write(tx, args.scope, Permission::Submit, requires_output_access).await?;
-    if retry_after > 0 {
-        return Err(ApiError::SubmissionRateLimit(retry_after));
+    if app_credit.is_none() {
+        let retry_after = submission_limits::consume(tx, args.scope.account).await?;
+        authority.lock_write(tx, args.scope, Permission::Submit, requires_output_access).await?;
+        if retry_after > 0 {
+            return Err(ApiError::SubmissionRateLimit(retry_after));
+        }
     }
     admission.commit().await?;
     receipt(args.scope, id, version, false)
+}
+
+async fn replay_admission(
+    tx: &mut Transaction<'_, Postgres>,
+    authority: &RunAuthority<'_>,
+    scope: db::Scope<'_>,
+    replay: db::Replay,
+    intent_digest: &str,
+    requires_output_access: bool,
+) -> ApiResult<Response> {
+    authority.lock_write(tx, scope, Permission::Submit, requires_output_access).await?;
+    if replay.intent_digest != intent_digest {
+        return Err(ApiError::Conflict("the idempotency key belongs to a different invocation".into()));
+    }
+    receipt(scope, replay.id, replay.version, true)
 }
 
 pub(super) async fn upload(
@@ -577,6 +630,7 @@ pub(super) async fn upload(
 ) -> ApiResult<Response> {
     let (parts, body) = request.into_parts();
     let access = AccessInput {
+        read_pool: state.gateway_read_pool.as_deref(),
         pool: &state.pool, security: &security, headers: &parts.headers,
         project: &path.project, workflow: &path.workflow,
     };
@@ -619,6 +673,7 @@ pub(super) async fn invoke(
     Json(input): Json<Invocation>,
 ) -> ApiResult<Response> {
     let access = AccessInput {
+        read_pool: state.gateway_read_pool.as_deref(),
         pool: &state.pool,
         security: &security,
         headers: &headers,
@@ -699,6 +754,54 @@ pub(super) async fn test(
     )
     .await
     .map_err(|error| WriteKind::Admission.backpressure(error))
+}
+
+/// Recover a published run without entering the admission path. The app key
+/// must still have read access when the lookup is serialized with admission.
+pub(super) async fn app_receipt(
+    State(state): State<AppState>,
+    Path(path): Path<WorkflowPath>,
+    headers: HeaderMap,
+    Extension(security): Extension<Arc<Security>>,
+) -> ApiResult<Response> {
+    let access = AccessInput {
+        read_pool: state.gateway_read_pool.as_deref(),
+        pool: &state.pool,
+        security: &security,
+        headers: &headers,
+        project: &path.project,
+        workflow: &path.workflow,
+    };
+    let app = access.app(Permission::Read).await?;
+    let key = handlers::idempotency_key(&headers)?;
+    if !requests::valid_idempotency_key(key) {
+        return Err(ApiError::BadRequest("invalid Idempotency-Key".into()));
+    }
+    let digest = security.digest(key.as_bytes());
+    let authority = RunAuthority::App(&app.key);
+    let scope = access.scope(&app.account);
+    let capacity = LockingRead::Receipt;
+    let (run, checked_at) = capacity.within_deadline(async {
+        let mut read = capacity.begin(&state.pool).await?;
+        let tx = read.transaction();
+        authority.lock_subject(tx, scope, management::missing).await?;
+        if !db::lock_receipt_scope(tx, scope).await? {
+            return Err(management::missing());
+        }
+        authority.lock_write(tx, scope, Permission::Read, false).await?;
+        let checked_at = Utc::now();
+        let run = db::find_replay(&mut **tx, db::ReplayLookup {
+            scope, actor: authority.actor(), digest: &digest,
+        }).await?;
+        read.finish().await?;
+        Ok((run, checked_at))
+    }).await?;
+    let mut response = match run.filter(|row| row.version.is_some()) {
+        Some(row) => receipt(scope, row.id, row.version, true)?,
+        None => handlers::missing_receipt(checked_at)?,
+    };
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(response)
 }
 
 pub(super) async fn test_receipt(
@@ -886,6 +989,7 @@ pub(super) async fn status(
 ) -> ApiResult<Response> {
     let include_execution = query.include_execution;
     let access = AccessInput {
+        read_pool: state.gateway_read_pool.as_deref(),
         pool: &state.pool,
         security: &security,
         headers: &headers,
@@ -1031,6 +1135,7 @@ pub(super) async fn cancel(
     Extension(security): Extension<Arc<Security>>,
 ) -> ApiResult<StatusCode> {
     let access = AccessInput {
+        read_pool: state.gateway_read_pool.as_deref(),
         pool: &state.pool,
         security: &security,
         headers: &headers,
@@ -1088,6 +1193,7 @@ pub(super) async fn asset(
     Extension(downloads): Extension<artifacts::DownloadCapacity>,
 ) -> ApiResult<Response> {
     let access = AccessInput {
+        read_pool: state.gateway_read_pool.as_deref(),
         pool: &state.pool,
         security: &security,
         headers: &headers,
@@ -1154,6 +1260,7 @@ pub(super) async fn contract(
     Extension(security): Extension<Arc<Security>>,
 ) -> ApiResult<Response> {
     let access = AccessInput {
+        read_pool: state.gateway_read_pool.as_deref(),
         pool: &state.pool,
         security: &security,
         headers: &headers,
@@ -1207,6 +1314,7 @@ struct Issue<'a> {
     actor: &'a str,
     app: WorkflowAppId,
     days: i32,
+    max_expires_at: Option<DateTime<Utc>>,
 }
 
 async fn issue(
@@ -1235,6 +1343,7 @@ async fn issue(
             prefix: &secret[..KEY_PREFIX.len() + 8],
             days: args.days,
             actor: args.actor,
+            max_expires_at: args.max_expires_at,
         },
     )
     .await?
@@ -1245,6 +1354,13 @@ async fn issue(
         secret,
         expires_at,
     })
+}
+
+pub(super) async fn issue_rehearsal(
+    tx: &mut Transaction<'_, Postgres>, scope: db::Scope<'_>, security: &Security,
+    app: WorkflowAppId, actor: &str, expires_at: DateTime<Utc>,
+) -> ApiResult<String> {
+    Ok(issue(tx, Issue { scope, security, app, actor, days: 1, max_expires_at: Some(expires_at) }).await?.secret)
 }
 
 pub(super) async fn keys(
@@ -1320,6 +1436,7 @@ pub(super) async fn create_app(
             actor,
             app,
             days: input.days,
+            max_expires_at: None,
         },
     )
     .await?;
@@ -1353,6 +1470,7 @@ pub(super) async fn rotate(
             actor: auth.user.id.as_str(),
             app,
             days: input.days,
+            max_expires_at: None,
         },
     )
     .await?;

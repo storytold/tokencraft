@@ -347,9 +347,21 @@ def verify_upload_capacity(port, path, spec, operation, auth, file_headers, png,
     print("PASS two authenticated upload slots, retry hint, and stable replay after capacity frees")
 
 
-def verify_run_capacity(port, peer, path, spec, body, original, rotated):
+def verify_run_capacity(port, peer, path, spec, body, original, rotated, workflow, hold_rows, query_db):
     initial = {**original, "Idempotency-Key": token_hex(16)}
-    first, _ = call(port, path, 202, method="POST", body=body, headers=initial)
+    # Force both replicas past the first replay lookup before either can create a run.
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        with hold_rows("SELECT id FROM workflows WHERE id = :'workflow' FOR NO KEY UPDATE", workflow=workflow):
+            pending = [threads.submit(call, target, path, (200, 202), method="POST", body=body, headers=headers)
+                       for target, headers in ((port, initial), (peer, {**initial, **rotated}))]
+            deadline = monotonic() + 5
+            while query_db("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                           "AND query LIKE '%FROM public.gateway_admit_workflow_run_at_commit(%'") != "2":
+                if monotonic() >= deadline:
+                    raise AssertionError("Both replicas must reach the workflow admission lock")
+                sleep(0.04)
+        first, repeated = sorted((future.result()[0] for future in pending), key=lambda run: run["replayed"])
+    assert first["replayed"] is False and repeated == {**first, "replayed": True}
     attempts = [{**auth, "Idempotency-Key": token_hex(16)} for auth in (original, rotated)]
     with ThreadPoolExecutor(max_workers=2) as threads:
         pending = [threads.submit(call, target, path, (202, 429), method="POST", body=body, headers=headers)
@@ -913,9 +925,10 @@ def verify_workflow_credential_writes(port, peer, session, account, workflow, pn
     original = {"Idempotency-Key": token_hex(16)}
     accepted, _ = call(port, runs, 202, method="POST", body=body, headers={**auth(key), **original})
     quota = hold_rows("SELECT credit FROM gateway_submission_limits WHERE account_id = :'id' FOR UPDATE", id=account)
-    blocked_write(runs, key, body, {"Idempotency-Key": token_hex(16)}, quota, "gateway_consume_submission_credit")
+    blocked_write(runs, key, body, {"Idempotency-Key": token_hex(16)}, quota, "COMMIT")
     key = rotate()
-    blocked_write(runs, key, body, original, workflow_lock(), workflow_query)
+    # A known replay waits on its receipt lookup before taking any workflow row lock.
+    blocked_write(runs, key, body, original, hold_run_reads(), "FROM workflow_runs WHERE account_id")
     key = rotate()
     replay, _ = call(peer, runs, 200, method="POST", body=body, headers={**auth(key), **original})
     assert replay == {**accepted, "replayed": True}
@@ -1089,7 +1102,7 @@ def verify_browser_workflow_writes(port, peer, owner, account, project, workflow
     blocked(member, "GET", receipts, None, workflow_lock(), locked_workflow, headers=retry)
     member = login()
     print("PASS draft receipt lookup waited for admission, kept quota and budget unchanged, and enforced the current actor")
-    blocked(member, "POST", trials, trial, workflow_lock(), locked_workflow, headers=retry)
+    blocked(member, "POST", trials, trial, hold_run_reads(), "FROM workflow_runs WHERE account_id", headers=retry)
     member = login()
     replay, _ = call(peer, trials, 200, method="POST", body=trial, headers={**member, **retry})
     assert replay == {**admitted, "replayed": True}
@@ -1266,7 +1279,9 @@ def verify_workflow(port, peer, session, account, project, stop_worker, restart_
     replacement = {"Authorization": "Bearer " + rotated["secret"]}
     # Keep new runs queued while testing admission across independent API processes.
     stop_worker()
-    canceled = verify_run_capacity(port, peer, endpoint + "/runs", spec, body, auth, replacement)
+    canceled = verify_run_capacity(
+        port, peer, endpoint + "/runs", spec, body, auth, replacement, draft["id"], hold_rows, query_db,
+    )
     events, _ = call(port, listing + query, 200, headers=session)
     workflow_events = [(event["event_type"], event["workflow_run_id"], event["state"])
                        for event in events["items"] if "workflow_run_id" in event]
@@ -1513,7 +1528,8 @@ def verify_mcp_read_delivery(directory, psql, pg_env, port, session, account, pr
     assert after["project_id"] == project and after["totals"] == report["totals"]
     print("PASS MCP Usage checks current OAuth access before returning report totals")
 
-    usage_url = "/v1/usage?" + urlencode({"account_id": account, "project_id": project})
+    # Request an explicit page size so the HTTP calls use independent report slots.
+    usage_url = "/v1/usage?" + urlencode({"account_id": account, "project_id": project, "limit": 50})
     with ThreadPoolExecutor(max_workers=4) as clients:
         with hold_database_locks((*psql, "-q"), directory, pg_env,
                                  "LOCK TABLE gateway_usage_observations IN ACCESS EXCLUSIVE MODE;"):
@@ -1615,7 +1631,7 @@ def verify_mcp_read_delivery(directory, psql, pg_env, port, session, account, pr
                                  "UPDATE gateway_project_keys SET revoked_at = clock_timestamp() WHERE id = :'key';",
                                  commit=True):
             pending = clients.submit(call, port, result_url, 401, headers=credential, timeout=5)
-            wait_for_delivery_lock("SELECT k.expires_at%FOR SHARE OF k, p%")
+            wait_for_delivery_lock("%FROM public.gateway_lock_project_credential(%")
         denied, headers = pending.result(timeout=5)
         assert denied["error"]["code"] == "unauthorized"
         assert_private_response(headers)
@@ -1694,9 +1710,9 @@ def verify_credential_capacity(port, owner, account_headers, project_headers, ac
     account_key = ("/v1/requests", account_headers)
     project_key = (f"/v1/requests?account_id={account}&project_id={project}", project_headers)
     credential_types = [
-        ("gateway_project_keys", "FROM gateway_project_keys k JOIN", project_key, (session, account_key)),
-        ("sessions", "FROM sessions s", session, (project_key, account_key)),
-        ("api_keys", "FROM api_keys\n", account_key, (session, project_key)),
+        ("gateway_project_keys", "FROM gateway_project_keys k JOIN", 5, project_key, (session, account_key)),
+        ("sessions", "FROM sessions s", 2, session, (project_key, account_key)),
+        ("api_keys", "FROM api_keys\n", 2, account_key, (session, project_key)),
     ]
     query = "?" + urlencode({"account_id": account})
     plan, _ = call(port, "/v1/workflows/plan" + query + "&project_id=" + project, 200, method="POST",
@@ -1726,16 +1742,16 @@ def verify_credential_capacity(port, owner, account_headers, project_headers, ac
                AND query LIKE '%' || :'marker' || '%'
         """, marker=marker))
 
-    for table, marker, blocked, healthy in credential_types:
+    for table, marker, capacity, blocked, healthy in credential_types:
         path, auth = blocked
         with ThreadPoolExecutor(max_workers=10) as requests:
             with hold(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE;"):
-                admitted = [requests.submit(call, port, path, 503, headers=auth) for _ in range(2)]
-                wait_for(lambda: waiting(marker) == 2)
-                excess = [requests.submit(call, port, path, 503, headers=auth) for _ in range(8)]
+                admitted = [requests.submit(call, port, path, 503, headers=auth) for _ in range(capacity)]
+                wait_for(lambda: waiting(marker) == capacity)
+                excess = [requests.submit(call, port, path, 503, headers=auth) for _ in range(10 - capacity)]
                 wait_for(lambda: waiting(marker) == 10 or all(task.done() for task in excess))
                 count = waiting(marker)
-                assert count == 2, f"Expected two blocked {table} credential reads, observed {count}"
+                assert count == capacity, f"Expected {capacity} blocked {table} credential reads, observed {count}"
                 for task in excess:
                     assert_busy(task.result())
                 for other_path, other_auth in healthy:
@@ -2236,20 +2252,22 @@ def verify_admission_credentials(port, peer, psql, directory, pg_env, query_db, 
 
     project_key = issue_project_key()
     principal_key = issue_project_key()
+    quota_wait_key = issue_project_key()
     expiring_key = issue_project_key()
     cases = (
-        (account_key["secret"], f"{account_keys}/{account_key['api_key']['id']}", 200),
-        (project_key["token"], f"{project_path}/keys/{project_key['id']}{scope}", 204),
-        (principal_key["token"], f"{project_path}/service-principals/{principal_key['principal_id']}{scope}", 204),
-        (expiring_key["token"], None, None),
+        (account_key["secret"], f"{account_keys}/{account_key['api_key']['id']}", 200, False),
+        (project_key["token"], f"{project_path}/keys/{project_key['id']}{scope}", 204, False),
+        (principal_key["token"], f"{project_path}/service-principals/{principal_key['principal_id']}{scope}", 204, False),
+        (quota_wait_key["token"], f"{project_path}/keys/{quota_wait_key['id']}{scope}", 204, True),
+        (expiring_key["token"], None, None, True),
     )
     initial = admission_state()
     with ThreadPoolExecutor(max_workers=1) as tasks:
-        for secret, target, status in cases:
+        for secret, target, status, quota_wait in cases:
             headers, body = prepare(secret)
-            with (hold_budget(account) if target else hold_quota()):
+            with (hold_quota() if quota_wait else hold_budget(account)):
                 pending = tasks.submit(submit, headers, body, 401)
-                wait_for_lock("gateway_monthly_budget:" if target else "gateway_consume_submission_credit")
+                wait_for_lock("COMMIT" if quota_wait else "gateway_monthly_budget:")
                 if target:
                     call(peer, target, status, method="DELETE", headers=session, timeout=3)
                 else:
@@ -2912,6 +2930,55 @@ def verify_admission_pause(port, peer, stop_worker, start_worker, operator, quer
     verify_mcp(True, f"{other_account}/{other_project}")
     print("PASS organization status gates scoped sessions, API keys, invitations and MCP "
           "while admitted requests and workflows complete", flush=True)
+
+
+def verify_workflow_child_receipt_backpressure(port, session, account, project, stop_worker, start_worker, query_db, hold_rows):
+    base = f"/v1/projects/{project}/workflows"
+    query = f"?account_id={account}"
+    draft, _ = call(port, base + query, 201, method="POST", headers=session, body={
+        "schema": 1, "title": "Workflow child receipt wait", "max_usd_nanos": 8_000_000, "inputs": {},
+        "nodes": [{"id": "generate", "title": "Generate", "kind": "image", "model": "runtime_image",
+                   "max_usd_nanos": 3_000_000, "settings": {
+                       "prompt": {"source": "fixed", "value": "A synthetic image"},
+                       "aspect_ratio": {"source": "fixed", "value": "4:3"},
+                   }}],
+        "outputs": {"image": "generate"},
+    })
+    stop_worker()
+    path = f"{base}/{draft['id']}/test-runs{query}"
+    body = {"inputs": {}, "revision": draft["revision"]}
+    headers = {**session, "Idempotency-Key": token_hex(16)}
+    admitted, _ = call(port, path, 202, method="POST", body=body, headers=headers)
+    run = admitted["id"]
+    # The mock offer has no Connector binding for the public output settings check.
+    # Give the stored fixture the typed worker path before its first claim.
+    query_db("""UPDATE workflow_runs SET graph = jsonb_set(graph, '{nodes,0,output}', '{"format":"png"}')
+                WHERE id = :'run' AND status = 'queued' AND lease = 0""", run=run)
+    digest = sha256(f"{run}:generate".encode()).hexdigest()
+    with hold_rows(
+        "SELECT pg_advisory_xact_lock(hashtextextended('gateway_request_admission:' || "
+        "jsonb_build_array(:'account'::text, :'project'::text, :'actor'::text, :'digest'::text)::text, 0)) AS locked",
+        account=account, project=project, actor=run, digest=digest,
+    ):
+        start_worker()
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            status = query_db("SELECT status FROM workflow_runs WHERE id = :'run' AND revision > 1", run=run)
+            if status:
+                assert status == "queued", f"Receipt wait left the workflow in {status}"
+                break
+            sleep(.1)
+        else:
+            raise AssertionError("The worker did not checkpoint the deferred child receipt lookup")
+        assert query_db("SELECT count(*) FROM gateway_requests WHERE actor_id = :'run'", run=run) == "0"
+
+    finished, _ = wait_for_run(port, admitted, session)
+    (child,) = finished["steps"]
+    assert child["status"] == "succeeded"
+    assert query_db("SELECT id FROM gateway_requests WHERE actor_id = :'run'", run=run) == child["request"]
+    replayed, _ = call(port, path, 200, method="POST", body=body, headers=headers)
+    assert replayed == {**admitted, "replayed": True}
+    print("PASS workflow child receipt contention deferred admission and preserved one child and one run receipt")
 
 
 def verify_budget_reservations(port, peer, stop_worker, start_worker, query_db, hold_budget, receiver, check_rollout,
@@ -4113,6 +4180,8 @@ def rehearse(gateway, admin, directory, *, verification=None, with_owner=False):
                 check_rollout, submit_trial, query_db, hold_rows, hold_run_reads)
             verify_project_catalog(api_port, session, account, project)
             verify_workflow_conditions(api_port, peer_port, session, account, project, query_db)
+            verify_workflow_child_receipt_backpressure(api_port, session, account, project, workers.close, start_worker,
+                                                       query_db, hold_rows)
 
             def check_generation(step_cap):
                 verify_generation_rollout(gateway, directory, settings, step_cap)

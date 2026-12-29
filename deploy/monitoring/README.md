@@ -172,7 +172,7 @@ python3 -B deploy/monitoring/autoscaling_snapshot.py --state-dir ./ops-state --s
 python3 -B deploy/autoscaling/controller.py --config policy.json --snapshot snapshot.json --state plan-state.json
 ~~~
 
-The adapter checks current split replica inventory, distinct authenticated process instance IDs, matching worker binding revisions, and fresh observations. The controller uses a digest of each role’s process roster to restart its pressure window after replacement. It scales on the oldest eligible submission, poll, or receipt lookup. The dispatch alert measures submission age. Deployment health, CPU and supplier headroom come from authoritative platform observations. Supply measured provider headroom. The controller makes and applies scale decisions from the observations.
+The adapter checks current split replica inventory, distinct authenticated process instance IDs, matching worker binding revisions, and fresh observations. It forwards aggregate admission occupancy when each API replica reports occupied and total slots. The controller uses a digest of each role’s process roster to restart its pressure window after replacement. It scales workers on the oldest eligible submission, poll, or receipt lookup. The dispatch alert measures submission age. Deployment health, CPU and supplier headroom come from authoritative platform observations. Supply measured provider headroom.
 
 Apply the [monitoring SQL](install.sql) before enabling the controller. The adapter uses the whole-cell sample's database role to confirm queue and connection capacity came from the cell writer. Standby and unverified samples hold all replica changes. API scale-in also requires an open admission state.
 

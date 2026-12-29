@@ -30,4 +30,8 @@ pub mod state;
 
 pub use app::{build_router, run};
 pub use gateway_demo::catalog_import::run as catalog_command;
+
+pub async fn rehearsal_command(args: impl Iterator<Item = std::ffi::OsString>) -> anyhow::Result<()> {
+    gateway_demo::rehearsal::command(args).await
+}
 pub use state::AppState;

@@ -1,4 +1,4 @@
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
 
 /// A control change commits between submission claims. Polling has its own lane.
 pub(crate) async fn lock_submission_lanes(tx: &mut Transaction<'_, Postgres>) -> sqlx::Result<()> {
@@ -16,7 +16,6 @@ pub(crate) async fn lock_submission_lanes(tx: &mut Transaction<'_, Postgres>) ->
 #[derive(Clone, Copy)]
 pub(super) enum QueueLane {
     ProviderSubmit,
-    ProviderPoll,
     MockSubmit,
 }
 
@@ -24,7 +23,6 @@ impl QueueLane {
     pub(super) fn key(self) -> &'static str {
         match self {
             Self::ProviderSubmit => "provider_submit",
-            Self::ProviderPoll => "provider_poll",
             Self::MockSubmit => "mock_submit",
         }
     }
@@ -32,22 +30,16 @@ impl QueueLane {
     pub(super) async fn begin(
         self,
         pool: &PgPool,
-    ) -> sqlx::Result<Option<Transaction<'static, Postgres>>> {
-        let mut tx = pool
-            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
-        // The claim's fresh snapshot must start after obtaining the lane lock.
-        let acquired = sqlx::query_scalar!(
-            r#"SELECT pg_try_advisory_xact_lock(hashtext('gateway_queue_claim'), hashtext($1)) AS "acquired!""#,
-            self.key(),
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if acquired {
-            Ok(Some(tx))
-        } else {
-            tx.rollback().await?;
-            Ok(None)
-        }
+    ) -> sqlx::Result<Transaction<'static, Postgres>> {
+        // Batch BEGIN and the nonblocking lock attempt in one exchange. The
+        // claim runs as a later statement with a fresh READ COMMITTED snapshot.
+        // Its lane predicate checks the transaction-local result of the lock.
+        let lane = self.key();
+        pool.begin_with(AssertSqlSafe(format!(
+            "BEGIN ISOLATION LEVEL READ COMMITTED;
+             SELECT set_config('tokencraft.queue_claim_lane', CASE
+                 WHEN pg_try_advisory_xact_lock(hashtext('gateway_queue_claim'), hashtext('{lane}'))
+                 THEN '{lane}' ELSE '' END, true)"
+        ))).await
     }
 }

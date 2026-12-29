@@ -175,7 +175,9 @@ class Sources(unittest.TestCase):
         reports = {"usage_reports_active": 2, "usage_reports_capacity": 4,
                    "usage_reports_rejected_total": 21, "usage_reports_timed_out_total": 2,
                    "request_history_active": 2, "request_history_capacity": 2,
-                   "request_history_rejected_total": 3, "request_history_timed_out_total": 1}
+                   "request_history_rejected_total": 3, "request_history_timed_out_total": 1,
+                   "stream_reads_active": 2, "stream_reads_capacity": 3,
+                   "stream_reads_rejected_total": 7, "stream_reads_timed_out_total": 0}
 
         def probe(payload):
             return observe_target(target, lambda *_: (200, json.dumps(payload).encode()))[0]
@@ -198,7 +200,8 @@ class Sources(unittest.TestCase):
         self.assertTrue(reports.keys().isdisjoint(older["signals"]))
         for invalid in ({"usage_reports_active": 5}, {"usage_reports_capacity": None},
                         {"usage_reports_rejected_total": True}, {"usage_reports_timed_out_total": -1},
-                        {"request_history_active": 3}, {"request_history_timed_out_total": -1}):
+                        {"request_history_active": 3}, {"request_history_timed_out_total": -1},
+                        {"stream_reads_active": 4}, {"stream_reads_rejected_total": -1}):
             self.assertEqual(probe({**original, **reports, **invalid})["status"], "unknown")
         with self.assertRaisesRegex(ValueError, "requires an API role"):
             replica_sample(json.dumps({**original, **reports, "role": "worker"}), "worker")
@@ -451,10 +454,14 @@ class IntegrationLogic(unittest.TestCase):
             self.assertEqual(history.active_incidents(), [])
 
     def test_scale_adapter_requires_matching_inventory_freshness_and_headroom(self):
+        _, api_signals, _ = replica_sample(json.dumps({
+            "role": "api", "ready": True, "instance_id": "a" * 32, "sse_readers": 8, "sse_capacity": 32,
+            "admission_active": 8, "admission_capacity": 10,
+        }), "gateway")
         obs = {"observed_at": 110, "cells": {"lab": {"sample": sample(), "queue_coverage": "fresh",
                "worker_bindings_uniform": True, "reserved_connections": 20}}, "targets": {
                "api": {"id": "api", "cell": "lab", "kind": "gateway", "status": "up",
-                       "signals": {"instance_id": "a" * 32, "sse_readers": 8, "sse_capacity": 32}},
+                       "signals": api_signals},
                "work": {"id": "work", "cell": "lab", "kind": "worker", "status": "up",
                         "signals": {"instance_id": "b" * 32, "provider_tasks": 15, "provider_capacity": 16}},
         }}
@@ -480,6 +487,13 @@ class IntegrationLogic(unittest.TestCase):
         self.assertEqual(computed["worker"]["eligible_sample"], 3)
         self.assertFalse(computed["worker"]["provider_headroom"])
         self.assertRegex(computed["api"]["replica_set"], r"^[0-9a-f]{64}$")
+        self.assertEqual((computed["api"]["admission_active"], computed["api"]["admission_capacity"]), (8, 10))
+        older_api = {**obs["targets"]["api"]["signals"], "instance_id": "c" * 32}
+        del older_api["admission_active"], older_api["admission_capacity"]
+        obs["targets"]["older_api"] = dict(obs["targets"]["api"], id="older_api", signals=older_api)
+        source["api"].update(desired=2, replicas=["api", "older_api"])
+        self.assertNotIn("admission_capacity", scaling_snapshot(obs, source, 115)["api"])
+        del obs["targets"]["older_api"]
         obs["targets"]["alias"] = dict(obs["targets"]["api"], id="alias")
         source["api"].update(desired=2, replicas=["api", "alias"])
         with self.assertRaisesRegex(ValueError, "same replica process"):

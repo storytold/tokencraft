@@ -9,13 +9,18 @@ const consoleReleaseFiles = new Set([
   ".github/workflows/release-cutover.yml",
   "deploy/cloudflare/gateway-runtime.mjs",
   "deploy/cloudflare/gateway-runtime.test.mjs",
+  "deploy/cloudflare/gateway-replicas.mjs",
+  "deploy/cloudflare/gateway-replicas.test.mjs",
   "deploy/cloudflare/production-config.mjs",
+  "deploy/cloudflare/production-config.test.mjs",
   "deploy/cloudflare/production-profile.mjs",
   "deploy/cloudflare/production-profile.test.mjs",
   "deploy/cloudflare/production-release.mjs",
   "deploy/cloudflare/production-release.test.mjs",
   "scripts/smoke_hosted_console.sh",
+  "scripts/soak_live_rehearsal.py",
   "scripts/test_smoke_hosted_console.py",
+  "scripts/test_soak_live_rehearsal.py",
 ]);
 
 export function releasePlan(changes) {

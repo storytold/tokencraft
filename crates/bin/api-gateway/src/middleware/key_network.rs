@@ -57,8 +57,16 @@ pub(crate) fn source() -> Option<IpAddr> {
     VERIFIED_SOURCE.try_with(|ip| *ip).unwrap_or(None)
 }
 
+pub(crate) async fn with_source<T>(source: Option<IpAddr>, work: impl std::future::Future<Output = T>) -> T {
+    VERIFIED_SOURCE.scope(source, work).await
+}
+
 pub(crate) async fn require<'e>(exec: impl PgExecutor<'e>, account: &AccountId) -> ApiResult<()> {
-    if db_queries::gateway_key_networks::permits(exec, account, source()).await? {
+    require_allowed(db_queries::gateway_key_networks::permits(exec, account, source()).await?)
+}
+
+pub(crate) fn require_allowed(allowed: bool) -> ApiResult<()> {
+    if allowed {
         return Ok(());
     }
     Err(ApiError::Forbidden("organization key access is restricted to approved networks".into()))

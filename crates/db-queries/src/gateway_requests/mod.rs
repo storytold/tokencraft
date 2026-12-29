@@ -15,6 +15,7 @@ pub mod response_context;
 pub mod content_restores;
 pub mod chat_session_routes;
 pub mod request_sessions;
+pub mod chat_recovery;
 pub mod chat_streams;
 pub mod inline_routing;
 pub mod classifications;
@@ -23,6 +24,7 @@ pub mod client_budgets;
 pub mod credential_budget;
 pub mod compute_attempts;
 pub mod connector_completions;
+pub mod connector_recovery;
 mod complete_mock_attempts;
 mod dispatch_mock_requests;
 pub mod queued_runs;
@@ -52,22 +54,28 @@ mod recheck_provider;
 mod rollout_backlog;
 mod remove_content;
 mod report_usage;
+pub mod usage_buckets;
 pub mod workflow_frames;
 
 pub use cancel_request::{cancel_request, cancel_workflow_children};
 pub use complete_mock_attempts::complete_mock_attempts;
 pub use dispatch_mock_requests::dispatch_mock_requests;
-pub use find_admission::{find_admission, lock_admission_key, AdmissionKey};
+pub use find_admission::{find_admission, find_receipt_keys, lock_admission_key, lock_receipt_keys, open_key_admission, AdmissionKey, KeyAdmission};
 pub use find_request_location::find_request_location;
-pub use insert_request::{insert_request, NewGatewayRequest, RequestCorrelation};
+pub use insert_request::{insert_child_submission, insert_project_submission, insert_request, NewGatewayRequest, RequestCorrelation};
 pub use list_requests::{
     connector_progress, get_request, get_request_trace, list_requests, request_histogram,
-    RequestFilter, RequestHistogramDay,
+    workflow_child_progress, RequestFilter, RequestHistogramDay,
 };
 pub mod upstream_history;
-pub use provider_claims::{claim_provider_run, ClaimedProviderRun, SubmitBindings};
-pub use provider_submission::{begin_classifier_submission, begin_provider_submission, begin_response_continuation,
-    begin_rerank_submission, begin_synthesis_submission, DispatchAuthorization};
+pub use provider_claims::{
+    claim_provider_run, claim_provider_runs, claim_provider_runs_on, claim_provider_runs_sized_on,
+    claim_provider_runs_with_return, claim_provider_runs_observed, SubmissionClaimTiming, ClaimedProviderRun, SubmitBindings,
+    MAX_CHAT_SUBMISSION_CLAIM, MAX_CONNECTOR_SUBMISSION_CLAIM, MAX_PROVIDER_SUBMISSION_CLAIM,
+};
+pub use provider_submission::{begin_classifier_submission, begin_fenced_connector_submission, begin_provider_submission, begin_response_continuation,
+    begin_rerank_submission, begin_synthesis_submission, DispatchAuthorization,
+    begin_fenced_connector_submission_with, begin_provider_submission_with};
 pub use provider_runs::*;
 pub use read_snapshot::read_snapshot;
 pub use recheck_provider::{recheck_provider, Recheck};

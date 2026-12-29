@@ -11,13 +11,20 @@ mod chat_transport;
 mod fallback;
 mod payloads;
 mod queue;
+mod retry;
 mod raster_image;
 pub(super) mod openai_image_edit;
 mod static_svg;
 pub(super) mod video;
 mod worker;
+mod write_turn;
+use write_turn::QueueWrites;
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 use anyhow::{ensure, Context};
 use chrono::Utc;
@@ -28,7 +35,7 @@ use db_queries::gateway_requests::{
 };
 use reqwest::Url;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use super::artifact_storage::ArtifactStorage;
 use super::artifacts;
 use super::catalog::{digest, Adapter, Catalog, Offer};
@@ -58,6 +65,11 @@ pub struct ProviderRuntime {
     local_chat: ChatBindings,
     connectors: Connectors,
     pub(super) streams: Arc<Semaphore>,
+    stream_waiters: stream_admission::Waiters,
+    pub(super) stream_limit: usize,
+    pub(super) stream_wakes: StreamWakes,
+    pub(super) stream_pages: super::read_capacity::StreamPages,
+    pub(super) task_limit: usize,
     pub(super) stream_batch_reads: Arc<Semaphore>,
     pub(super) buffered_chat_reads: Arc<Semaphore>,
     pub(super) stream_detach_writes: Semaphore,
@@ -86,6 +98,7 @@ impl ProviderRuntime {
         let vault = tenant_keys
             .then(|| super::provider_credentials::Vault::load(std::iter::once(&payload_key).chain(content.roots())))
             .transpose()?;
+        let stream_limit = stream_limit()?;
         Ok(Some(Self {
             payloads: Payloads::new(&payload_key, &content),
             completion_tokens: completion::CompletionTokens::new(&payload_key),
@@ -98,7 +111,12 @@ impl ProviderRuntime {
             shared_wallet: false,
             local_chat,
             connectors,
-            streams: Arc::new(Semaphore::new(MAX_SSE_READERS)),
+            streams: Arc::new(Semaphore::new(stream_limit)),
+            stream_waiters: stream_admission::Waiters::default(),
+            stream_limit,
+            stream_wakes: StreamWakes::default(),
+            stream_pages: super::read_capacity::StreamPages::default(),
+            task_limit: provider_task_limit()?,
             stream_batch_reads: Arc::new(Semaphore::new(super::read_capacity::MAX_CHAT_READS_PER_STYLE)),
             buffered_chat_reads: Arc::new(Semaphore::new(super::read_capacity::MAX_CHAT_READS_PER_STYLE)),
             stream_detach_writes: Semaphore::new(1),
@@ -215,8 +233,14 @@ impl ProviderRuntime {
 }
 
 fn load_bindings(catalog: &Catalog) -> anyhow::Result<(ChatBindings, Connectors)> {
-    let chat = local_chat::load(catalog)?;
-    let queue = Connectors::load(catalog)?;
+    let mut chat = local_chat::load(catalog)?;
+    let mut queue = Connectors::load(catalog)?;
+    if let Some(scope) = super::rehearsal::Scope::from_env()? {
+        if let Some(binding) = chat.get_mut("rehearsal-chat") {
+            binding.digest = scope.provider_binding_digest(&binding.digest);
+        }
+        queue.pin_rehearsal_binding(&scope);
+    }
     ensure!(
         !chat.iter().any(|(name, binding)| binding.client.requires_tenant_key()
             && queue.for_offer(name).is_some_and(|connector| connector.tenant_keys)),
@@ -345,8 +369,294 @@ pub(super) fn fixture_endpoint(raw: &str, path: &str) -> anyhow::Result<Url> {
     Ok(endpoint)
 }
 
-pub(super) const MAX_SSE_READERS: usize = 32;
-pub(super) const MAX_PROVIDER_TASKS: usize = 4;
+const DEFAULT_SSE_READERS: usize = 64;
+const DEFAULT_PROVIDER_TASKS: usize = 4;
+
+// Only active readers allocate wakeups. PostgreSQL remains the source of stream
+// state, including when API and worker processes are separate.
+#[derive(Default)]
+pub(super) struct StreamWakes(Mutex<HashMap<String, Weak<Notify>>>);
+
+impl StreamWakes {
+    pub(super) fn subscribe(&self, request: &str) -> Arc<Notify> {
+        let mut streams = self.0.lock().unwrap();
+        if let Some(signal) = streams.get(request).and_then(Weak::upgrade) {
+            return signal;
+        }
+        streams.retain(|_, signal| signal.strong_count() != 0);
+        let signal = Arc::new(Notify::new());
+        streams.insert(request.to_owned(), Arc::downgrade(&signal));
+        signal
+    }
+
+    fn wake(&self, request: &str) {
+        let signal = self.0.lock().unwrap().get(request).and_then(Weak::upgrade);
+        if let Some(signal) = signal {
+            signal.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_wake_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_wakes_all_readers_of_only_the_matching_receipt() {
+        let streams = StreamWakes::default();
+        let request = ids::GatewayRequestId::generate();
+        let first = streams.subscribe(request.as_str());
+        let second = streams.subscribe(request.as_str());
+        let other = streams.subscribe(ids::GatewayRequestId::generate().as_str());
+        let other_change = other.notified();
+        tokio::pin!(other_change);
+        other_change.as_mut().enable();
+        let first_change = first.notified();
+        let second_change = second.notified();
+        streams.wake(request.as_str());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            first_change.await;
+            second_change.await;
+        }).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(10), other_change).await.is_err());
+    }
+}
+
+// Wait only for a live chat reader. Never submit work until a reader exists.
+mod stream_admission {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::{
+        sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError},
+        time::{Instant, timeout_at},
+    };
+
+    const PER_PROCESS: usize = 48;
+    const PER_ACCOUNT: usize = 10;
+    const DEADLINE: Duration = Duration::from_millis(1500);
+
+    #[derive(Default)]
+    pub(super) struct Waiters(Mutex<HashMap<String, usize>>);
+
+    struct Waiting<'a> {
+        queue: &'a Waiters,
+        account: &'a str,
+    }
+
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            let mut counts = self.queue.0.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(count) = counts.get_mut(self.account) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(self.account);
+                }
+            }
+        }
+    }
+
+    impl Waiters {
+        fn reserve<'a>(&'a self, account: &'a str) -> Option<Waiting<'a>> {
+            // The map has at most PER_PROCESS entries, even under account churn.
+            let mut counts = self.0.lock().unwrap_or_else(|err| err.into_inner());
+            if counts.values().sum::<usize>() >= PER_PROCESS
+                || counts.get(account).copied().unwrap_or(0) >= PER_ACCOUNT
+            {
+                return None;
+            }
+            *counts.entry(account.to_owned()).or_default() += 1;
+            Some(Waiting {
+                queue: self,
+                account,
+            })
+        }
+
+        #[cfg(test)]
+        async fn acquire(&self, readers: &Arc<Semaphore>, account: &str) -> Option<OwnedSemaphorePermit> {
+            self.acquire_if(readers, account, || true).await
+        }
+
+        pub(super) async fn acquire_if(
+            &self,
+            readers: &Arc<Semaphore>,
+            account: &str,
+            can_wait: impl FnOnce() -> bool,
+        ) -> Option<OwnedSemaphorePermit> {
+            match Arc::clone(readers).try_acquire_owned() {
+                Ok(slot) => return Some(slot),
+                Err(TryAcquireError::Closed) => return None,
+                Err(TryAcquireError::NoPermits) => {}
+            }
+            if !can_wait() {
+                return None;
+            }
+            self.wait(readers, account, Instant::now() + DEADLINE).await
+        }
+
+        async fn wait(
+            &self,
+            readers: &Arc<Semaphore>,
+            account: &str,
+            end: Instant,
+        ) -> Option<OwnedSemaphorePermit> {
+            let _waiting = self.reserve(account)?;
+            let permit = timeout_at(end, Arc::clone(readers).acquire_owned())
+                .await
+                .ok()?
+                .ok()?;
+            // A delayed executor can poll a ready permit once its deadline has passed.
+            (Instant::now() < end).then_some(permit)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{
+            future::{Future, poll_fn},
+            pin::Pin,
+            task::Poll,
+        };
+
+        async fn pending_once<F: Future>(mut f: Pin<&mut F>) {
+            poll_fn(|cx| {
+                assert!(f.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await
+        }
+
+        #[tokio::test]
+        async fn only_contended_readers_check_the_payload() {
+            let readers = Arc::new(Semaphore::new(1));
+            let q = Waiters::default();
+            let _held = q.acquire_if(&readers, "a", || panic!("fast path")).await.unwrap();
+            assert!(q.acquire_if(&readers, "a", || false).await.is_none());
+            assert!(q.0.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn spare_reader_uses_no_waiter() {
+            let readers = Arc::new(Semaphore::new(1));
+            let q = Waiters::default();
+            let permit = q.acquire(&readers, "a").await.unwrap();
+            assert_eq!(readers.available_permits(), 0);
+            assert!(q.0.lock().unwrap().is_empty());
+            drop(permit);
+            assert_eq!(readers.available_permits(), 1);
+        }
+
+        #[tokio::test]
+        async fn cancelled_waiter_releases_account_and_skips_turn() {
+            let readers = Arc::new(Semaphore::new(0));
+            let q = Waiters::default();
+            let mut first = Box::pin(q.acquire(&readers, "a"));
+            let mut second = Box::pin(q.acquire(&readers, "b"));
+            pending_once(first.as_mut()).await;
+            pending_once(second.as_mut()).await;
+            drop(first);
+            assert!(!q.0.lock().unwrap().contains_key("a"));
+            readers.add_permits(1);
+            let slot = second.await.unwrap();
+            assert!(q.0.lock().unwrap().is_empty());
+            assert_eq!(readers.available_permits(), 0);
+            drop(slot);
+            assert_eq!(readers.available_permits(), 1);
+        }
+
+        #[tokio::test]
+        async fn separate_waiter_budgets_share_the_reader_limit() {
+            let readers = Arc::new(Semaphore::new(0));
+            let q = Waiters::default();
+            let mut pending = Vec::new();
+            for n in 0..PER_PROCESS {
+                let name = ["a", "b", "c", "d", "e"][n / PER_ACCOUNT];
+                let mut f = Box::pin(q.acquire(&readers, name));
+                pending_once(f.as_mut()).await;
+                pending.push(f);
+                if n + 1 == PER_ACCOUNT {
+                    assert!(q.acquire(&readers, "a").await.is_none());
+                }
+            }
+            assert!(q.acquire(&readers, "new").await.is_none());
+            assert!(!q.0.lock().unwrap().contains_key("new"));
+            readers.add_permits(1);
+            let mut tail = pending.pop().unwrap();
+            pending_once(tail.as_mut()).await;
+            let held = pending.remove(0).await.unwrap();
+            assert_eq!(readers.available_permits(), 0);
+            drop(pending);
+            drop(tail);
+            drop(held);
+            assert!(q.0.lock().unwrap().is_empty());
+            assert_eq!(readers.available_permits(), 1);
+        }
+
+        #[tokio::test]
+        async fn timeout_and_late_wake_return_the_reader() {
+            let readers = Arc::new(Semaphore::new(0));
+            let q = Waiters::default();
+            assert!(
+                q.wait(&readers, "a", Instant::now() + Duration::from_millis(5))
+                    .await
+                    .is_none()
+            );
+            readers.add_permits(1);
+            assert!(
+                q.wait(&readers, "b", Instant::now() - Duration::from_secs(1))
+                    .await
+                    .is_none()
+            );
+            assert!(q.0.lock().unwrap().is_empty());
+            assert_eq!(readers.available_permits(), 1);
+        }
+
+        #[tokio::test]
+        async fn closed_reader_pool_releases_pending_and_refuses_new() {
+            let readers = Arc::new(Semaphore::new(0));
+            let q = Waiters::default();
+            let mut f = Box::pin(q.acquire(&readers, "a"));
+            pending_once(f.as_mut()).await;
+            readers.close();
+            assert!(f.await.is_none());
+            assert!(q.acquire(&readers, "b").await.is_none());
+            assert!(q.0.lock().unwrap().is_empty());
+        }
+    }
+}
+
+impl ProviderRuntime {
+    pub(super) async fn acquire_reader(
+        &self,
+        account: &str,
+        can_wait: impl FnOnce() -> bool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.stream_waiters.acquire_if(&self.streams, account, can_wait).await
+    }
+}
+
+fn stream_limit() -> anyhow::Result<usize> {
+    const NAME: &str = "TOKENCRAFT_API_STREAM_CONCURRENCY";
+    match std::env::var(NAME) {
+        Ok(value) => value.parse::<usize>().ok().filter(|limit| (64..=128).contains(limit))
+            .with_context(|| format!("{NAME} must be an integer from 64 through 128")),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_SSE_READERS),
+        Err(error) => Err(error).context(NAME),
+    }
+}
+
+fn provider_task_limit() -> anyhow::Result<usize> {
+    const NAME: &str = "TOKENCRAFT_PROVIDER_CONCURRENCY";
+    match std::env::var(NAME) {
+        Ok(value) => value.parse::<usize>().ok().filter(|limit| (4..=32).contains(limit))
+            .with_context(|| format!("{NAME} must be an integer between 4 and 32")),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_PROVIDER_TASKS),
+        Err(error) => Err(error).context(NAME),
+    }
+}
 
 impl ProviderRuntime {
     pub(super) fn local_binding_digests(&self) -> impl Iterator<Item = &str> {
@@ -390,17 +700,26 @@ pub(super) fn spawn(
 
 async fn dispatch(
     pool: &db::PgPool,
+    writes: &QueueWrites,
     runtime: &ProviderRuntime,
     catalog_store: &CatalogStore,
     run: ClaimedProviderRun,
 ) -> sqlx::Result<()> {
-    let current_catalog = catalog_store.current();
-    let catalog = current_catalog.as_ref();
     let scope = RequestScope {
         account: &run.account_id,
         project: &run.project_id,
         client_ref: None,
     };
+    // The claim checked both scopes in one snapshot. A first policy written
+    // since then changes revision zero, so the locked send permit releases
+    // the stale claim without sending. Never reuse this hint for another job.
+    let policy = if run.no_routing_policy_at_claim && run.credential_version.is_none() && !run.fallback_requested {
+        Ok(Policies::default())
+    } else {
+        retry::read_policy(run.lease, || Policies::load(pool, scope)).await
+    };
+    let current_catalog = catalog_store.current();
+    let catalog = current_catalog.as_ref();
     let binding = match run.adapter.as_str() {
         "connector_queue" => runtime.connectors.name_by_digest(&run.binding_digest),
         "openai_compatible_chat" => runtime.local_chat.iter()
@@ -432,8 +751,13 @@ async fn dispatch(
             return reject_dispatch(pool, &run, "provider_reasoning_budget_unavailable").await;
         }
     }
-    let (Ok(provider), Ok(policies)) = (run.provider.parse(), Policies::load(pool, scope).await) else {
-        tracing::warn!("provider dispatch policy could not be verified");
+    let Ok(provider) = run.provider.parse() else {
+        tracing::warn!("stored provider name could not be parsed");
+        return reject_dispatch(pool, &run, "provider_policy_unavailable").await;
+    };
+    let Ok(policies) = policy else {
+        tracing::warn!(interrupted = matches!(policy, Err(crate::error::ApiError::DatabaseUnavailable)),
+            "provider dispatch policy could not be loaded");
         return reject_dispatch(pool, &run, "provider_policy_unavailable").await;
     };
     let policies = policies.with_recorded_subject(PolicySubject::recorded(Some(&run.actor_id), run.admitting_key_id.as_deref()));
@@ -460,6 +784,7 @@ async fn dispatch(
         return reject_dispatch(pool, &run, reason).await;
     }
     let Ok(admitted) = run.data_requirements.as_ref().map(DataRequirements::deserialize).transpose() else {
+        tracing::warn!("stored provider data requirements could not be decoded");
         return reject_dispatch(pool, &run, "provider_policy_unavailable").await;
     };
     let rules = policies.data_requirements_in_cell(catalog, admitted.as_ref());
@@ -490,11 +815,12 @@ async fn dispatch(
         credential_model: if run.credential_version.is_some() {
             recorded_offer(runtime, catalog, &run).map(|offer| super::catalog::public_model_id(&offer.model))
         } else { None },
+        chat_recovery: None,
     };
     if run.adapter == "connector_queue" {
-        return submit_connector(pool, runtime, catalog_store, run, authorization, &policies, &rules).await;
+        return submit_connector(pool, writes, runtime, catalog_store, run, authorization, &policies, &rules).await;
     }
-    execute(pool, runtime, catalog_store, run, authorization, &policies, &rules).await
+    execute(pool, writes, runtime, catalog_store, run, authorization, &policies, &rules).await
 }
 
 async fn reject_dispatch(pool: &db::PgPool, run: &ClaimedProviderRun, reason: &str) -> sqlx::Result<()> {
@@ -559,6 +885,7 @@ struct ChatDispatchConstraints {
 
 async fn execute(
     pool: &db::PgPool,
+    writes: &QueueWrites,
     runtime: &ProviderRuntime,
     catalog_store: &CatalogStore,
     run: ClaimedProviderRun,
@@ -645,7 +972,7 @@ async fn execute(
         return reject_dispatch(pool, &run, "provider_synthesis_evidence_too_large").await;
     }
     let Some(outcome) = submit_chat(
-        pool, runtime, catalog_store, binding, &run, authorization, input, taxonomy.is_some(), constraints, data_requirements,
+        pool, writes, runtime, catalog_store, binding, &run, authorization, input, taxonomy.is_some(), constraints, data_requirements,
     ).await?
         else { return Ok(()); };
     match outcome {
@@ -657,26 +984,19 @@ async fn execute(
                     RunOutcome::InvalidCompletion("provider_classification_invalid"),
                     |labels| RunOutcome::Classified { labels },
                 );
-                return gateway_requests::finish_provider_run(pool, id, run.lease, outcome, observation).await;
+                return retry::store(run.lease, || gateway_requests::finish_provider_run(
+                    pool, id, run.lease, outcome, observation,
+                )).await;
             }
-            let payload = runtime.payloads.seal_result(id, &completion.result);
-            let outcome = match payload.as_deref() {
-                Ok(payload) => RunOutcome::Completed {
-                    payload,
-                    outputs: 1,
-                    artifacts: &[],
-                },
-                Err(ResultEncodingError::TooLarge) => RunOutcome::Uncertain("provider_response_too_large"),
-                Err(ResultEncodingError::Unavailable) => RunOutcome::Uncertain("provider_result_unavailable"),
-            };
-            gateway_requests::finish_provider_run(pool, id, run.lease, outcome, observation).await
+            store_chat_completion(pool, runtime, id, run.lease, &completion).await
         }
         SubmitOutcome::InvalidCompletion(completion, reason) => {
             // The provider completed and can report usage, so this must not trigger fallback.
-            gateway_requests::finish_provider_run(
+            let observation = chat_observation(&completion);
+            retry::store(run.lease, || gateway_requests::finish_provider_run(
                 pool, id, run.lease, RunOutcome::InvalidCompletion(reason),
-                chat_observation(&completion),
-            ).await
+                observation,
+            )).await
         }
         SubmitOutcome::Rejected(reason) => {
             if fallback::offer_rejected(pool, runtime, &catalog_store.current(), &run, reason).await {
@@ -728,6 +1048,51 @@ async fn execute(
     }
 }
 
+async fn store_chat_completion(
+    pool: &db::PgPool, runtime: &ProviderRuntime, id: &str, lease: chrono::DateTime<Utc>,
+    completion: &chat_transport::Completion,
+) -> sqlx::Result<()> {
+    let payload = runtime.payloads.seal_result(id, &completion.result);
+    let outcome = match payload.as_deref() {
+        Ok(payload) => RunOutcome::Completed { payload, outputs: 1, artifacts: &[] },
+        Err(ResultEncodingError::TooLarge) => RunOutcome::Uncertain("provider_response_too_large"),
+        Err(ResultEncodingError::Unavailable) => RunOutcome::Uncertain("provider_result_unavailable"),
+    };
+    retry::store(lease, || gateway_requests::finish_provider_run(
+        pool, id, lease, outcome, chat_observation(completion),
+    )).await
+}
+
+async fn recover_chat(
+    pool: &db::PgPool, runtime: &ProviderRuntime, lookup: &gateway_requests::chat_recovery::Lookup,
+) -> sqlx::Result<()> {
+    let id = &lookup.request_id;
+    let Some(binding) = runtime.local_chat.values().find(|entry| entry.digest == lookup.binding_digest)
+        else { return Ok(()) };
+    let parameters = runtime.payloads.open(id, "chat-recovery", &lookup.parameters)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let Some(parameters) = parameters else {
+        return gateway_requests::finish_provider_run(pool, id, lookup.lease,
+            RunOutcome::Uncertain("provider_receipt_context_unavailable"), Default::default()).await;
+    };
+    let sink = StreamSink { pool, request: id, trace_id: None, lease: lookup.lease, payloads: &runtime.payloads };
+    match binding.client.replay_stream(lookup, &parameters, sink).await? {
+        Some(SubmitOutcome::Completed(completion)) =>
+            store_chat_completion(pool, runtime, id, lookup.lease, &completion).await,
+        Some(SubmitOutcome::InvalidCompletion(completion, reason)) =>
+            retry::store(lookup.lease, || gateway_requests::finish_provider_run(
+                pool, id, lookup.lease, RunOutcome::InvalidCompletion(reason), chat_observation(&completion),
+            )).await,
+        Some(SubmitOutcome::Rejected(chat_transport::CHAT_ATTEMPT_CLOSED)) => {
+            if !gateway_requests::chat_recovery::close_unaccepted(pool, lookup).await? {
+                gateway_requests::chat_recovery::defer(pool, id, lookup.lease, &lookup.attempt).await?;
+            }
+            Ok(())
+        }
+        _ => gateway_requests::chat_recovery::defer(pool, id, lookup.lease, &lookup.attempt).await,
+    }
+}
+
 fn chat_observation(completion: &chat_transport::Completion) -> UpstreamObservation<'_> {
     UpstreamObservation {
         handle: Some(&completion.handle),
@@ -750,6 +1115,7 @@ fn chat_observation(completion: &chat_transport::Completion) -> UpstreamObservat
 
 async fn submit_chat(
     pool: &db::PgPool,
+    writes: &QueueWrites,
     runtime: &ProviderRuntime,
     catalog: &CatalogStore,
     binding: &Binding<ChatClient>,
@@ -769,9 +1135,34 @@ async fn submit_chat(
             else { return Ok(Some(SubmitOutcome::Rejected("provider_prompt_cache_key_unavailable"))); };
         input.prompt_cache_key = Some(key);
     }
-    if !data_requirements_met(data_requirements, &catalog.current(), runtime, run) {
+    let current = catalog.current();
+    let recovery_window = binding.client.receipt_lookup_window()
+        .filter(|_| input.stream && !classification);
+    if !data_requirements_met(data_requirements, &current, runtime, run)
+        || recovery_window.is_some_and(|seconds| !local_chat::lookup_retention_allowed(
+            offer_data(runtime, &current, run), seconds,
+        ))
+    {
         return Ok(Some(SubmitOutcome::Rejected("provider_data_handling_blocked")));
     }
+    let recovery = if let Some(window_seconds) = recovery_window {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut nonce = [0u8; 16];
+        let parameters = serde_json::to_vec(&input.parameters).ok()
+            .and_then(|bytes| runtime.payloads.seal(&run.request_id, "chat-recovery", bytes));
+        let Some(parameters) = parameters.filter(|_| SystemRandom::new().fill(&mut nonce).is_ok()) else {
+            return Ok(Some(SubmitOutcome::Rejected("provider_receipt_context_unavailable")));
+        };
+        Some((hex::encode(nonce), parameters, window_seconds))
+    } else {
+        None
+    };
+    let authorization = DispatchAuthorization {
+        chat_recovery: recovery.as_ref().map(|(attempt, parameters, window_seconds)| gateway_requests::chat_recovery::Arm {
+            attempt, parameters, window_seconds: *window_seconds,
+        }),
+        ..authorization
+    };
     if classification {
         let current = catalog.current();
         let admitted = run.data_requirements.as_ref().and_then(|value| DataRequirements::deserialize(value).ok());
@@ -787,7 +1178,9 @@ async fn submit_chat(
         if !gateway_requests::begin_synthesis_submission(pool, run, authorization, &constraints.synthesis_sources).await? {
             return Ok(None);
         }
-    } else if !gateway_requests::begin_provider_submission(pool, run, authorization).await? {
+    } else if !gateway_requests::begin_provider_submission_with(
+        pool, run, authorization, || writes.acquire(), |clean| writes.release(clean),
+    ).await? {
         return Ok(None);
     }
     if let Some(budget) = input.reasoning_budget {
@@ -857,7 +1250,8 @@ async fn submit_chat(
         return Ok(Some(SubmitOutcome::Rejected("provider_data_handling_blocked")));
     }
     if input.stream {
-        return binding
+        let attempt = authorization.chat_recovery.map(|recovery| recovery.attempt);
+        let outcome = binding
             .client
             .stream(
                 &run.upstream_model,
@@ -870,8 +1264,16 @@ async fn submit_chat(
                     payloads: &runtime.payloads,
                 },
                 tenant_key.as_ref(),
+                attempt,
             )
-            .await.map(Some);
+            .await?;
+        if let Some(attempt) = attempt {
+            if matches!(outcome, SubmitOutcome::Uncertain(_) | SubmitOutcome::Interrupted(_)) {
+                gateway_requests::chat_recovery::defer(pool, &run.request_id, run.lease, attempt).await?;
+                return Ok(None);
+            }
+        }
+        return Ok(Some(outcome));
     }
     Ok(Some(binding
         .client
@@ -892,14 +1294,16 @@ async fn submit_chat(
 
 async fn submit_connector(
     pool: &db::PgPool,
+    writes: &QueueWrites,
     runtime: &ProviderRuntime,
     catalog: &CatalogStore,
-    run: ClaimedProviderRun,
+    mut run: ClaimedProviderRun,
     authorization: DispatchAuthorization<'_>,
     policies: &Policies,
     data_requirements: &DataRequirements,
 ) -> sqlx::Result<()> {
     let id = run.request_id.as_str();
+    let mut connector_permit = None;
     let submitted = match runtime.connectors.by_digest(&run.binding_digest) {
         Some(connector) => match connector::open_input(pool, &runtime.payloads, &run).await? {
             Some(mut input) => {
@@ -1036,12 +1440,22 @@ async fn submit_connector(
                 } else if !data_requirements_met(data_requirements, &catalog.current(), runtime, &run) {
                     Submission::Rejected("provider_data_handling_blocked")
                 } else {
-                    let begin = match &rerank {
-                        Some(images) => gateway_requests::begin_rerank_submission(pool, &run, authorization, &images.ids).await?,
-                        None => gateway_requests::begin_provider_submission(pool, &run, authorization).await?,
-                    };
-                    if !begin {
-                        return Ok(());
+                    if connector.fenced_submissions && !run.fallback_requested {
+                        let uploads = rerank.as_ref().map(|images| images.ids.as_slice());
+                        connector_permit = gateway_requests::begin_fenced_connector_submission_with(
+                            pool, &run, authorization, uploads, || writes.acquire(), |clean| writes.release(clean),
+                        ).await?;
+                        if connector_permit.is_none() {
+                            return Ok(());
+                        }
+                    } else {
+                        let begin = match &rerank {
+                            Some(images) => gateway_requests::begin_rerank_submission(pool, &run, authorization, &images.ids).await?,
+                            None => gateway_requests::begin_provider_submission(pool, &run, authorization).await?,
+                        };
+                        if !begin {
+                            return Ok(());
+                        }
                     }
                     let current = catalog.current();
                     if dispatch_model_retired(&current, &run, recorded_offer(runtime, &current, &run)) {
@@ -1051,7 +1465,8 @@ async fn submit_connector(
                     } else if !batch_rate_available() {
                         Submission::Rejected("provider_batch_rate_unavailable")
                     } else if data_requirements_met(data_requirements, &catalog.current(), runtime, &run) {
-                        connector.submit(&run, input, &runtime.completion_tokens, key.as_ref()).await
+                        connector.submit(&run, input, &runtime.completion_tokens, key.as_ref(),
+                            connector_permit.as_ref().map(|permit| permit.attempt)).await
                     } else {
                         Submission::Rejected("provider_data_handling_blocked")
                     }
@@ -1061,11 +1476,18 @@ async fn submit_connector(
         },
         None => Submission::Rejected("provider_binding_unavailable"),
     };
-    record_queue_submission(pool, runtime, &catalog.current(), &run, submitted).await
+    if let Some(permit) = connector_permit {
+        run.lease = permit.lease;
+        if matches!(submitted, Submission::Uncertain(_)) {
+            return gateway_requests::connector_recovery::defer(pool, id, run.lease, 100).await;
+        }
+    }
+    record_queue_submission(pool, writes, runtime, &catalog.current(), &run, submitted).await
 }
 
 async fn record_queue_submission(
     pool: &db::PgPool,
+    writes: &QueueWrites,
     runtime: &ProviderRuntime,
     catalog: &Catalog,
     run: &ClaimedProviderRun,
@@ -1074,7 +1496,10 @@ async fn record_queue_submission(
     let id = run.request_id.as_str();
     let outcome = match submitted {
         Submission::Accepted(handle) => {
-            match queued_runs::acknowledge_queue(pool, id, run.lease, &handle, &run.adapter).await {
+            let accepted = writes.write(async |conn| {
+                queued_runs::acknowledge_queue(conn, id, run.lease, &handle, &run.adapter).await
+            }).await;
+            match accepted {
                 Err(error) if queued_runs::is_handle_conflict(&error) => {
                     tracing::warn!("connector returned a handle assigned to another request");
                     RunOutcome::Uncertain("connector_submission_unconfirmed")
@@ -1100,6 +1525,7 @@ async fn record_queue_submission(
 
 async fn observe_queue(
     pool: &db::PgPool,
+    writes: &QueueWrites,
     runtime: &ProviderRuntime,
     mut task: ClaimedQueuePoll,
 ) -> sqlx::Result<()> {
@@ -1119,6 +1545,7 @@ async fn observe_queue(
     let fresh_key = || {
         runtime.pinned_credential(pool, id, &task.binding_digest, task.credential_version)
     };
+    let status_started = std::time::Instant::now();
     let status = {
         let key = fresh_key().await?;
         if connector.tenant_keys != task.credential_version.is_some()
@@ -1140,9 +1567,14 @@ async fn observe_queue(
             connector.poll(pool, &task, key.as_ref()).await?
         }
     };
+    tracing::debug!(
+        elapsed_us = status_started.elapsed().as_micros() as u64,
+        skipped_poll = task.charge_recorded, ready = matches!(&status, Observation::Ready(_)),
+        "provider poll status checked",
+    );
     // An already-authorized poll may finish during revocation. Each later
     // artifact call obtains the pinned key again.
-    let result = fetch_observed_result(pool, &task, status, connector.fetch(&task, &fresh_key)).await?;
+    let result = fetch_observed_result(writes, &task, status, connector.fetch(&task, &fresh_key)).await?;
     let observation = UpstreamObservation {
         model: Some(&task.upstream_model),
         provider: None,
@@ -1224,24 +1656,25 @@ async fn observe_queue(
                     pool, id, task.lease, RunOutcome::Rejected("provider_artifact_invalid"), observation,
                 ).await,
             };
-            gateway_requests::finish_provider_run(
-                pool,
-                id,
-                task.lease,
-                RunOutcome::Completed {
-                    payload: &payload,
-                    outputs: task.expected_outputs,
-                    artifacts: &media,
-                },
-                observation,
-            )
-            .await
+            let outcome = RunOutcome::Completed {
+                payload: &payload,
+                outputs: task.expected_outputs,
+                artifacts: &media,
+            };
+            let handled = writes.write(async |conn| {
+                gateway_requests::try_finish_completed(conn, id, task.lease, outcome, observation).await
+            }).await?;
+            if handled {
+                Ok(())
+            } else {
+                gateway_requests::finish_provider_run_transaction(pool, id, task.lease, outcome, observation).await
+            }
         }
     }
 }
 
 async fn fetch_observed_result(
-    pool: &db::PgPool,
+    writes: &QueueWrites,
     task: &ClaimedQueuePoll,
     status: Observation<Option<queued_runs::ProviderCharge>>,
     fetch: impl std::future::Future<Output = Result<artifacts::FetchedMedia, FetchError>> + Send,
@@ -1257,10 +1690,24 @@ async fn fetch_observed_result(
         Observation::Uncertain(reason) => return Ok(Observation::Uncertain(reason)),
         Observation::Retry => return Ok(Observation::Retry),
     };
-    if !queued_runs::record_result_observed(pool, task, charge.as_ref()).await? {
+    let record_started = std::time::Instant::now();
+    let recorded = writes.write(async |conn| {
+        queued_runs::record_result_observed(conn, task, charge.as_ref()).await
+    }).await?;
+    tracing::debug!(
+        elapsed_us = record_started.elapsed().as_micros() as u64, recorded,
+        "provider result observation attempted",
+    );
+    if !recorded {
         return Ok(Observation::Retry);
     }
-    Ok(match fetch.await {
+    let fetch_started = std::time::Instant::now();
+    let fetched = fetch.await;
+    tracing::debug!(
+        elapsed_us = fetch_started.elapsed().as_micros() as u64, succeeded = fetched.is_ok(),
+        "provider artifact fetch finished",
+    );
+    Ok(match fetched {
         Ok(media) => Observation::Ready(media),
         Err(FetchError::Unavailable) => Observation::StillRunning("completed"),
         Err(FetchError::RetryAfter(delay)) => Observation::RetryAfter(delay),

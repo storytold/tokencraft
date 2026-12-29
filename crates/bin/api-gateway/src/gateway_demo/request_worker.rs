@@ -54,6 +54,9 @@ async fn run_maintenance(pool: PgPool, readiness: Arc<Readiness>) {
         run_step(&pool, &readiness, "response_cache_activity", async |tx| {
             gateway_response_cache_activity::prune(&mut **tx).await
         }).await;
+        run_step(&pool, &readiness, "usage_buckets", async |tx| {
+            gateway_requests::usage_buckets::prune(&mut **tx).await
+        }).await;
     }
 }
 
