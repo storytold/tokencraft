@@ -842,11 +842,25 @@ async fn submit_inner(
     } else {
         (None, None)
     };
-    if !key_only {
-        if let Some(accepted) = replay(tx, access, key, &intent).await? {
-            return Ok((accepted, true));
+    let child_lease = workflow_lease.filter(|(parent, _)| access.represents_workflow(parent));
+    let child_inputs = if child_lease.is_some() {
+        use db_queries::gateway_routing_policies::{child_admission, ChildOpening};
+        match child_admission(tx, key, queue).await? {
+            ChildOpening::Existing => {
+                let accepted = replay(tx, access, key, &intent).await?
+                    .ok_or_else(|| ApiError::Internal("workflow admission disappeared".into()))?;
+                return Ok((accepted, true));
+            }
+            ChildOpening::Open(rows, routing) => Some((rows, routing)),
         }
-    }
+    } else {
+        if !key_only {
+            if let Some(accepted) = replay(tx, access, key, &intent).await? {
+                return Ok((accepted, true));
+            }
+        }
+        None
+    };
     let attachments = attachments?;
     let frame_dimensions = frame_dimensions?;
     let chat_asset_archive = chat_asset_archive?;
@@ -873,13 +887,7 @@ async fn submit_inner(
             operation.speech_voice = Some(voice.to_owned());
         }
     }
-    let child_lease = workflow_lease.filter(|(parent, _)| access.represents_workflow(parent));
-    // Keep these reads after the parent lock and replay statement. A waiter
-    // must see the receipt committed by the previous lease holder.
-    let (mut policies, principal_budget, routing_inputs, uncapped_key) = if child_lease.is_some() {
-        let (rows, routing) = db_queries::gateway_routing_policies::child_admission(
-            tx, key.scope.account, key.scope.project, queue,
-        ).await?;
+    let (policies, principal_budget, routing_inputs, uncapped_key) = if let Some((rows, routing)) = child_inputs {
         (Policies::from_rows(rows)?, None, Some(routing), false)
     } else {
         Policies::load_for_admission(tx, key.scope, access, project_inputs).await?

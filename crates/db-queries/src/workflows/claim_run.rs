@@ -526,6 +526,23 @@ mod tests {
             .bind(child.as_str()).bind(account.as_str()).bind(project.as_str()).bind(owned.ready.as_str())
             .execute(&pool).await.unwrap();
         let scope = Some(WorkerScope { account: &account, project: &project });
+        {
+            use crate::gateway_requests::AdmissionKey;
+            use crate::gateway_routing_policies::{child_admission, ChildOpening};
+            let digest = "5".repeat(64);
+            let request_scope = RequestScope { account: &account, project: &project, client_ref: None };
+            let key = AdmissionKey { scope: request_scope, actor_id: owned.ready.as_str(), idempotency_digest: &digest };
+            let mut tx = pool.begin().await.unwrap();
+            assert!(matches!(child_admission(&mut tx, key, true).await.unwrap(), ChildOpening::Existing));
+            for other in [
+                AdmissionKey { scope: RequestScope { client_ref: Some("other"), ..request_scope }, ..key },
+                AdmissionKey { actor_id: "other", ..key },
+                AdmissionKey { idempotency_digest: "other", ..key },
+            ] {
+                assert!(matches!(child_admission(&mut tx, other, true).await.unwrap(), ChildOpening::Open(..)));
+            }
+            tx.rollback().await.unwrap();
+        }
         let neighbor = GatewayProjectId::generate();
         let other = Some(WorkerScope { account: &account, project: &neighbor });
         let pins = json!({});

@@ -2,6 +2,7 @@ use ids::{AccountId, GatewayPrincipalId, GatewayProjectId};
 use sqlx::{PgConnection, PgExecutor};
 
 use super::PolicyRow;
+use crate::gateway_requests::AdmissionKey;
 use crate::gateway_projects::principal_budget::BudgetPeriod;
 
 pub async fn current<'e>(
@@ -175,20 +176,27 @@ pub async fn project_admission(
     key: &ids::GatewayProjectKeyId,
     include_queue: bool,
 ) -> sqlx::Result<(Vec<PolicyRow>, Option<(i64, BudgetPeriod)>, AdmissionRouting, bool)> {
-    admission_inputs(tx, account, project, Some((principal, key)), include_queue).await
+    admission_inputs(tx, account, project, Some((principal, key)), None, include_queue).await?
+        .ok_or_else(|| sqlx::Error::Protocol("unexpected child replay marker".into()))
 }
 
-/// Caller has locked the account and parent lease and checked for replay.
-/// A workflow has no service principal or project credential. Dispatch still
-/// rechecks live holds and cooldowns before sending a job.
+pub enum ChildOpening {
+    Existing,
+    Open(Vec<PolicyRow>, AdmissionRouting),
+}
+
+/// Issue in a fresh snapshot AFTER locking the policy barrier and parent lease.
+/// A positive marker still requires the normal authorized replay and intent check.
+/// The common new-child path needs no separate receipt round trip.
 pub async fn child_admission(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    account: &AccountId,
-    project: &GatewayProjectId,
+    key: AdmissionKey<'_>,
     include_queue: bool,
-) -> sqlx::Result<(Vec<PolicyRow>, AdmissionRouting)> {
-    let (policies, _, routing, _) = admission_inputs(tx, account, project, None, include_queue).await?;
-    Ok((policies, routing))
+) -> sqlx::Result<ChildOpening> {
+    match admission_inputs(tx, key.scope.account, key.scope.project, None, Some(key), include_queue).await? {
+        None => Ok(ChildOpening::Existing),
+        Some((rows, _, routing, _)) => Ok(ChildOpening::Open(rows, routing)),
+    }
 }
 
 async fn admission_inputs(
@@ -196,8 +204,9 @@ async fn admission_inputs(
     account: &AccountId,
     project: &GatewayProjectId,
     credential: Option<(&GatewayPrincipalId, &ids::GatewayProjectKeyId)>,
+    child: Option<AdmissionKey<'_>>,
     include_queue: bool,
-) -> sqlx::Result<(Vec<PolicyRow>, Option<(i64, BudgetPeriod)>, AdmissionRouting, bool)> {
+) -> sqlx::Result<Option<ProjectInputs>> {
     let rows = sqlx::query!(
         r#"SELECT NULL::int AS "revision?", NULL::jsonb AS "policy?", NULL::text AS "project_id?",
                   p.monthly_budget_limit_usd_nanos AS "cap?", p.budget_period AS "period?: BudgetPeriod",
@@ -209,11 +218,11 @@ async fn admission_inputs(
                       AND k.budget_limit_usd_nanos IS NULL
                   ) AS "uncapped!",
                   NULL::text AS "offer_id?", NULL::text AS "binding?", NULL::text AS "model?",
-                  NULL::timestamptz AS "until?"
+                  NULL::timestamptz AS "until?", false AS "existing!"
            FROM gateway_service_principals p
            WHERE (p.account_id, p.project_id, p.id) = ($1, $2, $3) AND p.revoked_at IS NULL
            UNION ALL
-           SELECT revision, policy, project_id, NULL, NULL, false, NULL, NULL, NULL, NULL
+           SELECT revision, policy, project_id, NULL, NULL, false, NULL, NULL, NULL, NULL, false
            FROM (
              (SELECT revision, policy, project_id FROM gateway_routing_policies
               WHERE account_id = $1 AND project_id IS NULL ORDER BY revision DESC LIMIT 1)
@@ -222,19 +231,28 @@ async fn admission_inputs(
               WHERE account_id = $1 AND project_id = $2 ORDER BY revision DESC LIMIT 1)
            ) policies
            UNION ALL
-           SELECT NULL, NULL, NULL, NULL, NULL, false, offer_id, NULL, NULL, max(resume_at)
+           SELECT NULL, NULL, NULL, NULL, NULL, false, offer_id, NULL, NULL, max(resume_at), false
            FROM gateway_dispatch_offer_holds
            WHERE account_id = $1 AND (project_id IS NULL OR project_id = $2) AND resume_at > statement_timestamp()
            GROUP BY offer_id
            UNION ALL
-           SELECT NULL, NULL, NULL, NULL, NULL, false, NULL, binding_digest, upstream_model, available_after
+           SELECT NULL, NULL, NULL, NULL, NULL, false, NULL, binding_digest, upstream_model, available_after, false
            FROM gateway_queue_cooldowns
-           WHERE $5 AND account_id = $1 AND project_id = $2 AND available_after > statement_timestamp()"#,
+           WHERE $5 AND account_id = $1 AND project_id = $2 AND available_after > statement_timestamp()
+           UNION ALL
+           SELECT NULL, NULL, NULL, NULL, NULL, false, NULL, NULL, NULL, NULL, true
+           FROM gateway_requests
+           WHERE account_id = $1 AND project_id = $2 AND actor_id = $6 AND idempotency_digest = $7
+             AND ($8::text IS NULL OR client_ref = $8)"#,
         account.as_str(), project.as_str(), credential.map(|(p, _)| p.as_str()),
         credential.map(|(_, k)| k.as_str()), include_queue,
+        child.map(|k| k.actor_id), child.map(|k| k.idempotency_digest), child.and_then(|k| k.scope.client_ref),
     )
     .fetch_all(&mut **tx)
     .await?;
+    if rows.iter().any(|row| row.existing) {
+        return Ok(None);
+    }
     let mut policies = Vec::new();
     let mut routing = AdmissionRouting { holds: Vec::new(), cooldowns: include_queue.then(Vec::new) };
     let mut budget = None;
@@ -258,7 +276,7 @@ async fn admission_inputs(
             uncapped = row.uncapped;
         }
     }
-    Ok((policies, budget, routing, uncapped))
+    Ok(Some((policies, budget, routing, uncapped)))
 }
 
 #[cfg(test)]
@@ -318,7 +336,8 @@ mod admission_input_tests {
             rows.into_iter().map(|h| (h.offer_id, h.resume_at)).collect::<std::collections::BTreeMap<_,_>>()
         };
         for queue in [true, false] {
-            let (rows, child) = child_admission(&mut tx, &account, &project, queue).await.unwrap();
+            let ChildOpening::Open(rows, child) = child_admission(&mut tx, admission, queue).await.unwrap()
+                else { panic!("unexpected replay") };
             assert!(rows.is_empty());
             assert_eq!(normalize(child.holds),
                 normalize(crate::gateway_dispatch_controls::active_offer_holds(&mut *tx, &account, &project).await.unwrap()));
