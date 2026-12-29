@@ -68,3 +68,12 @@ all twelve containers during startup and cleanup. Recheck [container prices](htt
 Round any duration overage up to a full billing unit. The calculation estimates
 costs. It cannot stop cloud resources. Use independent retirement deadlines and
 keep enough budget for teardown. Run `python3 -B -m unittest discover -s scripts/private-cell`.
+
+## Checking admission limits before traffic
+
+Use `startup_capacity.check_capacity(api, fleet)` on the parsed, authenticated
+capacity snapshots for this deployment. Require all four APIs and all twelve
+replicas. A 12-connection API pool reserves two slots for cancellation and
+credential checks. Its admission lane leaves two more slots available, giving
+eight concurrent admissions per process. The workflow limit is six per
+10-connection pool. Reject a mismatch in either snapshot before sending load.
