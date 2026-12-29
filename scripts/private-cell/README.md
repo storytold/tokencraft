@@ -37,11 +37,12 @@ To stage a clean source tree and build the private image locally, choose a new d
 set -eu
 parent=$(mktemp -d)
 revision=$(python3 scripts/private-cell/stage.py "$parent/context")
+python3 scripts/private-cell/stage.py --edge --revision "$revision" "$parent/worker-inputs"
 docker build --platform linux/amd64 --target scale-cell \
   --build-arg "SOURCE_REVISION=$revision" -t "tokencraft-private:$revision" "$parent/context"
 ```
 
-The staging command uses committed Git blobs. It prints the revision to bind to the image. Its optional `--revision` accepts a specific commit. Remove the temporary context and unneeded test image when the run finishes. The separate private replica selector imports the shared gateway runtime. Keep the normal deployment path and its release gates unchanged.
+The staging command uses committed Git blobs. It prints the revision to bind to the image. Its optional `--revision` accepts a specific commit. Use the separate Worker inputs directory for the private cell assembler. It includes the matching release routes, Worker entry point, runtime, private replica selector and provider dependencies. Remove both temporary directories and the unneeded test image when the run finishes. Keep the normal deployment path and its release gates unchanged.
 
 ## Measurement and recovery rules
 

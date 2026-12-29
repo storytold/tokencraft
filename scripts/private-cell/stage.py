@@ -15,6 +15,15 @@ EXTRA = {
         "provider-job-state.mjs", "provider-job-state.test.mjs",
     )
 }
+# The Worker and its named imports must move together. In particular, the
+# release manifest helper is defined in the routes module, outside the image.
+EDGE = {
+    "deploy/cloudflare/" + name for name in (
+        "production-worker.mjs", "production-routes.mjs", "gateway-runtime.mjs",
+        "provider-job-state.mjs", "wallet-outbound.mjs",
+    )
+}
+SELECTOR = "deploy/cloudflare/gateway-replicas.mjs"
 PRIVATE = {"Dockerfile"} | {
     ".private-scale/scale-" + role + ".mjs"
     for role in ("entrypoint", "fixture", "profile", "runtime")
@@ -25,7 +34,7 @@ def git(*args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
-def stage(target: Path, revision: str) -> None:
+def stage(target: Path, revision: str, *, edge: bool = False) -> None:
     tree = {}
     for item in git("ls-tree", "-r", "-z", revision).split(b"\0"):
         if item:
@@ -34,19 +43,23 @@ def stage(target: Path, revision: str) -> None:
             if kind == "blob" and mode in ("100644", "100755"):
                 tree[name.decode()] = (mode, oid)
 
-    # This repository uses an initial deny-all followed by positive allowlist
-    # entries. Never copy a local checkout, build cache or untracked file.
-    rules = git("show", revision + ":.dockerignore").decode().splitlines()
-    names = set()
-    for pattern in rules:
-        if pattern.startswith("!"):
-            if pattern in ("!**", "!*"):
-                raise ValueError("A private context requires an explicit allowlist")
-            names.update(fnmatch.filter(tree, pattern[1:]))
-        elif pattern and not pattern.startswith("#"):
-            names.difference_update(fnmatch.filter(names, pattern))
-    files = {n: tree[n] for n in names | EXTRA}
-    files.update({n: tree["scripts/private-cell/" + n] for n in PRIVATE})
+    if edge:
+        files = {n: tree[n] for n in EDGE}
+        files[SELECTOR] = tree["scripts/private-cell/gateway-replicas.mjs"]
+    else:
+        # This repository uses an initial deny-all followed by positive allowlist
+        # entries. Never copy a local checkout, build cache or untracked file.
+        rules = git("show", revision + ":.dockerignore").decode().splitlines()
+        names = set()
+        for pattern in rules:
+            if pattern.startswith("!"):
+                if pattern in ("!**", "!*"):
+                    raise ValueError("A private context requires an explicit allowlist")
+                names.update(fnmatch.filter(tree, pattern[1:]))
+            elif pattern and not pattern.startswith("#"):
+                names.difference_update(fnmatch.filter(names, pattern))
+        files = {n: tree[n] for n in names | EXTRA}
+        files.update({n: tree["scripts/private-cell/" + n] for n in PRIVATE})
     if target.exists() or target.is_symlink():
         raise FileExistsError(target)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
@@ -68,6 +81,13 @@ def stage(target: Path, revision: str) -> None:
                 if (actual.decode() != oid or kind != b"blob" or
                         len(content) != int(size) or reader.stdout.read(1) != b"\n"):
                     raise RuntimeError("Incomplete source object")
+                if edge and name == SELECTOR:
+                    # The private selector is colocated with the shared runtime
+                    # in the Worker package, unlike in the source checkout.
+                    shared = b'"../../deploy/cloudflare/gateway-runtime.mjs"'
+                    if content.count(shared) != 1:
+                        raise ValueError("Private selector import changed")
+                    content = content.replace(shared, b'"./gateway-runtime.mjs"')
                 dest = context / path
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with dest.open("xb") as f:
@@ -85,6 +105,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path)
     parser.add_argument("--revision", default="HEAD")
+    parser.add_argument("--edge", action="store_true",
+                        help="Stage the matching private Worker inputs separately")
     args = parser.parse_args()
     commit = git("rev-parse", "--verify", "--end-of-options", args.revision + "^{commit}")
-    stage(args.target.absolute(), commit.decode().strip())
+    stage(args.target.absolute(), commit.decode().strip(), edge=args.edge)
