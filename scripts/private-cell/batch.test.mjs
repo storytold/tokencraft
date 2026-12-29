@@ -171,7 +171,7 @@ test("probe workflow scopes first only while every deadline is far enough away",
 });
 test("leave room for retry after a partial batch without displacing urgent entries",()=>{
   const q=()=>fixture().map((e,i)=>i===1?e:item(i,1000+i,{},"A","workflow"));
-  for(const [now,turn,id] of [[22000,2,0],[22500,2,1],[24000,5,0],[24999,3,1],[25000,2,0]])
+  for(const [now,turn,id] of [[17999,2,0],[18000,2,1],[22000,2,1],[22500,2,1],[24000,5,0],[24999,3,1],[25000,2,0]])
     assert.equal(takeForRead(q(),now,8,oldFirst,turn).i,id);
 });
 test("probe cadence adapts only to a recent sustained cross-project outage",()=>{
@@ -207,4 +207,56 @@ test("short keys use the new count limit within the original header budget",()=>
   const first=entry(0);
   assert.deepEqual(selectGroup(mixed,first,16).map(e=>e.i),[0,1,2,3,4,5,6,7,9]);
   assert.deepEqual(mixed.map(e=>e.i),[8]);
+});
+
+test("only recent slow successes from multiple projects allow extra workflow reads", () => {
+  const pressure = lookupPressure();
+  const ok = {code:"ok"};
+  for (const at of [10, 20, 30]) pressure.observe(ok, "A", at, 600);
+  assert.equal(pressure.canOverlap(31), false);
+  pressure.observe({code:"absent_at_check"}, "B", 40, 700);
+  assert.equal(pressure.canOverlap(41), true);
+  assert.equal(pressure.canOverlap(2020), false);
+  for (const failure of [null, {status:503,code:"service_unavailable"}, {code:"invalid_lookup"}, ok]) {
+    for (const at of [2100, 2200, 2300]) pressure.observe(ok, String(at), at, 550);
+    assert.equal(pressure.canOverlap(2301), true);
+    pressure.observe(failure, "B", 2302, 20);
+    assert.equal(pressure.canOverlap(2303), false);
+  }
+});
+
+test("a backlog borrows three workflow slots without displacing direct groups", async () => {
+  const pending = [];
+  const s = scheduler((host, t, requests, signal) => new Promise(resolve => {
+    pending.push(requests);
+    signal.addEventListener("abort", () => resolve({status:0, code:"transport_error"}), {once:true});
+  }));
+  const controllers = [];
+  const tasks = [];
+  const submit = (i, op) => {
+    const controller = new AbortController();
+    controllers.push(controller);
+    tasks.push(admission(s, i, controller.signal, false, op));
+  };
+  try {
+    for (let i = 0; i < 12; i++) submit(i, "workflow");
+    const waitFor = async n => {
+      const until = performance.now() + 1200;
+      while (pending.length < n && performance.now() < until) await pause(10);
+      assert.equal(pending.length, n);
+    };
+    await waitFor(10);
+    for (const source of ["A", "B", "A"]) s.pressure.observe({code:"ok"}, source, performance.now(), 600);
+    submit(12, "media");
+    submit(13, "media");
+    await waitFor(13);
+    assert.equal(pending.at(-1).length, 2);
+    submit(14, "workflow");
+    await pause(60);
+    assert.equal(s.stats().peak, 13);
+    assert.equal(s.stats().waiting, 1);
+  } finally {
+    for (const c of controllers) c.abort();
+    await Promise.all(tasks);
+  }
 });

@@ -192,7 +192,7 @@ function takeForRead(queue, now, limit, serviceWindow, turns) {
     }
     // If there is no full group, flush the remaining direct requests
     // before a long wait can consume the time needed for another check.
-    if (firstDirect >= 0 && oldest + 30000 <= now + 8500) return queue.splice(firstDirect, 1)[0];
+    if (firstDirect >= 0 && oldest + 30000 <= now + 13000) return queue.splice(firstDirect, 1)[0];
   }
   return serviceWindow.take(queue, now);
 }
@@ -202,9 +202,22 @@ function takeForRead(queue, now, limit, serviceWindow, turns) {
 function lookupPressure() {
   let healthyUntil = -Infinity, misses = 0, last = -Infinity, project, multiple = false;
   let slow = 0;
+  // Only overlap slow, successful I/O across projects. Revoke the loan on
+  // any failed read or a stale sample. Direct batches never borrow slots.
+  const samples = [];
+  function canOverlap(now) {
+    return samples.length === 3 && now - samples[0].at < 2000 &&
+      samples.some(sample => sample.source !== samples[0].source);
+  }
   function observe(answer, source, now, duration) {
     if (Array.isArray(answer) || answer?.code === "ok" || answer?.code === "absent_at_check") {
       healthyUntil = now + 2000;
+      if (duration >= 500) {
+        samples.push({ source, at: now });
+        if (samples.length > 3) samples.shift();
+      } else samples.length = 0;
+    } else {
+      samples.length = 0;
     }
     const busy = answer?.status === 503 && answer.code === "service_unavailable" && !answer.forbidRetry;
     if (!busy || now - last > 2000) {
@@ -227,13 +240,13 @@ function lookupPressure() {
     // underuses the ten slots when the writer first resumes answering.
     return slow >= 5 ? 110 : 150;
   }
-  return { observe, spacing, limit: now => now < healthyUntil ? groupLimit : 1 };
+  return { observe, spacing, canOverlap, limit: now => now < healthyUntil ? groupLimit : 1 };
 }
 
 export function receiptObserver(hosted, event) {
   const work = new Set(), waiting = [];
   const serviceWindow = lookupServiceWindow(), pressure = lookupPressure();
-  let active = 0, due = 0, timer, peak = 0, reads = 0;
+  let active = 0, direct = 0, peakDirect = 0, due = 0, timer, peak = 0, reads = 0;
   const outcomes = { confirmed: 0, absent_at_check: 0, unconfirmed: 0, overflow: 0 };
   let physical = 0, batches = 0, batchedKeys = 0, granting = false;
   const pending = new Set();
@@ -258,17 +271,20 @@ export function receiptObserver(hosted, event) {
       if (live.length > 1) { batches++; batchedKeys += live.length; }
       const answer = await readReceipt(hosted, live[0].tenant, live.map(x => x.request), controller.signal);
       const end = performance.now();
-      if (!controller.signal.aborted) pressure.observe(answer, live[0].tenant.project, end, end - start);
+      pressure.observe(controller.signal.aborted ? null : answer, live[0].tenant.project, end, end - start);
       serviceWindow.observe(start, end, controller.signal.aborted);
       live.forEach((item, i) => item.resolve(Array.isArray(answer) ? answer[i] : answer));
     } catch {
+      pressure.observe(null, live[0].tenant.project, performance.now(), 0);
       for (const item of live) item.resolve({ ...interrupted, forbidRetry: true });
     } finally {
       for (const item of live) item.stop.removeEventListener("abort", item.cancel);
     }
   }
   function pump() {
-    if (timer || granting || active >= 10 || !waiting.length) return;
+    // At most 10 during writer recovery. Once healthy, allow at most
+    // three additional individual workflow reads, still paced by due.
+    if (timer || granting || active >= 13 || !waiting.length) return;
     const ms = Math.ceil(due - performance.now());
     if (ms > 0) {
       timer = setTimeout(() => { timer = undefined; pump(); }, ms);
@@ -277,7 +293,19 @@ export function receiptObserver(hosted, event) {
     // Probe individually until we have recent evidence of a working read path.
     const start = performance.now();
     const limit = pressure.limit(start);
-    const group = selectGroup(waiting, takeForRead(waiting, start, limit, serviceWindow, physical), limit);
+    let first;
+    if (active >= 10 && !pressure.canOverlap(start)) return;
+    // Lend capacity only to individual workflow GETs. Keep the direct
+    // ceiling independent so a busy workflow lane cannot starve batches.
+    if (direct >= 10) {
+      const i = waiting.findIndex(entry => entry.bound.operation === "workflow");
+      if (i < 0) return;
+      first = waiting.splice(i, 1)[0];
+    } else {
+      first = takeForRead(waiting, start, limit, serviceWindow, physical);
+    }
+    const group = selectGroup(waiting, first, limit);
+    const isDirect = first.bound.operation !== "workflow";
     granting = true;
     // resumeWrite rechecks each original deadline on admission. A waiter
     // that expires before sending releases its reservation with no request.
@@ -289,12 +317,18 @@ export function receiptObserver(hosted, event) {
     const job = Promise.all(ready).then(items => {
       granting = false;
       peak = Math.max(peak, ++active);
+      if (isDirect) peakDirect = Math.max(peakDirect, ++direct);
       const io = transmit(items);
       const now = performance.now();
       due = now + pressure.spacing(now, waiting[0]?.started ?? now);
       pump();
       return io;
-    }).finally(() => { pending.delete(job); active--; pump(); });
+    }).finally(() => {
+      pending.delete(job);
+      active--;
+      if (isDirect) direct--;
+      pump();
+    });
     pending.add(job);
   }
   function reserve(signal, started, tenant, bound, assign) {
@@ -338,7 +372,7 @@ export function receiptObserver(hosted, event) {
   async function finish() {
     await Promise.all([...work]);
     await Promise.all([...pending]);
-    event({ kind: "receipt_lookups", outcomes, reads, peak, physical, batches, batchedKeys });
+    event({ kind: "receipt_lookups", outcomes, reads, peak, peakDirect, physical, batches, batchedKeys });
     // A checked absence is provisional. The final writer audit must still
     // reconcile every original intent, including every absent-at-check row.
     return !outcomes.unconfirmed && !outcomes.overflow && !active && !waiting.length;
