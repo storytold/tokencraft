@@ -978,7 +978,7 @@ impl Work {
                 Self::Lookup(lookup) => completion::recover(&pool, &runtime, &lookup).await,
                 Self::RecoverConnector(lookup) => completion::recover_fenced(&pool, &runtime, &lookup).await,
                 Self::RecoverChat(lookup) => {
-                    let result = recover_chat(&pool, &runtime, &lookup).await;
+                    let result = recover_chat(&pool, &writes, &runtime, &lookup).await;
                     runtime.stream_wakes.wake(&lookup.request_id);
                     result
                 }

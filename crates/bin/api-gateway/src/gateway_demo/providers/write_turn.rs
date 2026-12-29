@@ -6,8 +6,17 @@ use sqlx::{Connection, PgConnection, PgPool, Postgres, pool::PoolConnection};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 const PARALLEL: usize = 3;
+// Full-size request workers can share up to one third of their pool.
+// Smaller pools retain the original three-slot ceiling.
+fn write_slots(max_connections: u32) -> usize {
+    (max_connections as usize / 3).clamp(PARALLEL, 5)
+}
+
 const TURN_LIMIT: u8 = 4;
 const MAX_AGE: Duration = Duration::from_millis(120);
+// Park at most one clean connection between closely spaced writes. The
+// checkout remains inside the original parallelism, age and use bounds.
+const IDLE_GRACE: Duration = Duration::from_millis(8);
 const MAX_WAIT: Duration = Duration::from_millis(12);
 
 pub(super) struct Turn {
@@ -21,29 +30,80 @@ impl AsMut<PgConnection> for Turn {
     fn as_mut(&mut self) -> &mut PgConnection { &mut self.connection }
 }
 
+struct Standby {
+    turn: Turn,
+    deadline: Instant,
+    ticket: Arc<()>,
+}
+
 /// Owned by a single worker loop. The pool is fixed for the life of the loop.
-/// Slots only limit direct reuse. Unrelated claims and reads use the same
-/// ordinary pool and can never queue behind an idle checkout here.
+/// Park only when another connection is idle. Contending waiters always
+/// receive a handoff first. No provider call owns a parked checkout.
 pub(super) struct QueueWrites {
     pool: PgPool,
     slots: Arc<Semaphore>,
+    standby: Arc<Mutex<Option<Standby>>>,
     waiting: Mutex<VecDeque<oneshot::Sender<Turn>>>,
 }
 
 impl QueueWrites {
     pub(super) fn new(pool: PgPool) -> Self {
-        Self { pool, slots: Arc::new(Semaphore::new(PARALLEL)), waiting: Mutex::default() }
+        Self {
+            slots: Arc::new(Semaphore::new(write_slots(pool.options().get_max_connections()))),
+            pool,
+            waiting: Mutex::default(),
+            standby: Arc::default(),
+        }
     }
 
     fn register(&self) -> oneshot::Receiver<Turn> {
         let (send, receive) = oneshot::channel();
         let mut queue = self.waiting.lock().unwrap();
         queue.retain(|sender| !sender.is_closed());
-        queue.push_back(send);
+        // Pair with release holding the queue lock through park. A spare
+        // may have arrived between the fast path and registration.
+        if let Some(turn) = self.take_standby() {
+            let _ = send.send(turn);
+        } else {
+            queue.push_back(send);
+        }
         receive
     }
 
+    fn take_standby(&self) -> Option<Turn> {
+        let ready = self.standby.lock().unwrap().take()?;
+        (Instant::now() < ready.deadline && self.reusable(&ready.turn)).then_some(ready.turn)
+    }
+
+    fn park(&self, turn: Turn) {
+        if self.pool.num_idle() == 0 || self.pool.is_closed() {
+            return;
+        }
+        let deadline = (Instant::now() + IDLE_GRACE).min(turn.started + MAX_AGE);
+        let ticket = Arc::new(());
+        {
+            let mut slot = self.standby.lock().unwrap();
+            if slot.is_some() {
+                return;
+            }
+            *slot = Some(Standby { turn, deadline, ticket: Arc::clone(&ticket) });
+        }
+        // A stale timer must never dispose of a subsequent checkout. A weak
+        // reference lets worker shutdown release the connection immediately.
+        let slot = Arc::downgrade(&self.standby);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            if let Some(slot) = slot.upgrade() {
+                let expired = slot.lock().unwrap().take_if(|ready| Arc::ptr_eq(&ready.ticket, &ticket));
+                drop(expired);
+            }
+        });
+    }
+
     async fn checkout(&self) -> sqlx::Result<Option<Turn>> {
+        if let Some(turn) = self.take_standby() {
+            return Ok(Some(turn));
+        }
         let permit = match Arc::clone(&self.slots).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) if self.pool.num_idle() != 0 => {
@@ -89,7 +149,12 @@ impl QueueWrites {
         loop {
             // No await and no I/O under this lock. A canceled receiver may
             // race our send. Try the next live waiter or return to SQLx.
-            let Some(sender) = self.waiting.lock().unwrap().pop_front() else { return };
+            let mut queue = self.waiting.lock().unwrap();
+            let Some(sender) = queue.pop_front() else {
+                self.park(turn);
+                return;
+            };
+            drop(queue);
             match sender.send(turn) {
                 Ok(()) => return,
                 Err(unused) => turn = unused,
@@ -227,6 +292,7 @@ mod tests {
         drop(checked_out);
         assert!(writes.write(backend).await.unwrap() > 0);
         assert!(writes.waiting.lock().unwrap().is_empty());
+        wait_for_return(&writes).await;
         assert_eq!(writes.slots.available_permits(), PARALLEL);
     }
 
@@ -255,6 +321,60 @@ mod tests {
         assert_eq!(same, pid);
         assert_ne!(new_id, id);
         drop(held);
+        assert_eq!(writes.slots.available_permits(), PARALLEL);
+    }
+
+    async fn wait_for_return(writes: &QueueWrites) {
+        let all = writes.slots.clone().acquire_many_owned(PARALLEL as u32);
+        let permits = tokio::time::timeout(Duration::from_secs(2), all).await.unwrap().unwrap();
+        drop(permits);
+    }
+
+    #[test]
+    fn full_size_worker_limits_handoffs_to_five_slots() {
+        assert_eq!(write_slots(10), 3);
+        assert_eq!(write_slots(12), 4);
+        assert_eq!(write_slots(15), 5);
+        assert_eq!(write_slots(60), 5);
+    }
+
+    #[tokio::test]
+    async fn standby_uses_fresh_transactions_and_expires_without_new_arrivals() {
+        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let mut first = writes.acquire().await.unwrap();
+        let mut spare = writes.pool.acquire().await.unwrap();
+        spare.return_to_pool().await;
+        let sql = "SELECT pg_backend_pid(), txid_current()";
+        let (pid, tx): (i32, i64) = sqlx::query_as(sql).fetch_one(first.as_mut()).await.unwrap();
+        first.started = Instant::now();
+        writes.release(first);
+        let mut next = writes.acquire().await.unwrap();
+        assert_eq!(next.uses, 1);
+        let (same, other): (i32, i64) = sqlx::query_as(sql).fetch_one(next.as_mut()).await.unwrap();
+        assert_eq!(pid, same);
+        assert_ne!(tx, other);
+        writes.release(next);
+        wait_for_return(&writes).await;
+        assert!(writes.standby.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn no_parking_without_headroom_and_no_reuse_past_deadline() {
+        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let mut turn = writes.acquire().await.unwrap();
+        let mut others = Vec::new();
+        for _ in 1..writes.pool.options().get_max_connections() {
+            others.push(writes.pool.acquire().await.unwrap());
+        }
+        turn.started = Instant::now();
+        writes.release(turn);
+        assert_eq!(writes.slots.available_permits(), PARALLEL);
+        let mut turn = writes.acquire().await.unwrap();
+        others.pop().unwrap().return_to_pool().await;
+        turn.started = Instant::now();
+        writes.release(turn);
+        writes.standby.lock().unwrap().as_mut().unwrap().deadline = Instant::now();
+        assert!(writes.take_standby().is_none());
         assert_eq!(writes.slots.available_permits(), PARALLEL);
     }
 }

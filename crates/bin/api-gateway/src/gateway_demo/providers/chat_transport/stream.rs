@@ -36,6 +36,7 @@ const DELTA_BATCH_WINDOW: Duration = Duration::from_millis(65);
 
 pub(in crate::gateway_demo::providers) struct StreamSink<'a> {
     pub pool: &'a db::PgPool,
+    pub writes: &'a super::super::QueueWrites,
     pub request: &'a str,
     pub trace_id: Option<&'a str>,
     pub lease: DateTime<Utc>,
@@ -199,8 +200,17 @@ async fn persist_deltas(
         let ordinal = first.ordinal;
         collect_deltas(first, &mut receiver, &mut batch).await;
         let payloads: Vec<_> = batch.iter().map(|delta| delta.payload.as_slice()).collect();
-        if !super::super::retry::store(sink.lease, || {
-            chat_streams::append_batch(sink.pool, sink.request, sink.lease, ordinal, &payloads, &batch[0].handle)
+        if !super::super::retry::store(sink.lease, || async {
+            // Keep the checkout local to a single completed statement. A false
+            // result can represent a rejected replay, so never hand it on.
+            let mut turn = sink.writes.acquire().await?;
+            let saved = chat_streams::append_batch(
+                turn.as_mut(), sink.request, sink.lease, ordinal, &payloads, &batch[0].handle,
+            ).await?;
+            if saved {
+                sink.writes.release(turn);
+            }
+            Ok(saved)
         }).await? {
             return Ok(false);
         }

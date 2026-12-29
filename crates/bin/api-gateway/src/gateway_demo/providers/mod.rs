@@ -988,7 +988,7 @@ async fn execute(
                     pool, id, run.lease, outcome, observation,
                 )).await;
             }
-            store_chat_completion(pool, runtime, id, run.lease, &completion).await
+            store_chat_completion(pool, writes, runtime, id, run.lease, &completion).await
         }
         SubmitOutcome::InvalidCompletion(completion, reason) => {
             // The provider completed and can report usage, so this must not trigger fallback.
@@ -1049,7 +1049,7 @@ async fn execute(
 }
 
 async fn store_chat_completion(
-    pool: &db::PgPool, runtime: &ProviderRuntime, id: &str, lease: chrono::DateTime<Utc>,
+    pool: &db::PgPool, writes: &QueueWrites, runtime: &ProviderRuntime, id: &str, lease: chrono::DateTime<Utc>,
     completion: &chat_transport::Completion,
 ) -> sqlx::Result<()> {
     let payload = runtime.payloads.seal_result(id, &completion.result);
@@ -1058,13 +1058,22 @@ async fn store_chat_completion(
         Err(ResultEncodingError::TooLarge) => RunOutcome::Uncertain("provider_response_too_large"),
         Err(ResultEncodingError::Unavailable) => RunOutcome::Uncertain("provider_result_unavailable"),
     };
-    retry::store(lease, || gateway_requests::finish_provider_run(
-        pool, id, lease, outcome, chat_observation(completion),
-    )).await
+    retry::store(lease, || async {
+        let observation = chat_observation(completion);
+        if matches!(outcome, RunOutcome::Completed { .. }) {
+            let handled = writes.write(async |conn| {
+                gateway_requests::try_finish_completed(conn, id, lease, outcome, observation).await
+            }).await?;
+            if handled {
+                return Ok(());
+            }
+        }
+        gateway_requests::finish_provider_run_transaction(pool, id, lease, outcome, observation).await
+    }).await
 }
 
 async fn recover_chat(
-    pool: &db::PgPool, runtime: &ProviderRuntime, lookup: &gateway_requests::chat_recovery::Lookup,
+    pool: &db::PgPool, writes: &QueueWrites, runtime: &ProviderRuntime, lookup: &gateway_requests::chat_recovery::Lookup,
 ) -> sqlx::Result<()> {
     let id = &lookup.request_id;
     let Some(binding) = runtime.local_chat.values().find(|entry| entry.digest == lookup.binding_digest)
@@ -1075,10 +1084,10 @@ async fn recover_chat(
         return gateway_requests::finish_provider_run(pool, id, lookup.lease,
             RunOutcome::Uncertain("provider_receipt_context_unavailable"), Default::default()).await;
     };
-    let sink = StreamSink { pool, request: id, trace_id: None, lease: lookup.lease, payloads: &runtime.payloads };
+    let sink = StreamSink { pool, writes, request: id, trace_id: None, lease: lookup.lease, payloads: &runtime.payloads };
     match binding.client.replay_stream(lookup, &parameters, sink).await? {
         Some(SubmitOutcome::Completed(completion)) =>
-            store_chat_completion(pool, runtime, id, lookup.lease, &completion).await,
+            store_chat_completion(pool, writes, runtime, id, lookup.lease, &completion).await,
         Some(SubmitOutcome::InvalidCompletion(completion, reason)) =>
             retry::store(lookup.lease, || gateway_requests::finish_provider_run(
                 pool, id, lookup.lease, RunOutcome::InvalidCompletion(reason), chat_observation(&completion),
@@ -1258,6 +1267,7 @@ async fn submit_chat(
                 input,
                 StreamSink {
                     pool,
+                    writes,
                     request: &run.request_id,
                     trace_id: run.trace_id.as_deref(),
                     lease: run.lease,

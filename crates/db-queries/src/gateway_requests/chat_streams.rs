@@ -87,8 +87,8 @@ struct StreamRow {
 
 /// Append consecutive deltas under the current lease. A retry must carry
 /// exactly the same ciphertext for any ordinals that were already committed.
-pub async fn append_batch(
-    pool: &PgPool,
+pub async fn append_batch<'e>(
+    exec: impl PgExecutor<'e>,
     request: &str,
     lease: DateTime<Utc>,
     first_ordinal: i16,
@@ -124,7 +124,7 @@ pub async fn append_batch(
          )
          SELECT EXISTS (SELECT 1 FROM saved) AS "saved!""#,
         request, lease, first_ordinal, payloads as &[&[u8]], upstream_handle,
-    ).fetch_one(pool).await;
+    ).fetch_one(exec).await;
     match saved {
         Err(error) if error.as_database_error()
             .and_then(|error| error.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
