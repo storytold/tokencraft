@@ -80,7 +80,12 @@ export async function resumeWrite(bound, send, {
     if ((!interrupted && !unavailable) || attempt + 1 === attempts) break;
     const hint = res.retryAfterMs ?? 0;
     if (!Number.isSafeInteger(hint) || hint < 0) break;
-    const delay = Math.max(hint, Math.min(6000, 500 * 2 ** attempt)) + Math.floor(random() * 250);
+    // During promotion, fast transport errors can exhaust all five workflow
+    // reads before the writer returns. Save the last GET for the final six
+    // seconds, including queueing and jitter. No permit is held while asleep.
+    const lastWorkflowRead = bound.operation === "workflow" && attempt === 4 && attempts === 6;
+    const hold = lastWorkflowRead ? Math.floor(end - now()) - 6000 : 0;
+    const delay = Math.max(hint, hold, Math.min(6000, 500 * 2 ** attempt)) + Math.floor(random() * 250);
     if (delay >= end - now()) break;
     await wait(delay, undefined, {signal});
   }

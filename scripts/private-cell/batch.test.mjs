@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { setTimeout as pause } from "node:timers/promises";
 import test from "node:test";
-import { lookupResult } from "./resume.mjs";
+import { lookupResult, bindSubmission, resumeWrite } from "./resume.mjs";
 
 const file = readFileSync(new URL("./hosted-receipts.mjs",import.meta.url),"utf8");
 const body = file.slice(file.indexOf("const batchHeader"),file.indexOf("function readReceipt("))
@@ -259,4 +259,58 @@ test("a backlog borrows three workflow slots without displacing direct groups", 
     for (const c of controllers) c.abort();
     await Promise.all(tasks);
   }
+});
+
+async function delayedWorkflow({maxMs, attempts, lastHint, readyAt = 22000, jitter = 0} = {}) {
+  const bound = bindSubmission({
+    target: "/v1/projects/" + project + "/workflow-endpoints/wf_" + "b".repeat(26) + "/runs",
+    token: "fixture", intent: "fixture-workflow", body: {}
+  }, "workflow");
+  let clock = 0, held = 0;
+  const calls = [];
+  const result = await resumeWrite(bound, async request => {
+    if (!calls.length) {
+      assert.equal(request, bound);
+    } else {
+      assert.equal(held, 1);
+      assert.equal(request.method, "GET");
+      assert.equal(request.target, bound.target + "/receipt");
+      assert.equal(request.headers["Idempotency-Key"], "fixture-workflow");
+      assert.equal(request.payload, undefined);
+    }
+    calls.push(clock);
+    if (clock >= readyAt) return {status: 200, verified: true, code: "ok", receipt: "wfr_" + "a".repeat(26)};
+    if (calls.length >= 2 && calls.length <= 4) return {status: 0, code: "transport_error"};
+    return {status: 503, code: "service_unavailable", retryAfterMs: calls.length === 5 ? lastHint : 2000};
+  }, {
+    maxMs, attempts, now: () => clock, random: () => jitter,
+    wait: async delay => { assert.equal(held, 0); clock += delay; },
+    reserve: async () => { held++; return () => { held--; }; }
+  });
+  assert.equal(held, 0);
+  return {state: result.state, calls};
+}
+
+test("reserve the last workflow lookup for writer recovery without an additional request", async () => {
+  const r = await delayedWorkflow();
+  assert.deepEqual(r, {state: "confirmed", calls: [0, 2000, 3000, 5000, 9000, 24000]});
+  const late = await delayedWorkflow({jitter: 0.99});
+  assert.equal(late.calls.at(-1), 24247);
+  assert.equal(late.state, "confirmed");
+  assert.equal((await delayedWorkflow({readyAt: 4000})).calls.at(-1), 5000);
+});
+
+test("late workflow lookup respects server hints, shorter budgets and exhaustion", async () => {
+  const later = await delayedWorkflow({lastHint: 18000});
+  assert.equal(later.calls.at(-1), 27000);
+  const blocked = await delayedWorkflow({lastHint: 21000});
+  assert.equal(blocked.state, "unconfirmed");
+  assert.equal(blocked.calls.length, 5);
+  const short = await delayedWorkflow({maxMs: 14000});
+  assert.equal(short.state, "unconfirmed");
+  assert.equal(short.calls.length, 5);
+  const capped = await delayedWorkflow({attempts: 4});
+  assert.equal(capped.state, "unconfirmed");
+  assert.equal(capped.calls.length, 4);
+  assert.equal((await delayedWorkflow({readyAt: Infinity})).state, "unconfirmed");
 });
