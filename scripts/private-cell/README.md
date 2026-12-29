@@ -1,0 +1,53 @@
+# Private cell qualification
+
+These tools serve disposable, synthetic cells. Keep the fixture, private receipt endpoint and provider journal out of public deployments. Each cell has one writer in Ohio and eight synthetic tenant scopes. A standby is a failover target. All authoritative receipt checks use the writer.
+
+```mermaid
+flowchart LR
+  L[Eight synthetic tenants] --> E[Private Worker]
+  E -->|one dispatch per submission| A[4 API replicas]
+  A -->|admit and persist| P[(PostgreSQL writer)]
+  P -. replication .-> S[(HA standby)]
+  R[4 request workers] -->|claim and settle| P
+  W[4 workflow workers] -->|claim parent and admit children| P
+  R --> F[Synthetic providers]
+  F --> J[Independent job journal]
+  P -->|wake or reconcile| W
+  L -->|ambiguous write| O[Receipt observer]
+  O -->|authenticated GET only| E
+  P --> X[Final intent audit]
+  J --> X
+  L -->|client ledger| X
+```
+
+## Build and test
+
+Run from the repository root with the project Node and Python toolchains.
+
+```sh
+node --experimental-vm-modules --test deploy/cloudflare/*.test.mjs scripts/private-cell/batch.test.mjs
+node scripts/private-cell/recovery-stress.mjs
+```
+
+The stress script intercepts HTTPS inside its own process. It schedules 776 synthetic intents, injects an outage and slow batch responses, and checks each returned receipt hash or explicit absence. It fails on an unresolved outcome. It uses wall-clock deadlines, so capture the host load when comparing runs.
+
+To stage a clean source tree and build the private image locally, choose a new directory outside the checkout. Run these commands from a shell with Docker and Linux amd64 support.
+
+```sh
+set -eu
+parent=$(mktemp -d)
+revision=$(python3 scripts/private-cell/stage.py "$parent/context")
+docker build --platform linux/amd64 --target scale-cell \
+  --build-arg "SOURCE_REVISION=$revision" -t "tokencraft-private:$revision" "$parent/context"
+```
+
+The staging command uses committed Git blobs. It prints the revision to bind to the image. Its optional `--revision` accepts a specific commit. Remove the temporary context and unneeded test image when the run finishes. The separate private replica selector imports the shared gateway runtime. Keep the normal deployment path and its release gates unchanged.
+
+## Measurement and recovery rules
+
+- Start with 12 writer connections per API, 15 per request worker and 10 per workflow worker. Include up to eight read connections per API. This accounts for 180 connections per fleet and 360 during overlap. Confirm the writer budget before starting.
+- Workflow children take the policy barrier and live parent lease before a fresh SQL snapshot checks the scoped replay key with routing inputs. A hit follows the full receipt, authorization and intent checks. No grant, lease or submission credit is cached between children.
+- After an ambiguous response, issue only receipt GETs. Preserve the original 30-second window, five follow-ups at most, server retry delays and a minimum 25 ms gap between dispatches. Keep direct groups within one identity, transport, project and revision, with at most 16 distinct keys and 1,031 header bytes. Workflow checks remain individual.
+- Start with ten concurrent GETs. After three slow successful responses across multiple projects in two seconds, allow up to 13 total, including at most ten direct reads. A failure, fast response or stale sample closes the extra capacity to new work. In-flight reads keep their original deadlines. Flush partial groups with 13 seconds left to leave room for retry.
+- Count a checked absence separately from a confirmed receipt. Only the final writer, client ledger and provider journal reconciliation can rule out an outstanding commit. Report all unresolved checks and all failed offers, including overload refusals.
+- Measure completions inside the scheduled window, then report drain separately. A local standby promotion exercises reconnection and reconciliation. Production qualification also requires managed cross-zone failover during an hour at 250 or more successful mixed requests per second, with no lost receipts, duplicate jobs or uncertain outcomes.
