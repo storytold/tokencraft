@@ -344,6 +344,11 @@ pub(super) async fn preview(
         let availability = RouteAvailability::load(&mut *connection, AvailabilityInput {
             scope, catalog: &catalog, providers, quote: &admission.input, policies: &policies,
         }).await?;
+        if access.wallet_payer().is_some() {
+            return super::consumer_funding::wallet_quote(
+                connection, &catalog, providers, access, scope, &policies, &availability, admission.input,
+            ).await;
+        }
         let legacy_edit = matches!(admission.selection, QuoteSelection::ImageEdit { .. });
         let quote = requests::media_quote(
             &catalog, admission.input, scope, &policies, providers, &availability, legacy_edit,

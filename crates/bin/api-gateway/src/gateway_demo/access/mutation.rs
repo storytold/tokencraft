@@ -9,7 +9,7 @@ use crate::{authz::lock_account_role, error::{ApiError, ApiResult}, middleware::
 
 pub(super) enum Authority {
     AccountKey(ApiKeyId),
-    ProjectKey { key: GatewayProjectKeyId, principal: GatewayPrincipalId },
+    ProjectKey { key: GatewayProjectKeyId, principal: GatewayPrincipalId, wallet: Option<UserId> },
     Session { user: UserId, session: SessionId, version: i32, impersonating: bool },
     Delegated { user: UserId, grant: GatewayMcpGrantId, access_hash: String },
     Craft { user: UserId, subject: String, permission: Permission },
@@ -41,9 +41,10 @@ impl Access {
             Authority::Session { user, version, .. } => {
                 lock_user_version(tx, user, *version).await?;
             }
-            Authority::Delegated { user, .. } | Authority::Craft { user, .. } => {
+            Authority::ProjectKey { wallet: Some(user), .. }
+            | Authority::Delegated { user, .. } | Authority::Craft { user, .. } => {
                 if users::lock_session_version(tx, user).await?.is_none() {
-                    return Err(ApiError::Unauthorized("invalid MCP credential".into()));
+                    return Err(ApiError::Unauthorized("invalid linked credential".into()));
                 }
             }
             // An admitted workflow uses its parent run's authority.
@@ -151,7 +152,7 @@ impl Access {
                 }
                 key_network::require(&mut **tx, &self.account).await?;
             }
-            Authority::ProjectKey { key, principal } => {
+            Authority::ProjectKey { key, principal, .. } => {
                 if !gateway_projects::lock_credential(tx, self.scope(), key, principal, permission.as_str()).await? {
                     return Err(ApiError::Unauthorized("invalid project credential".into()));
                 }

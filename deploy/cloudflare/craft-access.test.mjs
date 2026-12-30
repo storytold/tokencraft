@@ -25,8 +25,25 @@ test("private transport denies other origins, unpinned requests, billing and arb
   for (const path of ["/v1/images/job", "/v1/usage?project_id=other","/v1/billing/craft-wallet","/mcp","/v1/key"]) {
     assert.equal(await craftRequest(env,req(path)),null);
   }
-  assert.equal(await craftRequest(env,new Request("https://example.org/v1/usage?group_by=day")),null);
+  assert.equal(await craftRequest(env,new Request("https://example.org/v1/usage?group_by=day",{headers:{"x-craft-user":user}})),null);
   assert.equal(await craftRequest(env,req("/v1/images",{"x-craft-project":project},{method:"POST"})),null);
   const status = await craftRequest(env,req("/v1/images/job",{"x-craft-project":project}));
   assert.ok(status.headers.get(proofHeader).includes("." + project + ".read."));
+});
+
+test("private generation requires a capped quote, pinned project and deliberate spend enablement", async () => {
+  const spending = { ...env, TOKENCRAFT_CRAFT_MCP_SPEND: "true" };
+  const post = (input, idempotency) => req("/v1/images", {
+    "x-craft-project": project, ...(idempotency && { "idempotency-key": idempotency }),
+  }, { method: "POST", body: JSON.stringify(input) });
+  const preview = { model: "consumer_image", prompt: "Test", max_total_usd_nanos: 25000000, dry_run: true };
+  assert.equal(await craftRequest(env, post(preview)), null);
+  assert.equal(await craftRequest(spending, post({ ...preview, max_total_usd_nanos: 0 })), null);
+  const quote = await craftRequest(spending, post(preview));
+  assert.match(quote.headers.get(proofHeader), /\.submit\./);
+  assert.equal(quote.headers.has("authorization"), false);
+  const submit = { ...preview, dry_run: false, quote_id: "signed" };
+  assert.equal(await craftRequest(spending, post(submit)), null);
+  const replay = crypto.randomUUID();
+  assert.equal((await craftRequest(spending, post(submit, replay))).headers.get("idempotency-key"), replay);
 });

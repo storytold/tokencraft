@@ -105,6 +105,9 @@ pub struct PrincipalInput {
     #[serde(default)]
     bootstrap_default: bool,
     budget: Option<InitialBudget>,
+    /// Give only this newly issued key permission to spend from the owner's Wallet.
+    #[serde(default)]
+    craft_wallet: bool,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +128,7 @@ pub struct IssuedKey {
 }
 
 pub async fn create_principal(
+    axum::Extension(providers): axum::Extension<Option<std::sync::Arc<super::providers::ProviderRuntime>>>,
     State(state): State<AppState>,
     auth: AuthContext,
     Query(query): Query<OrganizationQuery>,
@@ -148,6 +152,19 @@ pub async fn create_principal(
         return Err(ApiError::BadRequest(
             "at least one permission is required".into(),
         ));
+    }
+    if input.craft_wallet {
+        if !providers.as_deref().is_some_and(|p| p.shared_wallet && p.managed_credits_enabled) {
+            return Err(ApiError::Forbidden("Craft Wallet spending is unavailable.".into()));
+        }
+        if auth.is_impersonation() || !project.is_default || input.budget.is_none()
+            || input.attach != Some(false) || input.bootstrap_default
+            || !scopes.iter().any(|v| v == Permission::SubmitRequests.as_str())
+        {
+            return Err(ApiError::BadRequest(
+                "Use a separate, budgeted personal key with requests:submit and attach=false.".into(),
+            ));
+        }
     }
     let principal = GatewayPrincipalId::generate();
     let mut tx = state.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
@@ -178,6 +195,14 @@ pub async fn create_principal(
     .await?;
     if let Some(budget) = input.budget {
         credential_budgets::configure_new(&mut tx, &account, &project.id, &issued.id, budget).await?;
+    }
+    if input.craft_wallet {
+        let denied = || ApiError::Forbidden("A linked personal project and positive key budget are required.".into());
+        let owner = gateway_projects::personal_project(&mut *tx, None, Some(&project.id)).await?
+            .filter(|p| p.user == auth.user.id && p.account == account).ok_or_else(denied)?;
+        if !gateway_projects::authorize_wallet_key(&mut tx, &issued.id, &owner).await? {
+            return Err(denied());
+        }
     }
     audit(
         &mut tx,

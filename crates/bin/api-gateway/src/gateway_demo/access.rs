@@ -120,6 +120,14 @@ impl Access {
         matches!(self.authority, Authority::Session { .. })
     }
 
+    pub(super) fn wallet_payer(&self) -> Option<&UserId> {
+        match &self.authority {
+            Authority::Craft { user, permission: Permission::SubmitRequests, .. }
+            | Authority::ProjectKey { wallet: Some(user), .. } => Some(user),
+            _ => None,
+        }
+    }
+
     pub(super) fn can_fund_shared_wallet(&self) -> bool {
         matches!(self.authority, Authority::Session { impersonating: false, .. })
     }
@@ -307,7 +315,7 @@ pub async fn resolve(
                 actor_id: key.principal_id.as_str().to_owned(),
                 admitting_key_id: Some(key.key_id.as_str().to_owned()),
                 client_ref: key.client_ref,
-                authority: Authority::ProjectKey { key: key.key_id, principal: key.principal_id },
+                authority: Authority::ProjectKey { key: key.key_id, principal: key.principal_id, wallet: key.wallet_owner },
             })
         }
         GatewayCaller::Account(Caller::Session(auth)) => {

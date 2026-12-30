@@ -37,3 +37,38 @@ pub async fn personal_project<'e>(
     ).fetch_all(exec).await?;
     Ok(if rows.len() == 1 { rows.pop() } else { None })
 }
+
+/// Only the direct owner may authorize the newly issued credential. Another
+/// token for the same service principal does not inherit this grant.
+pub async fn authorize_wallet_key(
+    conn: &mut sqlx::PgConnection,
+    id: &ids::GatewayProjectKeyId,
+    owner: &PersonalProject,
+) -> sqlx::Result<bool> {
+    let result = sqlx::query!(
+        r#"INSERT INTO gateway_wallet_key_grants(key_id, user_id, linked_subject)
+           SELECT id, $2, $3 FROM gateway_project_keys
+           WHERE id = $1 AND project_id = $4 AND account_id = $5
+             AND budget_limit_usd_nanos > 0 AND revoked_at IS NULL AND expires_at > now()"#,
+        id.as_str(), owner.user.as_str(), owner.subject, owner.project.as_str(), owner.account.as_str()
+    ).execute(conn).await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// A lost link or a cleared budget suspends further spending.
+pub async fn wallet_key_current(
+    conn: &mut sqlx::PgConnection,
+    id: &ids::GatewayProjectKeyId,
+    owner: &PersonalProject,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+           SELECT 1 FROM gateway_wallet_key_grants g
+           JOIN gateway_project_keys k ON k.id = g.key_id
+           WHERE g.key_id = $1 AND g.user_id = $2 AND g.linked_subject = $3
+             AND k.project_id = $4 AND k.account_id = $5 AND k.budget_limit_usd_nanos > 0
+             AND k.revoked_at IS NULL AND k.expires_at > clock_timestamp()
+        ) AS "current!""#,
+        id.as_str(), owner.user.as_str(), owner.subject, owner.project.as_str(), owner.account.as_str()
+    ).fetch_one(conn).await
+}
