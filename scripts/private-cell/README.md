@@ -77,3 +77,24 @@ replicas. A 12-connection API pool reserves two slots for cancellation and
 credential checks. Its admission lane leaves two more slots available, giving
 eight concurrent admissions per process. The workflow limit is six per
 10-connection pool. Reject a mismatch in either snapshot before sending load.
+
+## Checking writer latency after smoke
+
+Run the following after the authenticated smoke audit and readback, before the
+260 requests/s phase. Pass the private evidence directory and verified image
+revision. On failure, retain the audit and retire the trial under its existing
+deadline. The check never restarts a container or provisions a replacement.
+
+```sh
+python3 -B scripts/private-cell/smoke_latency.py "$trial" "$revision"
+```
+
+A Worker placement preference cannot guarantee that all 12 containers run
+near the writer. See [Cloudflare's placement rules](https://developers.cloudflare.com/containers/concepts/placement/).
+Require a continuous 15 seconds of fleet coverage in the 20-second smoke,
+three or more successful writer measurements per replica and zero probe
+failures. Check each replica independently. The 31 ms limit on mean query
+time comes from the previous Chicago and Detroit smoke maximum of 27.286 ms
+plus 10%, rounded up. This conservative screen can reject noisy measurements.
+A pass still requires a separate throughput test. Track checkout delay
+separately to distinguish pool pressure from slow queries.
