@@ -69,6 +69,16 @@ Round any duration overage up to a full billing unit. The calculation estimates
 costs. It cannot stop cloud resources. Use independent retirement deadlines and
 keep enough budget for teardown. Run `python3 -B -m unittest discover -s scripts/private-cell`.
 
+## Media claim sizes
+
+After a full batch, an independent connector submission with one to three slots
+can gather capacity for up to 24 ms before checking out a database connection.
+Four slots end the wait early. Reservations may grow up to eight while acquiring
+the connection and starting the transaction. The first selection freezes the
+limit. The hard cap for an initial claim remains twelve. Polls and chat keep
+their own budgets. A reused connection skips the wait, and a partial batch
+disables gathering on the next claim.
+
 ## Checking admission limits before traffic
 
 Use `startup_capacity.check_capacity(api, fleet)` on the parsed, authenticated

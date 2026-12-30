@@ -24,10 +24,14 @@ const MAX_CONCURRENT_CLAIMS: usize = 2;
 const REFILL_TARGET: usize = 4;
 // Increase only the opportunistic top-up after a full media submission.
 // The initial allocation and all hard limits remain unchanged.
-const MEDIA_REFILL_TARGET: usize = 6;
+const MEDIA_REFILL_TARGET: usize = 8;
+// Under sustained demand, let small reservations grow before taking a connection.
+// A full claim is the only demand signal. Never wait to reach the refill ceiling.
+const MEDIA_GATHER_TARGET: usize = 4;
 // One scheduling window, measured from reservation, never from checkout.
-const MEDIA_GATHER: Duration = Duration::from_millis(8);
-const _: () = assert!(MEDIA_REFILL_TARGET <= MAX_CONNECTOR_SUBMISSION_CLAIM
+const MEDIA_GATHER: Duration = Duration::from_millis(24);
+const _: () = assert!(MEDIA_GATHER_TARGET <= MEDIA_REFILL_TARGET
+    && MEDIA_REFILL_TARGET <= MAX_CONNECTOR_SUBMISSION_CLAIM
     && REFILL_TARGET <= MAX_CHAT_SUBMISSION_CLAIM && REFILL_TARGET <= MAX_PROVIDER_POLL_CLAIM);
 const INDEPENDENT_CLAIM_CAPACITY: usize =
     MAX_CHAT_SUBMISSION_CLAIM + MAX_CONNECTOR_SUBMISSION_CLAIM + MAX_PROVIDER_POLL_CLAIM;
@@ -365,7 +369,7 @@ struct ClaimCandidates {
 }
 
 impl ClaimCandidates {
-    // Only used by the independent submit lane. A pending one-slot claim
+    // Only used by the independent submit lane. A pending small claim
     // keeps its reservation, but never a connection, while gathering.
     fn prepare_media(&mut self, full: bool, fresh_checkout: bool) {
         if self.limit == 0 {
@@ -374,7 +378,7 @@ impl ClaimCandidates {
         self.selected = Some(Arc::new(OnceLock::new()));
         if full {
             self.enable_refill(ClaimGroup::Connector);
-            if fresh_checkout && self.limit == 1 {
+            if fresh_checkout && self.limit < MEDIA_GATHER_TARGET {
                 self.gather = Some((Instant::now() + MEDIA_GATHER, Arc::new(tokio::sync::Notify::new())));
             }
         }
@@ -382,7 +386,7 @@ impl ClaimCandidates {
 
     async fn gather_media(&self, readiness: &Readiness) {
         if let Some((deadline, wake)) = &self.gather {
-            if self.current_limit() == 1 && Instant::now() < *deadline {
+            if self.current_limit() < MEDIA_GATHER_TARGET && Instant::now() < *deadline {
                 tokio::select! {
                     _ = readiness.shutdown_started() => {},
                     _ = wake.notified() => {},
@@ -590,8 +594,10 @@ impl<'a> WorkerSlots<'a> {
                 *count = next;
             }
             // Publish all task, connector and origin budgets before waking.
-            if let Some(wake) = reservation.gathered.take() {
-                wake.notify_one();
+            if next >= MEDIA_GATHER_TARGET {
+                if let Some(wake) = reservation.gathered.take() {
+                    wake.notify_one();
+                }
             }
         }
     }
@@ -1005,13 +1011,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn media_gather_is_only_for_a_fresh_singleton_after_a_full_batch() {
+    fn media_gather_is_only_for_a_small_fresh_reservations_after_a_full_batch() {
         for limit in 0..=MAX_CONNECTOR_SUBMISSION_CLAIM {
             for full in [false, true] {
                 for fresh in [false, true] {
                     let mut c = ClaimCandidates { limit, ..Default::default() };
                     c.prepare_media(full, fresh);
-                    assert_eq!(c.gather.is_some(), limit == 1 && full && fresh);
+                    assert_eq!(c.gather.is_some(), (1..MEDIA_GATHER_TARGET).contains(&limit) && full && fresh);
                     assert_eq!(c.selected.is_some(), limit > 0);
                     assert_eq!(c.refill.is_some(), full && (1..MEDIA_REFILL_TARGET).contains(&limit));
                 }
@@ -1055,6 +1061,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_refills_keep_the_original_deadline_and_leave_a_peer_slot() {
+        use crate::gateway_demo::process::{ProcessRole, WorkerLanes};
+        let ready = Readiness::new(ProcessRole::Worker, WorkerLanes::Requests, true, None, "postgresql");
+        let mut slots = WorkerSlots::new([("media", "origin".into())].into_iter(), true, 32);
+        let mut tasks = JoinSet::new();
+        let i = Lane::Submit as usize;
+        let group = ClaimGroup::Connector;
+        let mut eligible = std::array::from_fn(|_| ClaimCandidates::default());
+        eligible[i] = slots.eligible(&["media".into()], true, 2);
+        eligible[i].prepare_media(true, true);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        eligible[i].gather.as_mut().unwrap().0 = deadline;
+        let id = tasks.spawn(std::future::pending::<()>()).id();
+        slots.pending[group as usize] = Some(PendingClaim {
+            id, reservation: slots.reservation(&eligible), started: Instant::now(),
+        });
+        let mut wait = Box::pin(eligible[i].gather_media(&ready));
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut wait).await.is_err());
+        slots.refill_pending(group, 4, false);
+        assert_eq!(eligible[i].current_limit(), 3);
+        assert_eq!(slots.free_tasks(4), 1);
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut wait).await.is_err());
+        slots.refill_pending(group, 5, false);
+        tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap();
+        assert_eq!(eligible[i].gather.as_ref().unwrap().0, deadline);
+        assert_eq!(eligible[i].freeze_limit(), 4);
+        slots.refill_pending(group, 32, false);
+        assert_eq!(slots.release_claim(id).1.reservation.tasks, 4);
+    }
+
+    #[tokio::test]
     async fn media_gather_respects_absolute_deadline_and_shutdown() {
         use crate::gateway_demo::process::{ProcessRole, WorkerLanes};
         let ready = Readiness::new(ProcessRole::Worker, WorkerLanes::Requests, true, None, "postgresql");
@@ -1070,7 +1107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_singleton_batches_six_in_one_committed_transaction_before_checkout() {
+    async fn pending_singleton_batches_eight_in_one_committed_transaction_before_checkout() {
         use crate::gateway_demo::process::{ProcessRole, WorkerLanes};
         use gateway_requests::{NewProviderRun, create_provider_run};
         use ids::{AccountId, GatewayProjectId, GatewayRequestId};
@@ -1087,7 +1124,7 @@ mod tests {
             .bind(account.as_str()).execute(&mut *tx).await.unwrap();
         sqlx::query("INSERT INTO gateway_projects (id, account_id, name) VALUES ($1, $2, 'batch')")
             .bind(project.as_str()).bind(account.as_str()).execute(&mut *tx).await.unwrap();
-        for _ in 0..12 {
+        for _ in 0..16 {
             let request = GatewayRequestId::generate();
             sqlx::query(
                 "INSERT INTO gateway_requests (id, account_id, project_id, actor_id, idempotency_digest,
@@ -1137,7 +1174,7 @@ mod tests {
         drop(turn);
         let selected = SubmitBindings { local_chat: &[], connectors: &bindings, connector_recovery: &bindings };
         let rest = gateway_requests::claim_provider_runs(&pool, selected, 8, || true).await.unwrap();
-        assert_eq!(rest.len() + work.len(), 12);
+        assert_eq!(rest.len() + work.len(), 16);
         assert!(gateway_requests::claim_provider_runs(&pool, selected, 8, || true).await.unwrap().is_empty());
         pool.close().await;
     }
@@ -1278,8 +1315,8 @@ mod tests {
     }
 
     #[test]
-    fn only_media_submissions_can_top_up_to_six() {
-        for (group, limit) in [(ClaimGroup::Chat, 4), (ClaimGroup::Followup, 4), (ClaimGroup::Connector, 6)] {
+    fn only_media_submissions_can_top_up_to_eight() {
+        for (group, limit) in [(ClaimGroup::Chat, 4), (ClaimGroup::Followup, 4), (ClaimGroup::Connector, 8)] {
             for n in 0..=12 {
                 let mut candidate = ClaimCandidates { limit: n, ..Default::default() };
                 candidate.enable_refill(group);
@@ -1313,10 +1350,10 @@ mod tests {
         cursor.mark_claimed(Lane::Submit, 1, 1, Instant::now());
         cursor.mark_empty(Lane::Submit, Instant::now());
         assert!(!cursor.full_submit);
-        for limit in [0, 1, 2, 3, 4, 5, 6, MAX_CONNECTOR_SUBMISSION_CLAIM] {
+        for limit in 0..=MAX_CONNECTOR_SUBMISSION_CLAIM {
             let mut candidates = ClaimCandidates { limit, ..Default::default() };
             candidates.enable_refill(ClaimGroup::Connector);
-            assert_eq!(candidates.refill.is_some(), (1..6).contains(&limit));
+            assert_eq!(candidates.refill.is_some(), (1..8).contains(&limit));
             assert_eq!(candidates.freeze_limit(), limit);
         }
     }
@@ -1475,7 +1512,7 @@ mod tests {
             .bind(account.as_str()).execute(&mut *tx).await.unwrap();
         sqlx::query("INSERT INTO gateway_projects (id, account_id, name) VALUES ($1, $2, 'batch')")
             .bind(project.as_str()).bind(account.as_str()).execute(&mut *tx).await.unwrap();
-        for _ in 0..12 {
+        for _ in 0..16 {
             let request = GatewayRequestId::generate();
             sqlx::query(
                 "INSERT INTO gateway_requests (id, account_id, project_id, actor_id, idempotency_digest,
@@ -1518,11 +1555,11 @@ mod tests {
             }
             drop(held);
             let work = tokio::time::timeout(Duration::from_secs(5), claim).await.unwrap().unwrap();
-            assert_eq!(slots.release_claim(id).1.reservation.tasks, 6);
-            assert_eq!(work.len(), if stopping { 0 } else { 6 });
+            assert_eq!(slots.release_claim(id).1.reservation.tasks, MEDIA_REFILL_TARGET);
+            assert_eq!(work.len(), if stopping { 0 } else { MEDIA_REFILL_TARGET });
         }
         let selected = SubmitBindings { local_chat: &[], connectors: &bindings, connector_recovery: &bindings };
-        assert_eq!(gateway_requests::claim_provider_runs(&pool, selected, 8, || true).await.unwrap().len(), 6);
+        assert_eq!(gateway_requests::claim_provider_runs(&pool, selected, 8, || true).await.unwrap().len(), 8);
         assert!(gateway_requests::claim_provider_runs(&pool, selected, 8, || true).await.unwrap().is_empty());
         pool.close().await;
     }
