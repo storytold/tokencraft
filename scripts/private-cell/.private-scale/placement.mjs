@@ -6,5 +6,5 @@ export function ohioWriterPlacement(host) {
       host.split(".").some((part) => part.length > 63 || part.startsWith("-") || part.endsWith("-"))) {
     throw new Error("Expected the Ohio trial writer hostname");
   }
-  return { region: "aws:us-east-2" };
+  return { host: host + ":5432" };
 }

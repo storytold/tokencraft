@@ -6,8 +6,8 @@ import { gatewayReplicaPool, replicaProbePath } from "./gateway-replicas.mjs";
 test("placement accepts only the direct Ohio writer DNS name", () => {
   for (const suffix of ["psdb.cloud", "db.planetscale.com"]) {
     const host = "aws-us-east-2-sample." + suffix;
-    assert.deepEqual(ohioWriterPlacement(host), { region: "aws:us-east-2" });
-    for (const bad of [host + ".example", host + ":443", host + "/path", "user@" + host,
+    assert.deepEqual(ohioWriterPlacement(host), { host: host + ":5432" });
+    for (const bad of [host + ".example", host + ":443", host + ":5432", host.replace("sample.", "sample."+ "a".repeat(64) + "."), host + "/path", "user@" + host,
                        "https://" + host, host.replace("east-2", "east-1"), undefined, host + "\n"]) {
       assert.throws(() => ohioWriterPlacement(bad), /Ohio/);
     }

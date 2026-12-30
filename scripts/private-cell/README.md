@@ -113,8 +113,11 @@ still have to finish each job. This model cannot certify throughput.
 The private assembler in `.private-scale/assemble-scale-cell.mjs` accepts
 `--writer` with the validated hostname from the disposable Ohio runtime role.
 Pass the host alone. After validating the writer, the assembler sets the
-[Worker region hint](https://developers.cloudflare.com/workers/configuration/placement/)
-to `aws:us-east-2`. Keep credentials in Worker secrets. The private Worker preserves
+[Worker TCP placement hint](https://developers.cloudflare.com/workers/configuration/placement/)
+to that host on port 5432. A static Ohio region hint placed all four request
+workers in Dallas–Fort Worth in trial 301. Check the individual writer
+latencies in the smoke test even when every replica reports ready.
+Keep credentials in Worker secrets. The private Worker preserves
 the Eastern North America location hint for first use of each gateway object.
 [Container placement](https://developers.cloudflare.com/containers/concepts/placement/)
 can differ from the object or Worker. Check live measurements before ramping.

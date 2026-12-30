@@ -57,7 +57,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
     assert.equal(config.name, profile.branch);
     assert.equal(config.vars.TOKENCRAFT_CELL_WORKFLOW_REPLICAS, "4");
     assert.equal(config.vpc_services, undefined);
-    assert.deepEqual(config.placement, { region: "aws:us-east-2" });
+    assert.deepEqual(config.placement, { host: "aws-us-east-2-fixture.psdb.cloud:5432" });
     assert.deepEqual(config.services, [{ binding: "SELF", service: config.name }]);
     assert.equal(config.routes, undefined);
     assert.equal(config.preview_urls, false);
@@ -380,7 +380,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
       image_context_generated: true,
       wrangler_dry_run: dryRunPassed,
       private_metrics: { distinct_access: true, default_api_only: true, allowlisted: true, complete_apis: 4,
-        topology: 12, self_warm: true, placement: config.placement.region,
+        topology: 12, self_warm: true, placement: config.placement.host,
         invalid_samples_excluded: ["missing", "unready", "error", "duplicate", "redirect", "badCounter", "badGauge", "badCommit"] },
       production_worker_reused_byte_for_byte: true,
       replicas_started: { api: 4, requests: 4, workflows: 4 },
