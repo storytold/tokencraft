@@ -234,3 +234,30 @@ new selector. Other paths use the existing statement. With traffic stopped,
 Keep this experiment outside the production migration chain and deployment
 bundle. A release still needs a versioned migration, online index rollout,
 mixed-version verification and sustained recovery testing.
+
+## Testing media selection under contention
+
+Run the media replay alongside the chat checks above.
+
+```sh
+python3 -B scripts/private-cell/chat-replay/media_replay.py "$(pg_config --bindir)"
+```
+
+The private controller can use `media.combined()` in place of the chat-only
+transaction. The same idle branch checks apply. Both functions and the chat
+index change atomically. Use `media.combined(revert=True)` to reverse them
+on the idle branch. No production migration is included.
+
+For connector-only batches of 1 through 12, the ordered pending scan and its
+limit share one query level. Eligibility uses the pending row directly. The
+initial depth is half the requested size rounded up. Any omitted eligible
+job ranks in a later project round. A short result with a potentially
+truncated project retries at the original depth before widening further.
+The locked recheck still skips busy request and provider rows. Cooldown
+locks, offer holds, the general fallback and lease writes stay in place.
+
+The replay compares the ordered IDs with migration 247, checks that peer
+transactions can lock every unclaimed pending row, and times the full
+claim with zero to three competing workers. Compare execution times and
+buffer hits within a single run. Hosted measurements also include network
+and commit costs.

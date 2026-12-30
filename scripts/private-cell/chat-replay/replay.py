@@ -118,11 +118,12 @@ def measure(sql, query, size):
             "median_buffer_hits": statistics.median(v["Plan"]["Shared Hit Blocks"] for v in samples[3:])}
 
 
-def validate(sql, hold, queries):
+def validate(sql, hold, queries, adapter="openai_compatible_chat"):
     checks = 0
 
     def compare(size, count, change="", bindings=BINDINGS, excluded=()):
         nonlocal checks
+        change = change.replace("openai_compatible_chat", adapter)
         results = [sql(prepare(query) + "BEGIN;" + change +
                        f"EXECUTE pick('{{}}',{bindings},{size});ROLLBACK;").splitlines() for query in queries]
         assert results[0] == results[1], (size, change, results)
@@ -140,7 +141,7 @@ def validate(sql, hold, queries):
         compare(size, size, "UPDATE gateway_provider_runs SET request_payload=NULL WHERE request_id IN "
                 "(SELECT id FROM gateway_requests WHERE sid<=16);")
         compare(size, min(2, size), "UPDATE gateway_requests SET failed_at=now() "
-                "WHERE adapter='openai_compatible_chat' AND sid>2;")
+                "WHERE adapter='openai_compatible_chat' AND dispatched_at IS NULL AND sid>2;")
         compare(size, size, "UPDATE gateway_requests SET canceled_at=now() WHERE sid<=8;")
         compare(size, size, "UPDATE gateway_requests SET created_at=now()-interval '16 minutes' WHERE sid<=8;")
         compare(size, size, """UPDATE gateway_provider_runs SET
@@ -150,7 +151,7 @@ def validate(sql, hold, queries):
                 now()+interval '1 hour' FROM gateway_requests WHERE sid<=8;""")
         for age in ("-16 minutes", "1 minute"):
             compare(size, 0, f"UPDATE gateway_requests SET dispatch_after=now()+interval '{age}' "
-                    "WHERE adapter='openai_compatible_chat';")
+                    "WHERE adapter='openai_compatible_chat' AND dispatched_at IS NULL;")
         for state in ("true, '{}'::text[]", "false, ARRAY['test']"):
             compare(size, 0, "INSERT INTO gateway_dispatch_controls "
                     f"SELECT DISTINCT account_id,{state} FROM gateway_requests WHERE sid<=8;")

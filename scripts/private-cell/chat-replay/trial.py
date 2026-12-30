@@ -29,10 +29,14 @@ def definitions():
 
 
 def transaction(*, revert=False):
-    original, optimized = definitions()
-    before, after = (optimized, original) if revert else (original, optimized)
     index = (f"DROP INDEX public.{TRIAL_INDEX};" if revert else
              INDEX.replace("chat_pending ON gateway_requests", f"{TRIAL_INDEX} ON public.gateway_requests"))
+    return guarded_change(SIGNATURE, definitions(), index, revert)
+
+
+def guarded_change(signature, sources, index, revert):
+    original, optimized = sources
+    before, after = (optimized, original) if revert else (original, optimized)
     # CREATE OR REPLACE must preserve the existing invoker policy, owner and ACL.
     return f"""BEGIN;
 SET LOCAL search_path = pg_catalog, public, pg_temp;
@@ -41,7 +45,7 @@ SET LOCAL statement_timeout = '30s';
 LOCK TABLE public.gateway_requests IN SHARE MODE NOWAIT;
 CREATE TEMP TABLE trial_before ON COMMIT DROP AS
   SELECT oid, proowner, proacl, proconfig, prosecdef, prosrc FROM pg_proc
-  WHERE oid = '{SIGNATURE}'::regprocedure;
+  WHERE oid = '{signature}'::regprocedure;
 DO $check$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_temp.trial_before WHERE NOT prosecdef AND
