@@ -26,11 +26,11 @@ const REFILL_TARGET: usize = 4;
 // The initial allocation and all hard limits remain unchanged.
 const MEDIA_REFILL_TARGET: usize = 8;
 // Under sustained demand, let small reservations grow before taking a connection.
-// A full claim is the only demand signal. Never wait to reach the refill ceiling.
-const MEDIA_GATHER_TARGET: usize = 4;
+// A full claim is the only demand signal. Never wait with a checked-out connection.
+const SUBMIT_GATHER_TARGET: usize = REFILL_TARGET;
 // One scheduling window, measured from reservation, never from checkout.
-const MEDIA_GATHER: Duration = Duration::from_millis(24);
-const _: () = assert!(MEDIA_GATHER_TARGET <= MEDIA_REFILL_TARGET
+const SUBMIT_GATHER: Duration = Duration::from_millis(24);
+const _: () = assert!(SUBMIT_GATHER_TARGET <= MEDIA_REFILL_TARGET
     && MEDIA_REFILL_TARGET <= MAX_CONNECTOR_SUBMISSION_CLAIM
     && REFILL_TARGET <= MAX_CHAT_SUBMISSION_CLAIM && REFILL_TARGET <= MAX_PROVIDER_POLL_CLAIM);
 const INDEPENDENT_CLAIM_CAPACITY: usize =
@@ -223,13 +223,11 @@ pub(super) async fn run(
             if independent_claims {
                 // Each of these cursors has exactly one eligible lane. Recovery
                 // always retains its independent one-job ceiling.
-                if matches!(group, ClaimGroup::Chat) && eligible[Lane::Chat as usize].limit > 0 {
-                    eligible[Lane::Chat as usize].selected = Some(Arc::new(OnceLock::new()));
-                }
                 match group {
                     ClaimGroup::Connector => eligible[Lane::Submit as usize]
-                        .prepare_media(cursor.full_submit, returned.is_none()),
-                    ClaimGroup::Chat if cursor.full_submit => eligible[Lane::Chat as usize].enable_refill(group),
+                        .prepare_submission(group, cursor.full_submit, returned.is_none()),
+                    ClaimGroup::Chat => eligible[Lane::Chat as usize]
+                        .prepare_submission(group, cursor.full_submit, true),
                     ClaimGroup::Followup if cursor.full_poll => eligible[Lane::Poll as usize].enable_refill(group),
                     _ => {}
                 }
@@ -369,24 +367,25 @@ struct ClaimCandidates {
 }
 
 impl ClaimCandidates {
-    // Only used by the independent submit lane. A pending small claim
+    // Independent chat and connector submissions share the same window. A small claim
     // keeps its reservation, but never a connection, while gathering.
-    fn prepare_media(&mut self, full: bool, fresh_checkout: bool) {
+    fn prepare_submission(&mut self, group: ClaimGroup, full: bool, fresh_checkout: bool) {
+        debug_assert!(matches!(group, ClaimGroup::Chat | ClaimGroup::Connector));
         if self.limit == 0 {
             return;
         }
         self.selected = Some(Arc::new(OnceLock::new()));
         if full {
-            self.enable_refill(ClaimGroup::Connector);
-            if fresh_checkout && self.limit < MEDIA_GATHER_TARGET {
-                self.gather = Some((Instant::now() + MEDIA_GATHER, Arc::new(tokio::sync::Notify::new())));
+            self.enable_refill(group);
+            if fresh_checkout && self.limit < SUBMIT_GATHER_TARGET {
+                self.gather = Some((Instant::now() + SUBMIT_GATHER, Arc::new(tokio::sync::Notify::new())));
             }
         }
     }
 
-    async fn gather_media(&self, readiness: &Readiness) {
+    async fn gather_submission(&self, readiness: &Readiness) {
         if let Some((deadline, wake)) = &self.gather {
-            if self.current_limit() < MEDIA_GATHER_TARGET && Instant::now() < *deadline {
+            if self.current_limit() < SUBMIT_GATHER_TARGET && Instant::now() < *deadline {
                 tokio::select! {
                     _ = readiness.shutdown_started() => {},
                     _ = wake.notified() => {},
@@ -507,7 +506,7 @@ impl<'a> WorkerSlots<'a> {
         ClaimReservation {
             selected: eligible[Lane::Chat as usize].selected.clone()
                 .or_else(|| eligible[Lane::Submit as usize].selected.clone()),
-            gathered: eligible[Lane::Submit as usize].gather.as_ref().map(|(_, n)| Arc::clone(n)),
+            gathered: eligible.iter().find_map(|lane| lane.gather.as_ref().map(|(_, n)| Arc::clone(n))),
             returned: 0,
             refill: eligible.iter().find_map(|lane| lane.refill.clone()),
             tasks: eligible.iter().map(|lane| lane.limit).max().unwrap_or(0),
@@ -594,7 +593,7 @@ impl<'a> WorkerSlots<'a> {
                 *count = next;
             }
             // Publish all task, connector and origin budgets before waking.
-            if next >= MEDIA_GATHER_TARGET {
+            if next >= SUBMIT_GATHER_TARGET {
                 if let Some(wake) = reservation.gathered.take() {
                     wake.notify_one();
                 }
@@ -890,8 +889,10 @@ impl ClaimCursor {
                         Lane::Chat => SubmitBindings { local_chat: bindings, ..submit },
                         _ => SubmitBindings { connectors: bindings, ..submit },
                     };
+                    // Recovery has priority. Its empty probe can hand us a live
+                    // checkout, which must go straight to selection.
                     if candidates.gather.is_some() && turn.incoming.is_none() && chat_connection.is_none() {
-                        candidates.gather_media(readiness).await;
+                        candidates.gather_submission(readiness).await;
                         if !readiness.accepts_work() {
                             break;
                         }
@@ -1016,8 +1017,8 @@ mod tests {
             for full in [false, true] {
                 for fresh in [false, true] {
                     let mut c = ClaimCandidates { limit, ..Default::default() };
-                    c.prepare_media(full, fresh);
-                    assert_eq!(c.gather.is_some(), (1..MEDIA_GATHER_TARGET).contains(&limit) && full && fresh);
+                    c.prepare_submission(ClaimGroup::Connector, full, fresh);
+                    assert_eq!(c.gather.is_some(), (1..SUBMIT_GATHER_TARGET).contains(&limit) && full && fresh);
                     assert_eq!(c.selected.is_some(), limit > 0);
                     assert_eq!(c.refill.is_some(), full && (1..MEDIA_REFILL_TARGET).contains(&limit));
                 }
@@ -1036,7 +1037,7 @@ mod tests {
         for taken in 0..=MEDIA_REFILL_TARGET {
             let mut eligible = std::array::from_fn(|_| ClaimCandidates::default());
             eligible[i] = slots.eligible(&["media".into(), "alias".into(), "other".into()], true, 1);
-            eligible[i].prepare_media(true, true);
+            eligible[i].prepare_submission(ClaimGroup::Connector, true, true);
             let id = tasks.spawn(std::future::pending::<()>()).id();
             slots.pending[group as usize] = Some(PendingClaim {
                 id, reservation: slots.reservation(&eligible), started: Instant::now(),
@@ -1061,6 +1062,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_gathers_without_consuming_connector_capacity() {
+        use crate::gateway_demo::process::{ProcessRole, WorkerLanes};
+        let ready = Readiness::new(ProcessRole::Worker, WorkerLanes::Requests, true, None, "postgresql");
+        let mut slots = WorkerSlots::new([("chat", "a".into()), ("media", "b".into())].into_iter(), true, 32);
+        let mut tasks = JoinSet::new();
+        let group = ClaimGroup::Chat;
+        let i = Lane::Chat as usize;
+        for full in [false, true] {
+            for n in 0..=12 {
+                let mut c = ClaimCandidates { limit: n, ..Default::default() };
+                c.prepare_submission(group, full, true);
+                assert_eq!(c.selected.is_some(), n > 0);
+                assert_eq!(c.gather.is_some(), full && (1..4).contains(&n));
+            }
+        }
+        let mut eligible = std::array::from_fn(|_| ClaimCandidates::default());
+        eligible[i] = slots.eligible(&["chat".into()], false, 1);
+        eligible[i].prepare_submission(group, true, true);
+        eligible[i].gather.as_mut().unwrap().0 = Instant::now() + Duration::from_secs(60);
+        let id = tasks.spawn(std::future::pending::<()>()).id();
+        slots.pending[group as usize] = Some(PendingClaim {
+            id, reservation: slots.reservation(&eligible), started: Instant::now(),
+        });
+        let mut wait = Box::pin(eligible[i].gather_submission(&ready));
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut wait).await.is_err());
+        slots.refill_pending(group, 32, true);
+        tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap();
+        assert_eq!(eligible[i].freeze_limit(), 4);
+        assert_eq!(slots.free_connector_tasks(), 24);
+        assert_eq!(slots.release_claim(id).1.reservation.connectors, 0);
+        assert_eq!(slots.free_tasks(32), 32);
+    }
+
+    #[tokio::test]
     async fn partial_refills_keep_the_original_deadline_and_leave_a_peer_slot() {
         use crate::gateway_demo::process::{ProcessRole, WorkerLanes};
         let ready = Readiness::new(ProcessRole::Worker, WorkerLanes::Requests, true, None, "postgresql");
@@ -1070,14 +1105,14 @@ mod tests {
         let group = ClaimGroup::Connector;
         let mut eligible = std::array::from_fn(|_| ClaimCandidates::default());
         eligible[i] = slots.eligible(&["media".into()], true, 2);
-        eligible[i].prepare_media(true, true);
+        eligible[i].prepare_submission(ClaimGroup::Connector, true, true);
         let deadline = Instant::now() + Duration::from_secs(60);
         eligible[i].gather.as_mut().unwrap().0 = deadline;
         let id = tasks.spawn(std::future::pending::<()>()).id();
         slots.pending[group as usize] = Some(PendingClaim {
             id, reservation: slots.reservation(&eligible), started: Instant::now(),
         });
-        let mut wait = Box::pin(eligible[i].gather_media(&ready));
+        let mut wait = Box::pin(eligible[i].gather_submission(&ready));
         assert!(tokio::time::timeout(Duration::from_millis(5), &mut wait).await.is_err());
         slots.refill_pending(group, 4, false);
         assert_eq!(eligible[i].current_limit(), 3);
@@ -1096,13 +1131,13 @@ mod tests {
         use crate::gateway_demo::process::{ProcessRole, WorkerLanes};
         let ready = Readiness::new(ProcessRole::Worker, WorkerLanes::Requests, true, None, "postgresql");
         let mut c = ClaimCandidates { limit: 1, ..Default::default() };
-        c.prepare_media(true, true);
+        c.prepare_submission(ClaimGroup::Connector, true, true);
         let (deadline, _) = c.gather.as_ref().unwrap();
-        c.gather_media(&ready).await;
+        c.gather_submission(&ready).await;
         assert!(Instant::now() + Duration::from_millis(1) >= *deadline);
         c.gather.as_mut().unwrap().0 = Instant::now() + Duration::from_secs(60);
         ready.shutdown().begin();
-        tokio::time::timeout(Duration::from_secs(1), c.gather_media(&ready)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), c.gather_submission(&ready)).await.unwrap();
         assert_eq!(c.freeze_limit(), 1);
     }
 
@@ -1152,7 +1187,7 @@ mod tests {
         let group = ClaimGroup::Connector;
         let mut eligible = std::array::from_fn(|_| ClaimCandidates::default());
         eligible[i] = slots.eligible(&bindings, true, 1);
-        eligible[i].prepare_media(true, true);
+        eligible[i].prepare_submission(ClaimGroup::Connector, true, true);
         // A generous test deadline isolates wakeup from timer expiration.
         eligible[i].gather.as_mut().unwrap().0 = Instant::now() + Duration::from_secs(60);
         let id = tasks.spawn(std::future::pending::<()>()).id();
