@@ -10,15 +10,11 @@ export { ProviderJobState };
 
 // Only for fresh private cells. A jurisdiction changes object IDs. Keep
 // the same US namespace for first access, telemetry and API-driven refresh.
-// Let first access from the writer-targeted Worker guide placement. Drop
-// the generic regional hint only here, inside the US jurisdiction.
+// The eastern hint still applies within this boundary. It cannot pin Ohio.
 const scopedBindings = new WeakMap();
 function usGateways(env) {
   if (!scopedBindings.has(env)) {
-    const gateways = env.GATEWAY.jurisdiction("us");
-    scopedBindings.set(env, { ...env, GATEWAY: {
-      getByName(name) { return gateways.getByName(name); },
-    } });
+    scopedBindings.set(env, { ...env, GATEWAY: env.GATEWAY.jurisdiction("us") });
   }
   return scopedBindings.get(env);
 }

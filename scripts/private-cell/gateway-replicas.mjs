@@ -8,7 +8,7 @@ const readinessTtlMs = 1_000;
 // A completed all-negative sample can hide every recovered API. Check
 // sooner only while empty. Concurrent callers still share one sample.
 const emptyReadinessTtlMs = 250;
-const probeGraceMs = 8;
+const probeGraceMs = 24;
 
 function integer(value, name, minimum, maximum) {
   const number = Number(value);
@@ -139,11 +139,10 @@ class ReplicaPool {
     const { sample, api } = await this.readyMembers(ctx);
     const preferred = await usageReplica(request, api);
     if (!sample.ready.size) return undefined;
-    // Dispatch immediately to any idle, confirmed API. Only overlapping
-    // requests wait briefly for the other probes in this same sample.
-    if (!sample.complete && !api.some((name) => sample.ready.has(name) && !this.pending.get(name))) {
-      await sample.joined;
-    }
+    // One shared deadline per readiness sample, including the first
+    // dispatch. Otherwise a burst across cold isolates always selects
+    // whichever replica answers its probe first.
+    if (!sample.complete && api.length > 1) await sample.joined;
     const ready = api.filter((name) => sample.ready.has(name));
     // Track only this isolate's outstanding calls through response headers.
     // The original response (including a streaming body) passes through untouched.

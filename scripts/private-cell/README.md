@@ -268,12 +268,26 @@ and commit costs.
 
 Use a fresh Worker and gateway namespace for each trial. The private Worker
 selects the US jurisdiction for gateway Durable Objects, including API-driven
-worker refreshes. The private binding omits the general Eastern North America
-hint so first access from the Worker targeting the Ohio writer over TCP can
-guide initial placement. The jurisdiction excludes non-US gateway
+worker refreshes. The Eastern North America hint and the Ohio writer's TCP
+placement target remain in effect. The jurisdiction excludes non-US gateway
 containers. It cannot guarantee a particular state or latency. Keep the
 per-replica writer screen before sustained load.
 
 Jurisdiction changes the IDs for a given name. Do not apply this to a running
 cell or use it as an in-place migration. This trial leaves production bindings
 and the provider journal unchanged.
+
+### Readiness and routing under load
+
+With the regional hint omitted, the Ohio TCP target yielded eleven Dallas
+replicas and one San Jose replica. All twelve exceeded the 31 ms screen.
+Keep the eastern hint inside the US boundary and check actual writer latency
+on each replica before sustained testing.
+
+Record attempts and errors per API, including rejected requests. A cold
+routing sample can funnel work to the first positive probe even while
+other replicas have spare capacity. The private gateway gives all requests
+sharing that sample one common deadline of 24 ms from the first success.
+It dispatches sooner if all probes finish. Failed and unanswered probes
+remain ineligible. A slow replica can join after its successful reply.
+The gateway forwards each submission once.

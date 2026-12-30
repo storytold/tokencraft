@@ -118,7 +118,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
       } },
     };
     function getReplica(name, options) {
-        assert.equal(options, undefined);
+        assert.deepEqual(options, { locationHint: "enam" });
         if (!replicas.has(name)) {
           const container = {
             images: { gateway: config.vars.TOKENCRAFT_GATEWAY_IMAGE },
