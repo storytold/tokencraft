@@ -11,7 +11,7 @@ const path = `/dashboard/${account}/projects/keys?project_id=${project}`;
 const api = `**/v1/projects/${project}`;
 const expires = "2099-01-01T00:00:00Z";
 
-async function dashboard(page: Page) {
+async function dashboard(page: Page, wallet = false) {
   await page.route("**/v1/**", route => route.fulfill({ status: 404, json: { error: { code: "not_found", message: "Unavailable in fixture." } } }));
   await page.route("**/v1/api_status", route => route.fulfill({ json: { ok: true } }));
   await page.route("**/v1/auth/me", route => route.fulfill({ json: {
@@ -23,7 +23,7 @@ async function dashboard(page: Page) {
     id: project, name: "Studio", role: "admin", is_default: true, client_ref: null,
   }] }));
   await page.route(api + "/credentials?*", route => route.fulfill({ json: {
-    attached_principal_id: principal,
+    attached_principal_id: principal, can_issue_wallet_keys: wallet,
     principals: [{ id: principal, name: "Image worker", scopes: ["requests:submit", "requests:read", "usage:read"], client_ref: null, revoked_at: null }],
     keys: [
       { id: first, principal_id: principal, key_prefix: "tc_project_abab1234", revoked_at: null, expires_at: expires },
@@ -87,6 +87,7 @@ test("Projects can set a UTC token cap in the original issuance request", async 
   });
   await page.goto(path);
   await page.getByRole("button", { name: "Create key", exact: true }).click();
+  await expect(page.getByText("Pay from my Craft Wallet")).toHaveCount(0);
   await page.getByRole("textbox", { name: "Key name" }).fill("Budgeted worker");
   await page.getByRole("textbox", { name: "Token budget (USD)" }).fill("20");
   await page.getByRole("combobox", { name: "Reset schedule", exact: true }).click();
@@ -94,4 +95,28 @@ test("Projects can set a UTC token cap in the original issuance request", async 
   await page.getByRole("button", { name: "Issue key" }).click();
   await expect(page.getByText("Budgeted worker is attached to this project.", { exact: true })).toBeVisible();
   expect(body).toMatchObject({ name: "Budgeted worker", budget: { limit_usd_nanos: 20_000_000_000, period: "weekly" } });
+});
+
+test("Only an explicitly opted-in, capped and unattached key can use the owner's Wallet", async ({ page }) => {
+  await dashboard(page, true);
+  let body: Record<string, unknown> | undefined;
+  await page.route(api + "/service-principals?*", route => {
+    body = route.request().postDataJSON();
+    return route.fulfill({ status: 201, json: { id: replacement, token: mockSecret, expires_at: expires } });
+  });
+  await page.goto(path);
+  await page.getByRole("button", { name: "Create key", exact: true }).click();
+  await page.getByRole("textbox", { name: "Key name" }).fill("Wallet worker");
+  const issue = page.getByRole("button", { name: "Issue key" });
+  await expect(issue).toBeEnabled();
+  await page.getByText("Pay from my Craft Wallet").click();
+  await expect(issue).toBeDisabled();
+  await expect(page.getByText("Attach as project key")).toHaveCount(0);
+  const budget = page.getByRole("textbox", { name: "Token budget (USD)" });
+  await budget.fill("0");
+  await expect(issue).toBeDisabled();
+  await budget.fill("0.05");
+  await issue.click();
+  await expect(page.getByText("Wallet worker was created.", { exact: true })).toBeVisible();
+  expect(body).toMatchObject({ craft_wallet: true, attach: false, budget: { limit_usd_nanos: 50_000_000, period: "monthly" } });
 });

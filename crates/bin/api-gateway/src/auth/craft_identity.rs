@@ -97,6 +97,7 @@ pub(crate) enum Provisioning {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IssuedSession {
+  pub craft_user_id: Option<String>,
   pub session: String,
   pub local_account_id: String,
   pub expires_at: DateTime<Utc>,
@@ -498,7 +499,8 @@ impl CraftIdentity {
     let result: IssuedSession = self
       .call("sessions/issue", json!({ "signIn": sign_in }))
       .await?;
-    if !is_handle(&result.session)
+    if result.craft_user_id.as_ref().is_some_and(|id| !id_core::is_crockford_id(id, "usr"))
+      || !is_handle(&result.session)
       || result.expires_at <= Utc::now()
       || result.local_account_id.parse::<UserId>().is_err()
     {

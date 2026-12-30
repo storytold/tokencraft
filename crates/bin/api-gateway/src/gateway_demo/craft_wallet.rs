@@ -204,7 +204,7 @@ async fn owner(state: &AppState, auth: AuthContext, query: ScopeQuery) -> ApiRes
             "Use your personal default project to access Craft Wallet.".into(),
         ));
     }
-    let linked_subject = db_queries::sso::artcraft_subject(&mut *connection, &auth.user.id)
+    let linked_subject = db_queries::gateway_craft_wallet::subject(&mut *connection, &auth.user.id)
         .await?
         .ok_or_else(|| {
             ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into())
@@ -545,12 +545,29 @@ struct Rejection {
     error: String,
 }
 
+pub(super) async fn payer(
+    conn: &mut sqlx::PgConnection,
+    access: &super::access::Access,
+) -> ApiResult<db_queries::gateway_projects::PersonalProject> {
+    let denied = || ApiError::Forbidden("Check your linked personal project and Wallet grant.".into());
+    let expected = access.wallet_payer().ok_or_else(denied)?;
+    let scope = access.scope();
+    let owner = db_queries::gateway_projects::personal_project(&mut *conn, None, Some(scope.project)).await?
+        .filter(|p| &p.user == expected && &p.account == scope.account).ok_or_else(denied)?;
+    if let Some(key) = access.project_credential() {
+        if !db_queries::gateway_projects::wallet_key_current(conn, key, &owner).await? {
+            return Err(denied());
+        }
+    }
+    Ok(owner)
+}
+
 pub(super) async fn queue(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     access: &super::access::Access,
     request: &ids::GatewayRequestId,
 ) -> ApiResult<()> {
-    if !access.can_fund_shared_wallet() {
+    if !access.can_fund_shared_wallet() && access.wallet_payer().is_none() {
         return Err(ApiError::Forbidden(
             "Use your own browser session for shared-wallet spending.".into(),
         ));
@@ -561,8 +578,15 @@ pub(super) async fn queue(
     {
         return Err(ApiError::ManagedCreditsPaused);
     }
+    if access.wallet_payer().is_some() {
+        let owner = payer(tx, access).await?;
+        db_queries::gateway_craft_wallet::enqueue(
+            tx, request.as_str(), owner.user.as_str(), &owner.subject,
+        ).await?;
+        return Ok(());
+    }
     let user: ids::UserId = super::access::parse_id(&access.actor_id, "user")?;
-    let linked = db_queries::sso::artcraft_subject(&mut **tx, &user)
+    let linked = db_queries::gateway_craft_wallet::subject(&mut **tx, &user)
         .await?
         .ok_or_else(|| {
             ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into())

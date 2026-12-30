@@ -251,6 +251,51 @@ fn paused() -> ApiError {
     ApiError::Conflict("New provider connections and provider-funded runs are paused.".into())
 }
 
+/// Use only an unambiguous managed pairing. Normal catalog routing, BYOK and
+/// local credits must never be a fallback for an approved Wallet request.
+pub(super) async fn wallet_quote(
+    conn: &mut PgConnection,
+    catalog: &Catalog,
+    providers: Option<&ProviderRuntime>,
+    access: &Access,
+    scope: RequestScope<'_>,
+    policies: &Policies,
+    availability: &RouteAvailability,
+    input: QuoteInput,
+) -> ApiResult<Quote> {
+    if !providers.is_some_and(|p| p.shared_wallet && p.managed_credits_enabled) {
+        return Err(ApiError::Forbidden("Craft Wallet spending is unavailable.".into()));
+    }
+    if !matches!(input.workload, Workload::Image { .. }) || input.selects_model()
+        || !input.max_total_usd_nanos.is_some_and(|v| v > 0) || !input.fallback_offer_ids.is_empty()
+    {
+        return Err(ApiError::BadRequest("Select a fixed-price image model and a positive spending cap.".into()));
+    }
+    let mut selected = None;
+    for (binding, connection) in &catalog.provider_connections {
+        for offer in connection.offers(catalog, binding) {
+            if input.considers(catalog, offer) && connection.integration.managed_offers.contains_key(&offer.id) {
+                if selected.is_some() {
+                    return Err(ApiError::Conflict("Ambiguous Wallet offer.".into()));
+                }
+                selected = Some(Selection {
+                    provider: offer.provider.clone(), binding: Some(binding.clone()), mode: FundingMode::ManagedCredits,
+                });
+            }
+        }
+    }
+    let selection = selected.ok_or_else(|| ApiError::NotFound("No Wallet offer for this model.".into()))?;
+    let mut result = quote(
+        conn, catalog, providers, access, scope, policies, availability, input, &selection,
+    ).await?;
+    // A quote for another key (or for the browser) is not spend authority.
+    let identity = serde_json::to_vec(&(
+        "craft_wallet_credential_v1", &result.id, &access.actor_id, &access.admitting_key_id,
+    )).map_err(|_| ApiError::Internal("could not bind Wallet quote".into()))?;
+    result.id = format!("quo_{}", digest(identity));
+    Ok(result)
+}
+
 pub(super) async fn quote(
     conn: &mut PgConnection,
     catalog: &Catalog,
@@ -269,7 +314,12 @@ pub(super) async fn quote(
     if byok && !accepting_connections() {
         return Err(paused());
     }
-    if !owner_scope(conn, scope, &access.actor_id, true).await? {
+    if access.wallet_payer().is_some() {
+        if byok || !providers.is_some_and(|p| p.shared_wallet) {
+            return Err(owner_required());
+        }
+        super::craft_wallet::payer(conn, access).await?;
+    } else if !owner_scope(conn, scope, &access.actor_id, true).await? {
         return Err(owner_required());
     }
     if !byok && !providers.is_some_and(|runtime| runtime.managed_credits_enabled) {
@@ -287,7 +337,8 @@ pub(super) async fn quote(
         None => configured_binding(catalog, selection.provider.as_str())?,
     };
     let connected = connection.offers(catalog, binding_name)
-        .find(|offer| offer.provider == selection.provider && input.considers(catalog, offer))
+        .find(|offer| offer.provider == selection.provider && input.considers(catalog, offer)
+            && (byok || connection.integration.managed_offers.contains_key(&offer.id)))
         .ok_or_else(unavailable)?;
     let offer = if byok {
         connected
@@ -448,7 +499,7 @@ pub(super) async fn credits(
     let balance = gateway_credits::balance(&mut *tx, scope.account).await?;
     if let Some(wallet) = shared {
         let user = access::parse_id(&access.actor_id, "user")?;
-        let subject = db_queries::sso::artcraft_subject(&mut *tx, &user).await?
+        let subject = db_queries::gateway_craft_wallet::subject(&mut *tx, &user).await?
             .ok_or_else(|| ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into()))?;
         tx.commit().await?;
         let shared = super::craft_wallet::linked_balance(&wallet, user.as_str(), subject).await?;

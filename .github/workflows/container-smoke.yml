@@ -52,9 +52,20 @@ jobs:
       - name: Build both images
         shell: bash
         run: |
-          docker build --file deploy/container/Dockerfile --target gateway \
-            --build-arg "SOURCE_REVISION=$GITHUB_SHA" --tag tokencraft-gateway:ci .
-          docker compose build --build-arg "SOURCE_REVISION=$GITHUB_SHA"
+          set -euo pipefail
+          build_images() {
+            docker build --file deploy/container/Dockerfile --target gateway \
+              --build-arg "SOURCE_REVISION=$GITHUB_SHA" --tag tokencraft-gateway:ci . &&
+              docker compose build --build-arg "SOURCE_REVISION=$GITHUB_SHA"
+          }
+          log="$RUNNER_TEMP/container-build.log"
+          if ! build_images 2>&1 | tee "$log"; then
+            grep -Eq 'public[.]ecr[.]aws/.*429 Too Many Requests' "$log" || exit 1
+            # Retry official images from Docker Hub with every digest unchanged.
+            sed -i -E 's~public[.]ecr[.]aws/docker/library/([a-z]+:[^ ]+@sha256:[0-9a-f]{64})~docker.io/library/\1~g' \
+              deploy/container/Dockerfile .github/fixtures/container/runtime.compose.yaml
+            build_images
+          fi
       - name: Verify the hosted provider pilot
         run: |
           node --experimental-vm-modules --test deploy/cloudflare/provider-job-state.test.mjs

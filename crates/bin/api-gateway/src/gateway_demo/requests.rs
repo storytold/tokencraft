@@ -935,7 +935,14 @@ async fn submit_inner(
     let availability = RouteAvailability::load_for_models(&mut **tx, AvailabilityInput {
         scope: evidence_scope, catalog, providers, quote: &request.input, policies: &policies,
     }, &model_order).await?;
-    let mut quote = if !model_order.is_empty() {
+    let mut quote = if access.wallet_payer().is_some() {
+        if !matches!(&request.selection, QuoteSelection::DeclaredMedia(id) if super::quote_seals::is_sealed(id)) {
+            return Err(ApiError::BadRequest("Preview a Wallet image and submit its signed quote_id.".into()));
+        }
+        super::consumer_funding::wallet_quote(
+            tx, catalog, providers, access, evidence_scope, &policies, &availability, request.input,
+        ).await?
+    } else if !model_order.is_empty() {
         let QuoteSelection::ConfiguredChat { provider, .. } = &request.selection else { unreachable!() };
         model_routing::quote_with_tool_quality(&mut **tx, AvailabilityInput {
             scope: evidence_scope, catalog, providers, quote: &request.input, policies: &policies,

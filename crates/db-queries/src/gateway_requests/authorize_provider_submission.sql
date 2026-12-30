@@ -39,7 +39,38 @@ WITH decision AS (
     CASE
         WHEN r.quote #>> '{funding,mode}' IS DISTINCT FROM 'managed_credits' THEN true
         WHEN wallet.request_id IS NOT NULL THEN
-            wallet.state = 'held' AND wallet.local_user_id IS NOT DISTINCT FROM r.actor_id
+            wallet.state = 'held' AND (
+                -- Browser sessions act directly. Delegations retain their audit actor
+                -- and must still resolve to the same linked personal owner at send.
+                wallet.local_user_id IS NOT DISTINCT FROM r.actor_id
+                OR EXISTS (
+                    SELECT 1 FROM account_members m
+                    JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL
+                    JOIN craft_identity_accounts i ON i.user_id = u.id
+                    JOIN gateway_wallet_subjects s ON s.user_id = u.id
+                    JOIN accounts a ON a.id = m.account_id AND a.status = 'active' AND a.deleted_at IS NULL
+                    JOIN gateway_projects project ON project.account_id = a.id AND project.id = r.project_id
+                    WHERE m.account_id = r.account_id AND m.role = 'owner' AND project.is_default
+                      AND m.user_id = wallet.local_user_id AND s.linked_subject = wallet.linked_subject
+                      AND NOT EXISTS (SELECT 1 FROM account_members other
+                                      WHERE other.account_id = m.account_id AND other.user_id <> m.user_id)
+                      AND (
+                          (r.admitting_key_id IS NULL AND r.actor_id = 'craft-mcp:' || m.user_id)
+                          OR EXISTS (
+                              SELECT 1 FROM gateway_wallet_key_grants g
+                              JOIN gateway_project_keys k ON k.id = g.key_id
+                              JOIN gateway_service_principals sp ON sp.id = k.principal_id
+                                AND sp.account_id = k.account_id AND sp.project_id = k.project_id
+                              WHERE k.id = r.admitting_key_id AND k.account_id = a.id AND k.project_id = project.id
+                                AND sp.id = r.actor_id AND sp.revoked_at IS NULL AND 'requests:submit' = ANY(sp.scopes)
+                                AND k.revoked_at IS NULL AND k.expires_at > clock_timestamp()
+                                AND k.budget_limit_usd_nanos > 0
+                                AND public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, k.created_at, k.expires_at)
+                                AND g.user_id = m.user_id AND g.linked_subject = wallet.linked_subject
+                          )
+                      )
+                )
+            )
             AND wallet.amount_usd_units = public.gateway_craft_wallet_quote_units(r.quote, r.estimated_usd_nanos)
             AND (r.quote ->> 'currency') IS NOT DISTINCT FROM 'USD'
         ELSE EXISTS (

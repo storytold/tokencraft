@@ -56,6 +56,7 @@ fn flow_digest(state: &str) -> hmac::Tag {
 struct IdentityFixture {
   started: u8,
   linked: Option<String>,
+  craft_user_id: Option<String>,
   revoked: bool,
   unconfirmed_revocation: bool,
   revocation_calls: usize,
@@ -184,6 +185,7 @@ async fn identity_endpoint(
     "sessions/issue" => {
       assert_eq!(input["signIn"], handle(30 + fixture.started));
       json!({ "session": handle(40 + fixture.started), "localAccountId": fixture.linked,
+        "craftUserId": fixture.craft_user_id,
         "expiresAt": chrono::Utc::now() + chrono::Duration::hours(1) })
     }
     "sessions/check" => {
@@ -284,6 +286,7 @@ async fn provisions_the_invited_profile_once_and_recovers_a_lost_completion() {
   let principal = "5150ae61-c4f9-4d12-a092-000000000001";
   let fixture = Arc::new(Mutex::new(IdentityFixture {
     started: 175,
+    craft_user_id: id_core::encode_uuid("usr", principal),
     provisioning_profile: Some(json!({ "principalId": principal, "verifiedEmail": email, "keycloakSubject": principal })),
     fail_complete: true,
     ..Default::default()
@@ -334,6 +337,9 @@ async fn provisions_the_invited_profile_once_and_recovers_a_lost_completion() {
   let recovered = app.clone().oneshot(with_origin(post("/v1/auth/craft/provision",
     json!({ "confirmed": true, "attempt": attempt }), Some(&next_cookie)), APP)).await.unwrap();
   assert_eq!(recovered.status(), 200);
+  let subject = db_queries::gateway_craft_wallet::subject(&pool, &saved.id).await.unwrap();
+  assert_eq!(subject, Some(format!("{ISSUER}#{principal}")));
+  assert!(db_queries::sso::artcraft_subject(&pool, &saved.id).await.unwrap().is_none());
   let shared = get_cookie(&recovered, SESSION);
   assert_eq!(body_json(recovered).await["redirect_to"], "/dashboard/organization");
   let me = body_json(app.clone().oneshot(get("/v1/auth/me", Some(&shared))).await.unwrap()).await;

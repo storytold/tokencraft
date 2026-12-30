@@ -55,13 +55,15 @@ pub(super) async fn resolve(
     project: Option<GatewayProjectId>,
     permission: Permission,
 ) -> ApiResult<Access> {
-    let mut conn = state.pool.acquire().await?;
-    let link = gateway_projects::personal_project(&mut *conn, Some(&subject), pinned.as_ref()).await?
-        .ok_or_else(|| ApiError::Forbidden("Connect your personal TokenCraft project with Craft ID.".into()))?;
-    if account.is_some_and(|a| a != link.account) || project.is_some_and(|p| p != link.project) {
-        return Err(denied());
-    }
-    key_network::require(&mut *conn, &link.account).await?;
+    let link = super::scope_read(&state.pool, async |conn| {
+        let link = gateway_projects::personal_project(&mut *conn, Some(&subject), pinned.as_ref()).await?
+            .ok_or_else(|| ApiError::Forbidden("Connect your personal TokenCraft project with Craft ID.".into()))?;
+        if account.is_some_and(|a| a != link.account) || project.is_some_and(|p| p != link.project) {
+            return Err(denied());
+        }
+        key_network::require(conn, &link.account).await?;
+        Ok(link)
+    }).await?;
     Ok(Access {
         account: link.account, project: link.project,
         actor_id: format!("craft-mcp:{}", link.user),

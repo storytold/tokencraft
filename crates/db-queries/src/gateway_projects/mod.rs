@@ -17,7 +17,7 @@ pub mod credential_budget;
 pub mod principal_budget;
 mod list_projects;
 mod personal;
-pub use personal::{personal_project, PersonalProject};
+pub use personal::{authorize_wallet_key, personal_project, wallet_key_current, PersonalProject};
 mod lock_credential;
 mod lock_member_access;
 mod put_grant;
@@ -65,6 +65,7 @@ pub struct PrincipalRow {
 }
 
 pub struct KeyRow {
+    pub craft_wallet: bool,
     pub workload_binding: Option<String>,
     pub id: GatewayProjectKeyId,
     pub principal_id: GatewayPrincipalId,
@@ -75,6 +76,7 @@ pub struct KeyRow {
 }
 
 pub struct CredentialScope {
+    pub wallet_owner: Option<UserId>,
     pub key_id: GatewayProjectKeyId,
     pub account_id: AccountId,
     pub project_id: GatewayProjectId,

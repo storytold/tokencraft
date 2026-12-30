@@ -37,6 +37,31 @@ Craft Wallet applies account-wide checkout and balance limits and can pause crea
 
 The wallet integration leaves existing hosted checkout and TokenCraft credit balances intact in their normal deployments. Keep the wallet credential and worker running while reconciling sandbox operations. Use a fresh database before changing a sandbox gateway to ordinary or hosted mode. Production wallet funding requires the separate merchant, policy, and operations gates in the linked design.
 
+### Personal Wallet access from Craft MCP and deployed applications
+
+Apply migrations 0216 and 0217 and refresh the runtime grants for this sandbox. These add an empty grant table keyed by the individual project key and a table of verified product links. Accounts created directly through Craft Auth can sign in again to record their link. Existing credentials stay unchanged. Roll the API and worker together before issuing a Wallet key. Production remains read-only.
+
+Craft MCP can connect a single linked personal default project through the private `CraftAccess` binding. Approval pins that project and client. Each call rechecks the Craft ID link, current owner and project. Only enable `TOKENCRAFT_CRAFT_MCP_SPEND` on an isolated Worker with a spending-enabled Wallet sandbox. The client must also have a spending ceiling, a generation grant and the user's approval of a specific quoted job.
+
+For an unattended server, sign in as the owner of a linked personal project. In **Projects → API keys → Create key**, select **Pay from my Craft Wallet**, choose a positive budget and expiration, then select **Issue key**. This control appears only for eligible owners when spending is available. To issue the same key programmatically, send a session-authenticated `POST /v1/projects/{project}/service-principals?account_id={account}` with this body. The example permits up to $0.05 per day.
+
+```json
+{
+  "name": "Image renderer",
+  "scopes": ["requests:submit", "requests:read", "usage:read"],
+  "attach": false,
+  "craft_wallet": true,
+  "expires_in_days": 7,
+  "budget": { "period": "daily", "limit_usd_nanos": 50000000 }
+}
+```
+
+Store the one-time token in the deployment secret manager as `TOKENCRAFT_API_KEY`. Send it as a Bearer token to TokenCraft. Never give the app a Craft session, a Wallet service credential or a key in browser code. The token can spend within its budget without interactive confirmation. Revoke it to stop further use. Replacement keys need new owner approval. Removing the key budget suspends new Wallet requests.
+
+1. Post to `/v1/images` with a named managed model, prompt, positive `max_total_usd_nanos` and `dry_run: true`.
+2. Check the selected offer and `funding.managed_wallet_amount_usd_units`. Treat this as an integer string in units of 10^-24 USD. Budgets use the conservative nano-USD estimate.
+3. Remove `dry_run`, include the signed `quote_id`, and submit with a fresh `Idempotency-Key`. Keep the same key and payload on retries. Poll the returned image URL. The gateway reserves against the linked owner's Wallet before dispatch and settles once. Shared projects, absent links, disabled spending, ambiguous offers and unsupported models fail closed.
+
 ## Stage Stripe infrastructure on Cloudflare
 
 The production release works with Stripe off and requires no Stripe account or secrets in that mode. The **Cloudflare production** workflow defaults to preserving the current setting. A Worker that has never staged Stripe resolves to **off**.

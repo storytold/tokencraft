@@ -20,8 +20,8 @@ export const keyScopes = {
 export type KeyScope = keyof typeof keyScopes;
 export type InitialCredentialBudget = { limit_usd_nanos: number; period: "daily" | "weekly" | "monthly" | "lifetime" };
 type Principal = { id: string; name: string; scopes: KeyScope[]; client_ref: string | null; revoked_at: string | null };
-type KeyMetadata = { id: string; principal_id: string; key_prefix: string; expires_at: string; revoked_at: string | null; workload_binding?: string; lifetime_policy_blocked?: boolean };
-export type Credentials = { attached_principal_id?: string | null; principals: Principal[]; keys: KeyMetadata[] };
+type KeyMetadata = { craft_wallet?: boolean; id: string; principal_id: string; key_prefix: string; expires_at: string; revoked_at: string | null; workload_binding?: string; lifetime_policy_blocked?: boolean };
+export type Credentials = { can_issue_wallet_keys?: boolean; attached_principal_id?: string | null; principals: Principal[]; keys: KeyMetadata[] };
 export type IssuedKey = { id: string; token: string; expires_at: string };
 export const providerKeyNames = {
   openrouter: "OpenRouter", kinovi: "Kinovi", fal: "fal primary", "fal-secondary": "fal secondary",
@@ -96,7 +96,7 @@ export const projectsApi = {
   ),
   createPrincipal: (scope: ProjectScope, input: {
     name: string; scopes: KeyScope[]; client_ref: string | null; expires_in_days: number; attach?: boolean; bootstrap_default?: boolean;
-    budget?: InitialCredentialBudget;
+    craft_wallet?: boolean; budget?: InitialCredentialBudget;
   }, signal?: AbortSignal) => gatewayRequest<IssuedKey>(
     inProject(scope, "/service-principals"), { ...write("POST", input), signal },
   ),

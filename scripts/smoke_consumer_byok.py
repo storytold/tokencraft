@@ -603,6 +603,10 @@ def verify(gateway, directory, settings, session, account, named_project, *, own
         start_worker()
         projects, _ = call(port, f"/v1/projects?account_id={account}", 200, headers=session)
         project, = (row["id"] for row in projects if row["is_default"])
+        # Managed credits and a Wallet spending grant are separate capabilities.
+        call(port, f"/v1/projects/{project}/service-principals?account_id={account}", 403, method="POST",
+             headers=session, body={"name": "Wallet unavailable", "scopes": ["requests:submit"], "attach": False,
+                                    "craft_wallet": True, "budget": {"period": "daily", "limit_usd_nanos": ESTIMATE}})
         scope = urlencode({"account_id": account, "project_id": project})
         status_path = lambda receipt, path="": f"/v1/model-requests/{receipt['id']}{path}?{scope}"
         key_path = f"/v1/consumer-providers/connected?{scope}"
