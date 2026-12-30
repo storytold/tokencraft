@@ -151,7 +151,7 @@ function activitySummary(data, lane, ordinal) {
     }
   }
   const gauges = pick(data, ["database_pool_capacity", "database_pool_connections", "database_pool_idle", ...roleFields[lane]]);
-  if (gauges.database_pool_capacity !== (lane === "api" ? 12 : lane === "requests" ? 15 : 10)) throw new Error("Wrong pool");
+  if (gauges.database_pool_capacity !== (lane === "api" ? 12 : lane === "requests" ? 22 : 10)) throw new Error("Wrong pool");
   if (lane === "api" && gauges.admission_capacity !== 8) throw new Error("Wrong API admission limit");
   if (lane === "workflows" && gauges.admission_capacity !== 6) throw new Error("Wrong child limit");
   return { lane, ordinal, instance: data.instance_id, gauges, totals };

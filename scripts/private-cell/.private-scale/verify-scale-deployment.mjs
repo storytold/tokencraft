@@ -24,10 +24,10 @@ const profile = {
   })),
 };
 const budget = {
-  branch: profile.branch, branch_id: profile.branch_id, usable_for_replica_fleets: 364,
+  branch: profile.branch, branch_id: profile.branch_id, usable_for_replica_fleets: 428,
   two_fleet_configuration: {
     accepted: true,
-    configured: { apis: 4, workers: 4, workflows: 4, workerPool: 15, workflowPool: 10, writerBudget: 364 },
+    configured: { apis: 4, workers: 4, workflows: 4, workerPool: 22, workflowPool: 10, writerBudget: 428 },
   },
 };
 const build = {
@@ -43,6 +43,11 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
     assert.match(await readFile(path.join(imageContext, "Dockerfile"), "utf8"), /FROM \$\{GATEWAY_BASE\}/);
     assert.match(await readFile(path.join(imageContext, "Dockerfile"), "utf8"), /COPY --chmod=0444/);
     const output = path.join(scratch, "cell");
+    const underfunded = structuredClone(budget);
+    underfunded.usable_for_replica_fleets = 415;
+    underfunded.two_fleet_configuration.configured.writerBudget = 415;
+    await assert.rejects(() => assembleScaleCell({ ...build, output, budget: underfunded }),
+      /two-fleet preflight/);
     await assert.rejects(() => assembleScaleCell({ ...build, output,
       budget: { ...budget, branch_id: "unrelatedbranch" },
     }), /two-fleet preflight/);
@@ -150,7 +155,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
                       role: "worker", worker_lanes: probeCase === "badLane" ? "all" : lane, ready: true,
                       instance_id: probeCase === "alias" ? "1".repeat(32) : n.toString(16).repeat(32),
                       database_pool_connections: 8, database_pool_idle: 3,
-                      database_pool_capacity: probeCase === "badPool" ? 9 : lane === "requests" ? 15 : 10,
+                      database_pool_capacity: probeCase === "badPool" ? 9 : lane === "requests" ? 22 : 10,
                       provider_tasks: 2, provider_capacity: 12, workflow_tasks: 2, workflow_capacity: 12,
                       admission_capacity: probeCase === "staleLimit" ? 7 : 6,
                       local_bindings: ["omit-me"], activity,
@@ -261,13 +266,13 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
         totalSlots += 12 + 8;
       } else {
         assert.equal(vars.TOKENCRAFT_PROCESS_ROLE, "worker");
-        const expected = { requests: "15", workflows: "10" }[vars.TOKENCRAFT_WORKER_LANES];
+        const expected = { requests: "22", workflows: "10" }[vars.TOKENCRAFT_WORKER_LANES];
         assert(expected);
         assert.equal(vars.TOKENCRAFT_WORKER_DATABASE_CONNECTIONS, expected);
         totalSlots += Number(expected);
       }
     }
-    assert.equal(totalSlots, 180);
+    assert.equal(totalSlots, 208);
     assert(totalSlots * 2 <= Number(config.vars.TOKENCRAFT_CELL_CONNECTION_BUDGET));
     const malformed = "/v1/requests/req_" + "a".repeat(26) + "/result/other";
     assert.equal((await worker.fetch(new Request(env.CONSOLE_ORIGIN + malformed,

@@ -46,7 +46,7 @@ The staging command uses committed Git blobs. It prints the revision to bind to 
 
 ## Measurement and recovery rules
 
-- Start with 12 writer connections per API, 15 per request worker and 10 per workflow worker. Include up to eight read connections per API. This accounts for 180 connections per fleet and 360 during overlap. Confirm the writer budget before starting.
+- Start with 12 writer connections per API, 22 per request worker and 10 per workflow worker. Include up to eight read connections per API. This accounts for 208 connections per fleet and 416 during overlap. Confirm at least 416 usable connections after administrative reserves and existing sessions. The trial targets 448 total connections. Stop before traffic if any request worker reports the previous 15-connection pool.
 - Workflow children take the policy barrier and live parent lease before a fresh SQL snapshot checks the scoped replay key with routing inputs. A hit follows the full receipt, authorization and intent checks. No grant, lease or submission credit is cached between children.
 - After an ambiguous response, issue only receipt GETs. Preserve the original 30-second window, five follow-ups at most, server retry delays and a minimum 25 ms gap between dispatches. Keep direct groups within one identity, transport, project and revision, with at most 16 distinct keys and 1,031 header bytes. Workflow checks remain individual. For a 30-second recovery with five follow-ups, save the last workflow GET until at least 24 seconds have elapsed. Queueing and jitter count against the same deadline.
 - Start with ten concurrent GETs. After three slow successful responses across multiple projects in two seconds, allow up to 13 total, including at most ten direct reads. A failure, fast response or stale sample closes the extra capacity to new work. In-flight reads keep their original deadlines. Flush partial groups with 13 seconds left to leave room for retry.
@@ -148,6 +148,32 @@ lock, binding, pause, offer-hold and timing conditions.
 
 The comparison uses a warmed generic plan with three discarded runs and
 twenty timed samples per size. It measures selection and row locking only.
-The candidate SQL and fixture stay outside the deployment bundle. A rollout
-would also need tests of lease updates, project turns, shutdown rollback,
-concurrent claims, mixed versions and recovery under a sustained load.
+
+## Testing the private queue migration
+
+Run the full claim check in a second disposable PostgreSQL 17 cluster.
+
+```sh
+python3 -B scripts/private-cell/chat-replay/claims.py "$(pg_config --bindir)"
+```
+
+The test invokes the batch wrapper from migration 247 and the lease update
+from migration 243 on synthetic tables with the columns used by those paths.
+It checks the selected IDs in order, lease writes, concurrent claimers,
+rollback on disconnect, connector recovery flags and reversal. Timings cover
+the database statement. Pool waits, network transit and commit latency
+require a hosted run.
+
+The private controller can import `transaction()` from `chat-replay/trial.py`
+for an idle, disposable schema 249 branch after provisioning. Confirm branch
+identity, the migration ledger, restricted runtime grants, writer capacity
+and zero live replicas first. Use the owner connection. The transaction takes
+a non-waiting share lock, builds a partial index and replaces the pinned
+function. It checks the function body, identity, owner, settings and grants.
+Stop deployment on any mismatch. Only chat batches of 1 through 12 use the
+new selector. Other paths use the existing statement. With traffic stopped,
+`transaction(revert=True)` restores the original function and drops the index.
+
+Keep this experiment outside the production migration chain and deployment
+bundle. A release still needs a versioned migration, online index rollout,
+mixed-version verification and sustained recovery testing.

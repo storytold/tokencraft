@@ -10,7 +10,7 @@ class StartupCapacity(unittest.TestCase):
         self.fleet = dict(valid=True, rows=[
             dict(lane=lane, ordinal=n, instance=f"{lane}-{n}",
                  gauges=dict(database_pool_capacity=pool, admission_capacity=slots))
-            for lane, pool, slots in [("api", 12, 8), ("requests", 15, 0), ("workflows", 10, 6)]
+            for lane, pool, slots in [("api", 12, 8), ("requests", 22, 0), ("workflows", 10, 6)]
             for n in range(1, 5)])
 
     def test_current_fleet(self):
@@ -26,7 +26,7 @@ class StartupCapacity(unittest.TestCase):
     def test_reject_drift_and_missing_replicas(self):
         for target, key, value in [
                 (self.api, "valid", False), (self.fleet, "valid", False),
-                (self.fleet["rows"][4]["gauges"], "database_pool_capacity", 14),
+                (self.fleet["rows"][4]["gauges"], "database_pool_capacity", 15),
                 (self.fleet["rows"][8]["gauges"], "admission_capacity", 7),
                 (self.fleet["rows"][3], "ordinal", 2),
                 (self.fleet["rows"][6], "instance", "api-1"),

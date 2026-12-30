@@ -138,6 +138,13 @@ def validate(sql, hold, queries):
                 "(SELECT id FROM gateway_requests WHERE sid<=16);")
         compare(size, min(2, size), "UPDATE gateway_requests SET failed_at=now() "
                 "WHERE adapter='openai_compatible_chat' AND sid>2;")
+        compare(size, size, "UPDATE gateway_requests SET canceled_at=now() WHERE sid<=8;")
+        compare(size, size, "UPDATE gateway_requests SET created_at=now()-interval '16 minutes' WHERE sid<=8;")
+        compare(size, size, """UPDATE gateway_provider_runs SET
+                route_retries='[{"decision":{"next_offer_id":"paused"}}]'::jsonb
+                WHERE request_id IN (SELECT id FROM gateway_requests WHERE sid<=8);
+                INSERT INTO gateway_dispatch_offer_holds SELECT DISTINCT account_id,project_id,'paused',
+                now()+interval '1 hour' FROM gateway_requests WHERE sid<=8;""")
         for age in ("-16 minutes", "1 minute"):
             compare(size, 0, f"UPDATE gateway_requests SET dispatch_after=now()+interval '{age}' "
                     "WHERE adapter='openai_compatible_chat';")
