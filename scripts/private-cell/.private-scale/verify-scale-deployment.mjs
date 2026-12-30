@@ -85,6 +85,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
     let probeCase = "normal";
     let probes = 0;
     const replicas = new Map();
+    const jurisdictions = [];
     const interceptions = [];
     const env = {
       ...config.vars,
@@ -110,7 +111,13 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
         assert.deepEqual([...request.headers], [["x-tokencraft-cell-access", token]]);
         return worker.fetch(request, env);
       } },
-      GATEWAY: { getByName(name, options) {
+      GATEWAY: { jurisdiction(region) {
+        assert.equal(region, "us");
+        jurisdictions.push(region);
+        return { getByName: getReplica };
+      } },
+    };
+    function getReplica(name, options) {
         assert.deepEqual(options, { locationHint: "enam" });
         if (!replicas.has(name)) {
           const container = {
@@ -198,8 +205,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
           replicas.set(name, new Gateway(ctx, env));
         }
         return replicas.get(name);
-      } },
-    };
+    }
 
     const makeRequest = (pathname, access, origin = env.CONSOLE_ORIGIN) => new Request(origin + pathname, {
       method: "POST", headers: {
@@ -225,6 +231,13 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
     assert.equal((await worker.fetch(makeRequest(foreign, token), env)).status, 404);
     assert.equal((await worker.fetch(makeRequest("/v1/admin", token), env)).status, 404);
     assert.equal(replicas.size, 0);
+    assert.deepEqual(jurisdictions, []);
+    // Reject a missing jurisdiction API. Never fall back to an unscoped ID.
+    let fallback = false;
+    await assert.rejects(worker.fetch(makeRequest(route, token), { ...env, GATEWAY: {
+      getByName() { fallback = true; },
+    } }), /jurisdiction/);
+    assert.equal(fallback, false);
     const journal = env.CONSOLE_ORIGIN + "/_tokencraft/cell-journal/tenant-a?after=event-1";
     const auditKey = { "X-TokenCraft-Cell-Audit": env.TOKENCRAFT_SCALE_AUDIT_TOKEN };
     const loadKey = { "X-TokenCraft-Cell-Audit": token };
@@ -338,6 +351,9 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
     assert.equal((await query({ ...monitor, "X-TokenCraft-Cell-View": "other" })).status, 404);
     assert.equal((await query({ ...loadKey, "X-TokenCraft-Cell-View": "topology" })).status, 404);
     assert.equal((await query(topo, env.CONSOLE_ORIGIN + "/internal/capacity")).status, 404);
+    assert.ok(jurisdictions.length > 0);
+    assert.deepEqual([...new Set(jurisdictions)], ["us"]);
+    assert.equal(replicas.size, 12);
     const workerDO = [...replicas].find(([name]) => name.endsWith("-requests-1"))[1];
     const privatePath = env.CONSOLE_ORIGIN + "/internal/capacity";
     assert.equal((await workerDO.fetch(new Request(privatePath))).status, 404);

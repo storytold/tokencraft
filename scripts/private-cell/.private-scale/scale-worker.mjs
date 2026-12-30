@@ -8,9 +8,24 @@ import { routeScaleJournal } from "./scale-journal.mjs";
 
 export { ProviderJobState };
 
+// Only for fresh private cells. A jurisdiction changes object IDs. Keep
+// the same US namespace for first access, telemetry and API-driven refresh.
+// The eastern hint still applies within this boundary. It cannot pin Ohio.
+const scopedBindings = new WeakMap();
+function usGateways(env) {
+  if (!scopedBindings.has(env)) {
+    scopedBindings.set(env, { ...env, GATEWAY: env.GATEWAY.jurisdiction("us") });
+  }
+  return scopedBindings.get(env);
+}
+
 // Instrument the private fixture only, after the gateway chooses its response.
 // Never read or buffer a response body. Expose only one of four ordinals.
 export class Gateway extends OriginalGateway {
+  constructor(ctx, env) {
+    super(ctx, usGateways(env));
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/internal/capacity" && /-(requests|workflows)-[1-4]$/.test(this.ctx.id.name)) {
@@ -241,18 +256,17 @@ export default {
       return deny(env);
     }
     if (url.origin !== env.CONSOLE_ORIGIN) return deny(env);
-    // Preserve the selector’s Eastern North America hint on first access.
-    if (metrics) return measureApis(env, view === "topology");
+    if (metrics) return measureApis(usGateways(env), view === "topology");
     if (audit) return journalPage(request, env, scope, url, audit[1].charCodeAt(0) - 97);
     if (url.search) return deny(env);
     if (url.pathname === "/_tokencraft/cell-replicas" && request.method === "GET") {
-      const topology = await gatewayReplicaPool(env)?.warm();
+      const topology = await gatewayReplicaPool(usGateways(env))?.warm();
       return Response.json(topology, { headers: { "Cache-Control": "no-store" } });
     }
     if (!allowedRoute(request.method, url.pathname, scope)) return deny(env);
     const headers = new Headers(request.headers);
     headers.delete(accessHeader);
     headers.delete(auditHeader);
-    return base.fetch(new Request(request, { headers }), env, ctx);
+    return base.fetch(new Request(request, { headers }), usGateways(env), ctx);
   },
 };

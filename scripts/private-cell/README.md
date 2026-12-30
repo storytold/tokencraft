@@ -263,3 +263,16 @@ transactions can lock every unclaimed pending row, and times the full
 claim with zero to three competing workers. Compare execution times and
 buffer hits within a single run. Hosted measurements also include network
 and commit costs.
+
+### US placement for new private cells
+
+Use a fresh Worker and gateway namespace for each trial. The private Worker
+selects the US jurisdiction for gateway Durable Objects, including API-driven
+worker refreshes. The Eastern North America hint and the Ohio writer's TCP
+placement target remain in effect. The jurisdiction excludes non-US gateway
+containers. It cannot guarantee a particular state or latency. Keep the
+per-replica writer screen before sustained load.
+
+Jurisdiction changes the IDs for a given name. Do not apply this to a running
+cell or use it as an in-place migration. This trial leaves production bindings
+and the provider journal unchanged.
