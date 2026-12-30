@@ -124,3 +124,30 @@ This gives overlapping reads a chance to share the gateway's in-flight
 aggregate after authorization. All callers still reach the gateway. The
 selector stores no tokens or responses. Writes keep the normal single
 dispatch rule. Run `node --test scripts/private-cell/placement.test.mjs`.
+
+## Replaying chat selection locally
+
+Run this experiment with a PostgreSQL 17 installation and Python 3.12. The
+runner starts a temporary server on a private Unix socket, generates synthetic
+rows, and deletes the local cluster after the checks. It ignores connection
+environment variables. Run it as an unprivileged user from the repository root.
+
+```sh
+python3 -B scripts/private-cell/chat-replay/replay.py "$(pg_config --bindir)"
+```
+
+The fixture models eight projects with 434 chats and 2,932 connectors waiting
+for dispatch. The runner extracts the existing selection from migration 243,
+checks its hash and compares three plans. They use the original indexes, an
+additional partial index, and that index with a per-project limit applied
+after the eligibility checks. The limit bounds the rows ranked for each
+project. The scan can still visit ineligible rows. When a row lock prevents
+selecting a targeted job, the candidate runs the reference selection in the
+same statement. The result must match the reference order under the tested
+lock, binding, pause, offer-hold and timing conditions.
+
+The comparison uses a warmed generic plan with three discarded runs and
+twenty timed samples per size. It measures selection and row locking only.
+The candidate SQL and fixture stay outside the deployment bundle. A rollout
+would also need tests of lease updates, project turns, shutdown rollback,
+concurrent claims, mixed versions and recovery under a sustained load.
