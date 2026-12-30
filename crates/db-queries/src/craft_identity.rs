@@ -27,6 +27,20 @@ pub async fn record_account<'e>(exec: impl PgExecutor<'e>, user: &UserId) -> sql
   Ok(result.rows_affected() == 1)
 }
 
+/// Called only under the local user lock following a verified Craft Auth issue response.
+pub async fn record_project_subject<'e>(
+  exec: impl PgExecutor<'e>,
+  user: &UserId,
+  subject: &str,
+) -> sqlx::Result<()> {
+  sqlx::query!(
+    "INSERT INTO craft_identity_project_subjects (user_id, linked_subject)
+     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    user.as_str(), subject,
+  ).execute(exec).await?;
+  Ok(())
+}
+
 pub async fn attach_session<'e>(
   exec: impl PgExecutor<'e>,
   digest: &[u8],

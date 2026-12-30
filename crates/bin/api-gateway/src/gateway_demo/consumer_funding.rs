@@ -337,7 +337,8 @@ pub(super) async fn quote(
         None => configured_binding(catalog, selection.provider.as_str())?,
     };
     let connected = connection.offers(catalog, binding_name)
-        .find(|offer| offer.provider == selection.provider && input.considers(catalog, offer))
+        .find(|offer| offer.provider == selection.provider && input.considers(catalog, offer)
+            && (byok || connection.integration.managed_offers.contains_key(&offer.id)))
         .ok_or_else(unavailable)?;
     let offer = if byok {
         connected
@@ -498,7 +499,7 @@ pub(super) async fn credits(
     let balance = gateway_credits::balance(&mut *tx, scope.account).await?;
     if let Some(wallet) = shared {
         let user = access::parse_id(&access.actor_id, "user")?;
-        let subject = db_queries::sso::artcraft_subject(&mut *tx, &user).await?
+        let subject = db_queries::gateway_craft_wallet::subject(&mut *tx, &user).await?
             .ok_or_else(|| ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into()))?;
         tx.commit().await?;
         let shared = super::craft_wallet::linked_balance(&wallet, user.as_str(), subject).await?;

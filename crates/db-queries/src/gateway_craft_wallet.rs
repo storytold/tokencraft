@@ -1,3 +1,13 @@
+pub async fn subject<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
+    user: &ids::UserId,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar!(
+        r#"SELECT linked_subject AS "subject!" FROM gateway_wallet_subjects WHERE user_id = $1"#,
+        user.as_str()
+    ).fetch_optional(exec).await
+}
+
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 pub async fn contains_sandbox_jobs(pool: &PgPool) -> sqlx::Result<bool> {
@@ -52,9 +62,8 @@ pub async fn claim(pool: &PgPool) -> sqlx::Result<Option<Job>> {
                WHEN r.canceled_at IS NOT NULL OR r.failed_at IS NOT NULL THEN 'release'
                WHEN w.state = 'pending' AND (
                  r.created_at <= statement_timestamp() - interval '14 minutes'
-                 OR NOT EXISTS (SELECT 1 FROM public.user_sso_connections s
-                   WHERE s.user_id = w.local_user_id AND s.provider = 'artcraft'
-                     AND s.provider_user_id = w.linked_subject)) THEN 'decline'
+                 OR NOT EXISTS (SELECT 1 FROM public.gateway_wallet_subjects s
+                   WHERE s.user_id = w.local_user_id AND s.linked_subject = w.linked_subject)) THEN 'decline'
                ELSE 'reserve' END AS action
            FROM public.gateway_craft_wallet_jobs w JOIN public.gateway_requests r ON r.id = w.request_id
            WHERE w.retry_after <= statement_timestamp() AND (w.state = 'pending'

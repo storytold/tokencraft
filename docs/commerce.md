@@ -39,7 +39,7 @@ The wallet integration leaves existing hosted checkout and TokenCraft credit bal
 
 ### Personal Wallet access from Craft MCP and deployed applications
 
-Apply migration 0216 and refresh the runtime grants for this sandbox. It adds an empty grant table keyed by the individual project key. Existing credentials stay unchanged. Roll the API and worker together before issuing a Wallet key. Production remains read-only.
+Apply migrations 0216 and 0217 and refresh the runtime grants for this sandbox. These add an empty grant table keyed by the individual project key and a table of verified product links. Accounts created directly through Craft Auth can sign in again to record their link. Existing credentials stay unchanged. Roll the API and worker together before issuing a Wallet key. Production remains read-only.
 
 Craft MCP can connect a single linked personal default project through the private `CraftAccess` binding. Approval pins that project and client. Each call rechecks the Craft ID link, current owner and project. Only enable `TOKENCRAFT_CRAFT_MCP_SPEND` on an isolated Worker with a spending-enabled Wallet sandbox. The client must also have a spending ceiling, a generation grant and the user's approval of a specific quoted job.
 

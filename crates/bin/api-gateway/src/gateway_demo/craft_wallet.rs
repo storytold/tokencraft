@@ -204,7 +204,7 @@ async fn owner(state: &AppState, auth: AuthContext, query: ScopeQuery) -> ApiRes
             "Use your personal default project to access Craft Wallet.".into(),
         ));
     }
-    let linked_subject = db_queries::sso::artcraft_subject(&mut *connection, &auth.user.id)
+    let linked_subject = db_queries::gateway_craft_wallet::subject(&mut *connection, &auth.user.id)
         .await?
         .ok_or_else(|| {
             ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into())
@@ -586,7 +586,7 @@ pub(super) async fn queue(
         return Ok(());
     }
     let user: ids::UserId = super::access::parse_id(&access.actor_id, "user")?;
-    let linked = db_queries::sso::artcraft_subject(&mut **tx, &user)
+    let linked = db_queries::gateway_craft_wallet::subject(&mut **tx, &user)
         .await?
         .ok_or_else(|| {
             ApiError::Forbidden("Connect Craft ID in settings to use Craft Wallet.".into())

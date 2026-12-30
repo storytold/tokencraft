@@ -148,7 +148,8 @@ BEGIN
                                          'craft_identity_browser_flows', 'craft_identity_confirms',
                                          'craft_identity_github_proofs', 'craft_identity_provider_proofs',
                                          'craft_identity_provision_attempts', 'craft_identity_provisioned',
-                                         'craft_identity_provision_cancellations']
+                                         'craft_identity_provision_cancellations', 'craft_identity_project_subjects',
+                                         'gateway_wallet_key_grants']
     LOOP
         metadata := to_regclass(format('public.%I', metadata_name));
         CONTINUE WHEN metadata IS NULL;
@@ -169,6 +170,9 @@ BEGIN
     END IF;
     IF to_regclass('public.craft_identity_provider_proofs') IS NOT NULL THEN
         EXECUTE format('GRANT SELECT, INSERT, DELETE ON public.craft_identity_provider_proofs TO %I', runtime_name);
+    END IF;
+    IF to_regclass('public.craft_identity_project_subjects') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT, INSERT ON public.craft_identity_project_subjects TO %I', runtime_name);
     END IF;
     IF to_regclass('public.gateway_wallet_key_grants') IS NOT NULL THEN
         EXECUTE format('GRANT SELECT, INSERT ON public.gateway_wallet_key_grants TO %I', runtime_name);

@@ -47,6 +47,17 @@ pub fn encode_uuid(prefix: &str, uuid: &str) -> Option<String> {
     Some(encode(prefix, bits))
 }
 
+/// Recover a canonical UUID from a Craft Auth identifier for issuer lookups.
+pub fn decode_uuid(prefix: &str, value: &str) -> Option<String> {
+    if !is_crockford_id(value, prefix) {
+        return None;
+    }
+    let suffix = value.rsplit_once('_')?.1;
+    let bits = ulid::Ulid::from_string(suffix).ok()?.0;
+    let hex = format!("{bits:032x}");
+    Some(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
+}
+
 /// Check the canonical lowercase encoding of a 128-bit identifier.
 pub fn is_crockford_id(value: &str, prefix: &str) -> bool {
     value.rsplit_once('_').is_some_and(|(head, suffix)| {
@@ -230,6 +241,11 @@ mod craft_id_vectors {
 
     #[test]
     fn encodes_craft_auth_uuid_vector() {
+        assert_eq!(
+            super::decode_uuid("usr", "usr_2n1t201rmv87aae5j4csam8000").as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(super::decode_uuid("usr", "acct_2n1t201rmv87aae5j4csam8000"), None);
         assert_eq!(
             encode_uuid("usr", "550e8400-e29b-41d4-a716-446655440000").as_deref(),
             Some("usr_2n1t201rmv87aae5j4csam8000"),

@@ -21,14 +21,14 @@ pub async fn personal_project<'e>(
     let mut rows = sqlx::query_as!(
         PersonalProject,
         r#"SELECT u.id AS "user: UserId", a.id AS "account: AccountId",
-                  p.id AS "project: GatewayProjectId", s.provider_user_id AS "subject"
-           FROM user_sso_connections s
+                  p.id AS "project: GatewayProjectId", s.linked_subject AS "subject!"
+           FROM gateway_wallet_subjects s
            JOIN users u ON u.id = s.user_id AND u.deleted_at IS NULL
            JOIN craft_identity_accounts i ON i.user_id = u.id
            JOIN account_members m ON m.user_id = u.id AND m.role = 'owner'
            JOIN accounts a ON a.id = m.account_id AND a.deleted_at IS NULL AND a.status = 'active'
            JOIN gateway_projects p ON p.account_id = a.id AND p.is_default
-           WHERE s.provider = 'artcraft' AND ($1::text IS NULL OR s.provider_user_id = $1)
+           WHERE ($1::text IS NULL OR s.linked_subject = $1)
              AND ($2::text IS NULL OR p.id = $2)
              AND NOT EXISTS (SELECT 1 FROM account_members other
                              WHERE other.account_id = a.id AND other.user_id <> u.id)

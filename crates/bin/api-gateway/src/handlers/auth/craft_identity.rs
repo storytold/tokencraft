@@ -798,6 +798,11 @@ async fn finish_session(
       },
     )
     .await?;
+    if let Some(craft_user_id) = issued.craft_user_id.as_deref() {
+      let subject = id_core::decode_uuid("usr", craft_user_id).ok_or_else(craft::unavailable)?;
+      let linked = client.legacy_artcraft_subject(&subject)?;
+      queries::record_project_subject(&mut *tx, &id, &linked).await?;
+    }
     queries::attach_session(
       &mut *tx,
       &client.handle_digest(&issued.session),

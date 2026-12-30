@@ -47,11 +47,11 @@ WITH decision AS (
                     SELECT 1 FROM account_members m
                     JOIN users u ON u.id = m.user_id AND u.deleted_at IS NULL
                     JOIN craft_identity_accounts i ON i.user_id = u.id
-                    JOIN user_sso_connections s ON s.user_id = u.id AND s.provider = 'artcraft'
+                    JOIN gateway_wallet_subjects s ON s.user_id = u.id
                     JOIN accounts a ON a.id = m.account_id AND a.status = 'active' AND a.deleted_at IS NULL
                     JOIN gateway_projects project ON project.account_id = a.id AND project.id = r.project_id
                     WHERE m.account_id = r.account_id AND m.role = 'owner' AND project.is_default
-                      AND m.user_id = wallet.local_user_id AND s.provider_user_id = wallet.linked_subject
+                      AND m.user_id = wallet.local_user_id AND s.linked_subject = wallet.linked_subject
                       AND NOT EXISTS (SELECT 1 FROM account_members other
                                       WHERE other.account_id = m.account_id AND other.user_id <> m.user_id)
                       AND (
