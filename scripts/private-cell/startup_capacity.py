@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-POOLS = {"api": 12, "requests": 22, "workflows": 10}
+POOLS = {"api": 13, "requests": 22, "workflows": 10}
 
 
 def check_capacity(api: dict, fleet: dict) -> None:

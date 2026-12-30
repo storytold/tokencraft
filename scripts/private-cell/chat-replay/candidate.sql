@@ -53,7 +53,10 @@ WITH RECURSIVE pending AS NOT MATERIALIZED (
     LEFT JOIN gateway_queue_turns q ON q.project_id = r.project_id AND q.lane = 'provider_chat_submit'
     LEFT JOIN gateway_queue_turns prior ON prior.project_id = r.project_id AND prior.lane = 'provider_submit'
         AND q.turn IS NULL
-    ORDER BY project_position, turn, r.dispatch_after, r.sid LIMIT p_limit
+    ORDER BY project_position, turn, r.dispatch_after, r.sid
+    -- Leave room for three other workers holding one batch each.
+    -- The lateral row lock must run before the actual batch limit.
+    LIMIT CASE WHEN p_limit = 1 THEN 1 ELSE 4 * p_limit END
 ), locked AS MATERIALIZED (
     SELECT t.* FROM targets t
     CROSS JOIN LATERAL (
@@ -64,10 +67,14 @@ WITH RECURSIVE pending AS NOT MATERIALIZED (
         LIMIT 1 FOR UPDATE OF r, p SKIP LOCKED
     ) matched
     ORDER BY t.project_position, t.turn, t.dispatch_after, t.sid
+    LIMIT p_limit
 ), decision AS MATERIALIZED (
-    -- A skipped head can promote an item outside the prefix, even for LIMIT 1.
-    -- Re-evaluate the original selection in this statement when that happens.
-    SELECT (SELECT count(*) FROM locked) <> (SELECT count(*) FROM targets) AS retry
+    -- For multi-job batches, every job outside a project prefix has a
+    -- strictly higher project_position. Once the ordered locks fill the
+    -- batch, a skipped row cannot promote an unseen job ahead of them.
+    -- Single-job claims have no position tiebreak. Retain the old fallback.
+    SELECT count(*) < p_limit AND count(*) < (SELECT count(*) FROM targets) AS retry
+    FROM locked
 ), fallback AS MATERIALIZED (
     SELECT * FROM ( /* baseline */ ) full_scan WHERE (SELECT retry FROM decision)
 )

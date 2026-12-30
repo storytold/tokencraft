@@ -58,24 +58,27 @@ def isolated_database(pg):
         def sql(statement):
             return run(psql, input=statement)
 
-        @contextmanager
         def hold(ids, table):
             assert table in ("r", "p", "r,p") and ids
             assert all(re.fullmatch("job-[0-9]+", key) for key in ids)
             values = ",".join(f"'{key}'" for key in ids)
+            return pending(f"""SELECT r.id FROM gateway_requests r JOIN gateway_provider_runs p
+                ON p.request_id=r.id WHERE r.id IN ({values}) FOR UPDATE OF {table};""", len(ids))
+
+        @contextmanager
+        def pending(statement, size):
             with subprocess.Popen(psql, cwd=root, env=env, text=True, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE) as session:
                 try:
                     session.stdin.write(f"""BEGIN;
                         SET LOCAL idle_in_transaction_session_timeout='30s';
-                        SELECT r.sid FROM gateway_requests r JOIN gateway_provider_runs p
-                        ON p.request_id=r.id WHERE r.id IN ({values}) FOR UPDATE OF {table};
+                        {statement}
                         SELECT 'held';\n""")
                     session.stdin.flush()
-                    for _ in ids:
-                        assert session.stdout.readline().strip().isdigit()
+                    claimed = [session.stdout.readline().strip() for _ in range(size)]
+                    assert all(re.fullmatch("job-[0-9]+", key) for key in claimed)
                     assert session.stdout.readline().strip() == "held"
-                    yield
+                    yield claimed
                 finally:
                     session.communicate("ROLLBACK;\n", timeout=10)
                     assert session.returncode == 0
@@ -90,7 +93,7 @@ def isolated_database(pg):
             assert sql("SHOW data_directory;") == str(root / "data")
             assert not sql("SHOW listen_addresses;")
             sql((HERE / "fixture.sql").read_text())
-            yield sql, hold
+            yield sql, hold, pending
         finally:
             if (root / "data/postmaster.pid").exists():
                 run([*ctl, "-w", "-m", "fast", "stop"])
@@ -160,6 +163,15 @@ def validate(sql, hold, queries):
                 for n in sorted({1, size}):
                     with hold(heads[:n], table):
                         compare(size, size, excluded=heads[:n])
+        if size in (2, 4, 8, 12):
+            # All four workers may reach the same heads before commit.
+            # A short prefix or a single hot project can still need fallback.
+            ordered = compare(4 * size + 1, 4 * size + 1)
+            for n in (size * 2, size * 3, size * 3 + 1):
+                with hold(ordered[:n], "r,p"):
+                    compare(size, size, excluded=ordered[:n])
+            with hold(heads[:1], "r"):
+                compare(size, size, bindings="ARRAY['binding-7']", excluded=heads[:1])
     return checks
 
 
@@ -168,7 +180,7 @@ def main(pg):
         raise RuntimeError("Assertions must be enabled")
     reference, candidate = selectors()
     results = {}
-    with isolated_database(pg.resolve(strict=True)) as (sql, hold):
+    with isolated_database(pg.resolve(strict=True)) as (sql, hold, _):
         for label, query in (("original", reference), ("index_only", reference), ("prefix", candidate)):
             if label == "index_only":
                 sql(INDEX)

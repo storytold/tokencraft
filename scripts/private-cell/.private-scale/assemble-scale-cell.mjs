@@ -44,7 +44,7 @@ export async function assembleScaleCell({ output, workspace, account, subdomain,
       policy?.accepted !== true || policy.configured?.apis !== 4 || policy.configured?.workers !== 4 ||
       policy.configured?.workflows !== 4 || policy.configured?.workerPool !== 22 || policy.configured?.workflowPool !== 10 ||
       policy.configured?.writerBudget !== budget.usable_for_replica_fleets ||
-      !Number.isSafeInteger(budget.usable_for_replica_fleets) || budget.usable_for_replica_fleets < 416) {
+      !Number.isSafeInteger(budget.usable_for_replica_fleets) || budget.usable_for_replica_fleets < 424) {
     throw new Error("The dedicated writer must pass the two-fleet preflight");
   }
   const cloudflare = path.join(workspace, "deploy", "cloudflare");
@@ -77,7 +77,7 @@ export async function assembleScaleCell({ output, workspace, account, subdomain,
       TOKENCRAFT_CELL_WORKER_REPLICAS: "4",
       TOKENCRAFT_CELL_WORKFLOW_REPLICAS: "4",
       TOKENCRAFT_CELL_CONNECTION_BUDGET: String(budget.usable_for_replica_fleets),
-      TOKENCRAFT_API_DATABASE_CONNECTIONS: "12",
+      TOKENCRAFT_API_DATABASE_CONNECTIONS: "13",
       TOKENCRAFT_WORKER_DATABASE_CONNECTIONS: "22",
       TOKENCRAFT_WORKFLOW_DATABASE_CONNECTIONS: "10",
       TOKENCRAFT_API_STREAM_CONCURRENCY: "128",

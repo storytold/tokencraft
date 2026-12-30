@@ -6,11 +6,11 @@ from startup_capacity import check_capacity
 class StartupCapacity(unittest.TestCase):
     def setUp(self):
         self.api = dict(valid=True, rows=[
-            dict(api=n, admission_capacity=8, sse_capacity=128) for n in range(1, 5)])
+            dict(api=n, admission_capacity=9, sse_capacity=128) for n in range(1, 5)])
         self.fleet = dict(valid=True, rows=[
             dict(lane=lane, ordinal=n, instance=f"{lane}-{n}",
                  gauges=dict(database_pool_capacity=pool, admission_capacity=slots))
-            for lane, pool, slots in [("api", 12, 8), ("requests", 22, 0), ("workflows", 10, 6)]
+            for lane, pool, slots in [("api", 13, 9), ("requests", 22, 0), ("workflows", 10, 6)]
             for n in range(1, 5)])
 
     def test_current_fleet(self):
@@ -18,9 +18,9 @@ class StartupCapacity(unittest.TestCase):
         check_capacity(self.api, self.fleet)
 
     def test_reject_stale_limit_even_if_both_paths_agree(self):
-        self.api["rows"][0]["admission_capacity"] = 11
+        self.api["rows"][0]["admission_capacity"] = 8
         self.assertRaises(ValueError, check_capacity, self.api, self.fleet)
-        self.fleet["rows"][0]["gauges"]["admission_capacity"] = 11
+        self.fleet["rows"][0]["gauges"]["admission_capacity"] = 8
         self.assertRaises(ValueError, check_capacity, self.api, self.fleet)
 
     def test_reject_drift_and_missing_replicas(self):

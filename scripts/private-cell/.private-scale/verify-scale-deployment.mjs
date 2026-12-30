@@ -44,8 +44,8 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
     assert.match(await readFile(path.join(imageContext, "Dockerfile"), "utf8"), /COPY --chmod=0444/);
     const output = path.join(scratch, "cell");
     const underfunded = structuredClone(budget);
-    underfunded.usable_for_replica_fleets = 415;
-    underfunded.two_fleet_configuration.configured.writerBudget = 415;
+    underfunded.usable_for_replica_fleets = 423;
+    underfunded.two_fleet_configuration.configured.writerBudget = 423;
     await assert.rejects(() => assembleScaleCell({ ...build, output, budget: underfunded }),
       /two-fleet preflight/);
     await assert.rejects(() => assembleScaleCell({ ...build, output,
@@ -168,8 +168,8 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
                     shared_pool_permit: 0, transaction_start: 0, waiter_limit: 2, private: "omit-me" };
                   return Response.json({
                     instance_id: String(probeCase === "duplicate" ? 1 : api).repeat(32),
-                    activity, worker_lanes: null, database_pool_capacity: 12,
-                    ready: probeCase !== "unready", role: "api", database_pool_connections: 12,
+                    activity, worker_lanes: null, database_pool_capacity: 13,
+                    ready: probeCase !== "unready", role: "api", database_pool_connections: 13,
                     database_pool_idle: 1, sse_readers: 14, sse_capacity: 128, local_bindings: ["omit-me"],
                     ...Object.fromEntries(["credential_reads", "stream_reads", "scope_reads",
                       "status_reads", "usage_reports"].flatMap(name => [
@@ -183,7 +183,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
                       [kind, { samples: api, checkout_us: 10, begin_us: 20, body_us: 30,
                         commit_us: probeCase === "badCommit" ? true : 40, extra_private: "omit-me" }])),
                     usage_reports_waiting: 2, usage_queue_full_total: api, usage_queue_expired_total: 3,
-                    admission_active: 2, admission_capacity: 8, admission_rejected_total: api + 3,
+                    admission_active: 2, admission_capacity: 9, admission_rejected_total: api + 3,
                     admission_rejections_by_cause: causes, admission_begin_time: timer,
                     admission_permit_time: timer, admission_queue_time: probeCase === "missing" ? null : timer,
                   });
@@ -262,8 +262,8 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
       assert.equal(vars.TOKENCRAFT_SCALE_AUDIT_TOKEN, undefined);
       assert.equal(vars.TOKENCRAFT_CAPACITY_TOKEN, env.TOKENCRAFT_CAPACITY_TOKEN);
       if (vars.TOKENCRAFT_PROCESS_ROLE === "api") {
-        assert.equal(vars.TOKENCRAFT_API_DATABASE_CONNECTIONS, "12");
-        totalSlots += 12 + 8;
+        assert.equal(vars.TOKENCRAFT_API_DATABASE_CONNECTIONS, "13");
+        totalSlots += 13 + 8;
       } else {
         assert.equal(vars.TOKENCRAFT_PROCESS_ROLE, "worker");
         const expected = { requests: "22", workflows: "10" }[vars.TOKENCRAFT_WORKER_LANES];
@@ -272,7 +272,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
         totalSlots += Number(expected);
       }
     }
-    assert.equal(totalSlots, 208);
+    assert.equal(totalSlots, 212);
     assert(totalSlots * 2 <= Number(config.vars.TOKENCRAFT_CELL_CONNECTION_BUDGET));
     const malformed = "/v1/requests/req_" + "a".repeat(26) + "/result/other";
     assert.equal((await worker.fetch(new Request(env.CONSOLE_ORIGIN + malformed,

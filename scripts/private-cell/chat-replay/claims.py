@@ -1,5 +1,6 @@
 """Run the private trial migration and complete claim statements on synthetic PG17 tables."""
 import argparse
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -43,7 +44,29 @@ def clean(sql):
     assert sql("SELECT max(turn) FROM gateway_queue_turns;") == "7"
 
 
-def exercise(sql, hold):
+def competing_workers(sql, pending):
+    """Before commit, only the returned jobs should be unavailable to peers."""
+    results = {}
+    for size in (2, 4, 8, 12):
+        ordered = sql(LANE + "BEGIN;" + batch(4 * size) + "ROLLBACK;").splitlines()
+        with ExitStack() as workers:
+            taken = []
+            for _ in range(3):
+                taken.extend(workers.enter_context(pending(LANE + batch(size), size)))
+                assert taken == ordered[:len(taken)]
+                for table, key in (("gateway_requests", "id"), ("gateway_provider_runs", "request_id")):
+                    locked = sql(f"""WITH free AS (
+                        SELECT {key} FROM {table} WHERE {key} IN
+                            (SELECT id FROM gateway_requests WHERE sid<=434) FOR UPDATE SKIP LOCKED
+                    ) SELECT id FROM gateway_requests WHERE sid<=434 EXCEPT SELECT {key} FROM free;""")
+                    assert set(locked.splitlines()) == set(taken)
+            assert sql(LANE + "BEGIN;" + batch(size) + "ROLLBACK;").splitlines() == ordered[len(taken):]
+            results[size] = measure(sql, BATCH, size)
+        clean(sql)
+    return results
+
+
+def exercise(sql, hold, pending):
     reference, _ = selectors()
     wrapper = (MIGRATION.parent / "0247_retry_connector_claim_prefix.sql").read_bytes()
     assert hashlib.sha256(wrapper).hexdigest() == "53b41549c1ae4c245f4a3bc3cd9cd15a4fbaff5f1d43b4d99ab6bac33878f55b"
@@ -54,6 +77,7 @@ def exercise(sql, hold):
             sql(transaction())
         result[label] = {n: measure(sql, BATCH, n) for n in (1, 4, 8, 12)}
         clean(sql)
+    result["three_busy_workers"] = competing_workers(sql, pending)
     result["ordered_claim_checks"] = validate(sql, hold, (reference, BATCH))
     clean(sql)
     # Closing a worker connection before commit must return the same jobs.

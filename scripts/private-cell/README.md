@@ -46,7 +46,7 @@ The staging command uses committed Git blobs. It prints the revision to bind to 
 
 ## Measurement and recovery rules
 
-- Start with 12 writer connections per API, 22 per request worker and 10 per workflow worker. Include up to eight read connections per API. This accounts for 208 connections per fleet and 416 during overlap. Confirm at least 416 usable connections after administrative reserves and existing sessions. The trial targets 448 total connections. Stop before traffic if any request worker reports the previous 15-connection pool.
+- Start with 13 writer connections per API, 22 per request worker and 10 per workflow worker. Include up to eight read connections per API. This accounts for 212 connections per fleet and 424 during overlap. Confirm at least 424 usable connections after administrative reserves and existing sessions. The trial targets 448 total connections. Stop before traffic if any request worker reports the previous 15-connection pool.
 - Workflow children take the policy barrier and live parent lease before a fresh SQL snapshot checks the scoped replay key with routing inputs. A hit follows the full receipt, authorization and intent checks. No grant, lease or submission credit is cached between children.
 - After an ambiguous response, issue only receipt GETs. Preserve the original 30-second window, five follow-ups at most, server retry delays and a minimum 25 ms gap between dispatches. Keep direct groups within one identity, transport, project and revision, with at most 16 distinct keys and 1,031 header bytes. Workflow checks remain individual. For a 30-second recovery with five follow-ups, save the last workflow GET until at least 24 seconds have elapsed. Queueing and jitter count against the same deadline.
 - Start with ten concurrent GETs. After three slow successful responses across multiple projects in two seconds, allow up to 13 total, including at most ten direct reads. A failure, fast response or stale sample closes the extra capacity to new work. In-flight reads keep their original deadlines. Flush partial groups with 13 seconds left to leave room for retry.
@@ -73,9 +73,9 @@ keep enough budget for teardown. Run `python3 -B -m unittest discover -s scripts
 
 Use `startup_capacity.check_capacity(api, fleet)` on the parsed, authenticated
 capacity snapshots for this deployment. Require all four APIs and all twelve
-replicas. A 12-connection API pool reserves two slots for cancellation and
+replicas. A 13-connection API pool reserves two slots for cancellation and
 credential checks. Its admission lane leaves two more slots available, giving
-eight concurrent admissions per process. The workflow limit is six per
+nine concurrent admissions per process. The workflow limit is six per
 10-connection pool. Reject a mismatch in either snapshot before sending load.
 
 ## Checking writer latency after smoke
@@ -102,8 +102,8 @@ separately to distinguish pool pressure from slow queries.
 The same command reads the smoke admission counters in `smoke.samples`.
 At the scheduled mix, 260 offers/s include 78 status and usage reads. Even
 if every read succeeds, 250 completions/s need at least 172 admissions/s.
-With 32 API permits that leaves 186.05 ms per admission if all slots are
-productive. The screen compares this budget to cumulative permit time
+With 36 API permits that leaves 209.30 ms per admission if all slots are
+productive. Track the separate 186 ms hold target even with this extra capacity. The screen compares this budget to cumulative permit time
 divided by the number of observed holds. It rejects missing intervals,
 replica changes and counter resets. Load can change the average and workers
 still have to finish each job. This model cannot certify throughput.
@@ -141,9 +141,11 @@ for dispatch. The runner extracts the existing selection from migration 243,
 checks its hash and compares three plans. They use the original indexes, an
 additional partial index, and that index with a per-project limit applied
 after the eligibility checks. The limit bounds the rows ranked for each
-project. The scan can still visit ineligible rows. When a row lock prevents
-selecting a targeted job, the candidate runs the reference selection in the
-same statement. The result must match the reference order under the tested
+project. The scan can still visit ineligible rows. For multi-job requests, try up to four batches
+of those ordered candidates to account for the other three workers. The
+lateral lock skips busy rows before the final limit. The selector uses the
+reference query in the same statement if locks prevent a full batch.
+Single-job requests keep the original fallback on a skipped head. The result must match the reference order under the tested
 lock, binding, pause, offer-hold and timing conditions.
 
 The comparison uses a warmed generic plan with three discarded runs and
@@ -160,8 +162,10 @@ python3 -B scripts/private-cell/chat-replay/claims.py "$(pg_config --bindir)"
 The test invokes the batch wrapper from migration 247 and the lease update
 from migration 243 on synthetic tables with the columns used by those paths.
 It checks the selected IDs in order, lease writes, concurrent claimers,
-rollback on disconnect, connector recovery flags and reversal. Timings cover
-the database statement. Pool waits, network transit and commit latency
+rollback on disconnect, connector recovery flags and reversal. With three
+open claims, a fourth worker must see the next jobs in the reference order.
+Independent probes also check for excess locks on request and provider rows.
+Timings cover the database statement. Pool waits, network transit and commit latency
 require a hosted run.
 
 The private controller can import `transaction()` from `chat-replay/trial.py`
