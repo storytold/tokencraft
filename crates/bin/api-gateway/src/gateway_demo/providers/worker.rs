@@ -53,7 +53,7 @@ pub(super) async fn run(
     catalog: Arc<CatalogStore>,
     readiness: Arc<Readiness>,
 ) {
-    let writes = Arc::new(super::QueueWrites::new(pool.clone()));
+    let writes = Arc::new(super::QueueWrites::new(pool.clone(), Arc::clone(&readiness)));
     let bindings: [Vec<String>; 4] = [
         runtime.connectors.digests().map(str::to_owned).collect(),
         runtime.connectors.recovery_digests().map(str::to_owned).collect(),
@@ -175,6 +175,9 @@ pub(super) async fn run(
             continue;
         }
         if tasks.len() >= runtime.task_limit {
+            if let Some(clean) = returned {
+                writes.offer_claim(clean.connection, clean.checked_out, clean.uses);
+            }
             readiness.provider_observed(true);
             continue;
         }
@@ -252,6 +255,11 @@ pub(super) async fn run(
             for group in claim_order.groups() {
                 slots.refill_pending(group, runtime.task_limit, poll_demand);
             }
+        }
+        // Immediate media claims take precedence. An unused checkout can
+        // skip the return-to-pool ping before an independent queue write.
+        if let Some(clean) = returned {
+            writes.offer_claim(clean.connection, clean.checked_out, clean.uses);
         }
         if claims.is_empty() && retry_after.iter().all(Option::is_none) {
             readiness.provider_observed(true);

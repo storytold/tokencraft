@@ -57,7 +57,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
     assert.equal(config.name, profile.branch);
     assert.equal(config.vars.TOKENCRAFT_CELL_WORKFLOW_REPLICAS, "4");
     assert.equal(config.vpc_services, undefined);
-    assert.deepEqual(config.placement, { host: "aws-us-east-2-fixture.psdb.cloud:5432" });
+    assert.deepEqual(config.placement, { region: "aws:us-east-2" });
     assert.deepEqual(config.services, [{ binding: "SELF", service: config.name }]);
     assert.equal(config.routes, undefined);
     assert.equal(config.preview_urls, false);
@@ -138,7 +138,8 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
                   assert.deepEqual([...request.headers], [["authorization", "Bearer " + env.TOKENCRAFT_CAPACITY_TOKEN]]);
                   assert.equal(request.method, "GET");
                   assert.equal(request.redirect, "error");
-                  const activity = { writer_samples: 2, writer_failures: 0, checkout_us: 5,
+                  const activity = { connector_permit_checkouts: 23, connector_permit_reused: 7,
+                    connector_permit_from_claim: 2, writer_samples: 2, writer_failures: 0, checkout_us: 5,
                     submissions: probeCase === "missingSubmit" ? [] : [0, 1].map(i => ({
                       samples: 3, checkout_us: 5300, begin_us: 9200, select_us: 12000 + i,
                       finish_us: probeCase === "badTiming" ? true : 6000, initial_slots: 4,
@@ -353,6 +354,10 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
     assert.equal(rows[4].totals.chat_submit_select_us, 12000);
     assert.equal(rows[7].totals.connector_submit_select_us, 12001);
     assert.equal(rows[3].totals.chat_submit_samples, undefined);
+    assert.equal(rows[4].totals.connector_permit_checkouts, 23);
+    assert.equal(rows[4].totals.connector_permit_reused, 7);
+    assert.equal(rows[4].totals.connector_permit_from_claim, 2);
+    assert.equal(rows[8].totals.connector_permit_checkouts, undefined);
     assert.equal(rows[8].totals.connector_submit_samples, undefined);
     assert.equal(rows[8].gauges.workflow_tasks, 2);
     assert.equal(rows[8].gauges.admission_capacity, 6);
@@ -375,7 +380,7 @@ test("the private deployment connects the exact 12 replicas and gates ingress", 
       image_context_generated: true,
       wrangler_dry_run: dryRunPassed,
       private_metrics: { distinct_access: true, default_api_only: true, allowlisted: true, complete_apis: 4,
-        topology: 12, self_warm: true, placement: config.placement.host,
+        topology: 12, self_warm: true, placement: config.placement.region,
         invalid_samples_excluded: ["missing", "unready", "error", "duplicate", "redirect", "badCounter", "badGauge", "badCommit"] },
       production_worker_reused_byte_for_byte: true,
       replicas_started: { api: 4, requests: 4, workflows: 4 },

@@ -112,8 +112,9 @@ still have to finish each job. This model cannot certify throughput.
 
 The private assembler in `.private-scale/assemble-scale-cell.mjs` accepts
 `--writer` with the validated hostname from the disposable Ohio runtime role.
-Pass the host alone. It sets the [Worker TCP placement hint](https://developers.cloudflare.com/workers/configuration/placement/)
-for port 5432. Keep credentials in Worker secrets. The private Worker preserves
+Pass the host alone. After validating the writer, the assembler sets the
+[Worker region hint](https://developers.cloudflare.com/workers/configuration/placement/)
+to `aws:us-east-2`. Keep credentials in Worker secrets. The private Worker preserves
 the Eastern North America location hint for first use of each gateway object.
 [Container placement](https://developers.cloudflare.com/containers/concepts/placement/)
 can differ from the object or Worker. Check live measurements before ramping.
@@ -124,6 +125,20 @@ This gives overlapping reads a chance to share the gateway's in-flight
 aggregate after authorization. All callers still reach the gateway. The
 selector stores no tokens or responses. Writes keep the normal single
 dispatch rule. Run `node --test scripts/private-cell/placement.test.mjs`.
+
+## Measuring connector checkouts
+
+Each fenced send still requires an independent authorization. When the media
+scheduler needs no immediate follow-up claim, a committed checkout can serve
+a queued write before returning to SQLx. At 22 connections, six shared write
+slots and one slot for completed claims fit inside one third of the pool.
+The original four-use, 120 ms limits include the preceding claims. Errors,
+canceled operations and open transactions cannot donate a checkout.
+
+For each request worker, compare differences in `connector_permit_checkouts`,
+`connector_permit_reused` and `connector_permit_from_claim` across the same
+instance and interval. The last counter is the subset reused immediately
+after a claim. An acquisition is not proof of a successful permit or send.
 
 ## Checking provider capacity after a private run
 

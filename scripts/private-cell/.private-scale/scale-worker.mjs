@@ -133,6 +133,12 @@ function activitySummary(data, lane, ordinal) {
   const totals = pick(activity, ["writer_samples", "writer_failures", "checkout_us", "writer_query_us"]);
   if (!Array.isArray(activity.claims) || activity.claims.length !== 4) throw new Error("Incomplete claims");
   if (lane === "requests") {
+    const permits = pick(activity, [
+      "connector_permit_checkouts", "connector_permit_reused", "connector_permit_from_claim",
+    ]);
+    if (permits.connector_permit_from_claim > permits.connector_permit_reused ||
+        permits.connector_permit_reused > permits.connector_permit_checkouts) throw new Error("Invalid permit checkouts");
+    Object.assign(totals, permits);
     if (!Array.isArray(activity.submissions) || activity.submissions.length !== 2) {
       throw new Error("Missing submission timings");
     }

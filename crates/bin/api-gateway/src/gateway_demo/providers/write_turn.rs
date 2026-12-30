@@ -2,14 +2,17 @@
 // statements. Never hold a connection across provider I/O, share transactions,
 // or transfer a checkout after a cancellation or database error.
 use std::{collections::VecDeque, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use crate::gateway_demo::readiness::Readiness;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, pool::PoolConnection};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 const PARALLEL: usize = 3;
-// Full-size request workers can share up to one third of their pool.
-// Smaller pools retain the original three-slot ceiling.
-fn write_slots(max_connections: u32) -> usize {
-    (max_connections as usize / 3).clamp(PARALLEL, 5)
+// On pools of 18+ reserve one reuse slot for a completed media claim.
+// This bounds shared checkouts (not the number of concurrent DB writes).
+fn write_slots(max_connections: u32) -> (usize, usize) {
+    let total = (max_connections as usize / 3).clamp(PARALLEL, 8);
+    let claim = usize::from(total > 5);
+    (total - claim, claim)
 }
 
 const TURN_LIMIT: u8 = 4;
@@ -24,6 +27,7 @@ pub(super) struct Turn {
     slot: Option<OwnedSemaphorePermit>,
     started: Instant,
     uses: u8,
+    from_claim: bool,
 }
 
 impl AsMut<PgConnection> for Turn {
@@ -42,14 +46,19 @@ struct Standby {
 pub(super) struct QueueWrites {
     pool: PgPool,
     slots: Arc<Semaphore>,
+    claim_slot: Arc<Semaphore>,
+    readiness: Arc<Readiness>,
     standby: Arc<Mutex<Option<Standby>>>,
     waiting: Mutex<VecDeque<oneshot::Sender<Turn>>>,
 }
 
 impl QueueWrites {
-    pub(super) fn new(pool: PgPool) -> Self {
+    pub(super) fn new(pool: PgPool, readiness: Arc<Readiness>) -> Self {
+        let (ordinary, claim) = write_slots(pool.options().get_max_connections());
         Self {
-            slots: Arc::new(Semaphore::new(write_slots(pool.options().get_max_connections()))),
+            slots: Arc::new(Semaphore::new(ordinary)),
+            claim_slot: Arc::new(Semaphore::new(claim)),
+            readiness,
             pool,
             waiting: Mutex::default(),
             standby: Arc::default(),
@@ -125,7 +134,20 @@ impl QueueWrites {
             }
         };
         let connection = self.pool.acquire().await?;
-        Ok(Some(Turn { connection, slot: Some(permit), started: Instant::now(), uses: 0 }))
+        Ok(Some(Turn { connection, slot: Some(permit), started: Instant::now(), uses: 0, from_claim: false }))
+    }
+
+    // Only after the scheduler has declined this clean claim checkout. Keep
+    // the original age and use count. No waiting for a slot or new SQL.
+    pub(super) fn offer_claim(&self, connection: PoolConnection<Postgres>, started: Instant, uses: u8) {
+        let Ok(slot) = Arc::clone(&self.claim_slot).try_acquire_owned() else { return };
+        self.handoff(Turn { connection, slot: Some(slot), started, uses, from_claim: true });
+    }
+
+    pub(super) async fn acquire_connector(&self) -> sqlx::Result<Turn> {
+        let turn = self.acquire().await?;
+        self.readiness.record_connector_checkout(turn.uses != 0, turn.from_claim);
+        Ok(turn)
     }
 
     pub(super) async fn acquire(&self) -> sqlx::Result<Turn> {
@@ -133,7 +155,7 @@ impl QueueWrites {
             return Ok(turn);
         }
         let connection = self.pool.acquire().await?;
-        Ok(Turn { connection, slot: None, started: Instant::now(), uses: 0 })
+        Ok(Turn { connection, slot: None, started: Instant::now(), uses: 0, from_claim: false })
     }
 
     fn reusable(&self, turn: &Turn) -> bool {
@@ -143,6 +165,11 @@ impl QueueWrites {
 
     pub(super) fn release(&self, mut turn: Turn) {
         turn.uses += 1;
+        turn.from_claim = false;
+        self.handoff(turn);
+    }
+
+    fn handoff(&self, mut turn: Turn) {
         if !self.reusable(&turn) {
             return;
         }
@@ -176,13 +203,71 @@ impl QueueWrites {
 mod tests {
     use super::*;
 
+    fn test_writes(pool: PgPool) -> QueueWrites {
+        use crate::gateway_demo::process::{ProcessRole, WorkerLanes};
+        let ready = Readiness::new(ProcessRole::Worker, WorkerLanes::Requests, true, None, "postgresql");
+        QueueWrites::new(pool, Arc::new(ready))
+    }
+
     async fn backend(conn: &mut PgConnection) -> sqlx::Result<i32> {
         sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(conn).await
     }
 
     #[tokio::test]
+    async fn unused_claim_connection_serves_a_fresh_write_without_a_pool_return() {
+        let fixture = db::test_fixtures::create_test_pool().await;
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(22)
+            .connect_with(fixture.connect_options().as_ref().clone()).await.unwrap();
+        let writes = test_writes(pool.clone());
+        let mut claim = pool.acquire().await.unwrap();
+        let sql = "SELECT pg_backend_pid(), txid_current()";
+        let mut tx = claim.begin().await.unwrap();
+        let (pid, before): (i32, i64) = sqlx::query_as(sql).fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let waiting = writes.register();
+        let started = Instant::now();
+        writes.offer_claim(claim, started, TURN_LIMIT - 1);
+        let mut turn = waiting.await.unwrap_or_else(|_| panic!("missing claim handoff"));
+        assert_eq!(turn.started, started);
+        assert_eq!(turn.uses, TURN_LIMIT - 1);
+        assert!(turn.from_claim && !turn.connection.is_in_transaction());
+        let (same, after): (i32, i64) = sqlx::query_as(sql).fetch_one(turn.as_mut()).await.unwrap();
+        assert_eq!(pid, same);
+        assert_ne!(before, after);
+        let mut next = writes.register();
+        writes.release(turn);
+        assert!(next.try_recv().is_err());
+        assert_eq!(writes.claim_slot.available_permits(), 1);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn claim_handoff_rejects_stale_busy_or_uncommitted_checkouts() {
+        let fixture = db::test_fixtures::create_test_pool().await;
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(22)
+            .connect_with(fixture.connect_options().as_ref().clone()).await.unwrap();
+        let writes = test_writes(pool.clone());
+        let mut waiting = writes.register();
+        writes.offer_claim(pool.acquire().await.unwrap(), Instant::now() - MAX_AGE, 1);
+        writes.offer_claim(pool.acquire().await.unwrap(), Instant::now(), TURN_LIMIT);
+        let mut uncommitted = pool.acquire().await.unwrap();
+        // Use SQLx's transaction manager so its depth counter also sees BEGIN.
+        // Discard this test socket instead of recycling an open transaction.
+        uncommitted.close_on_drop();
+        std::mem::forget(uncommitted.begin().await.unwrap());
+        assert!(uncommitted.is_in_transaction());
+        writes.offer_claim(uncommitted, Instant::now(), 1);
+        let held = writes.claim_slot.try_acquire().unwrap();
+        writes.offer_claim(pool.acquire().await.unwrap(), Instant::now(), 1);
+        assert!(waiting.try_recv().is_err());
+        drop(held);
+        drop(waiting);
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn clean_turn_uses_one_checkout_and_stops_at_the_bound() {
-        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let writes = test_writes(db::test_fixtures::create_test_pool().await);
         let mut turn = writes.checkout().await.unwrap().unwrap();
         let pid = backend(&mut turn.connection).await.unwrap();
         for uses in 1..TURN_LIMIT {
@@ -210,7 +295,7 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_handoff_expires_before_reuse_and_direct_checkouts_never_transfer() {
-        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let writes = test_writes(db::test_fixtures::create_test_pool().await);
         let mut turn = writes.acquire().await.unwrap();
         let waiting = writes.register();
         turn.started = Instant::now();
@@ -233,7 +318,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_and_cancelled_writes_do_not_pass_on_the_checkout() {
-        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let writes = test_writes(db::test_fixtures::create_test_pool().await);
         let mut pending = writes.register();
         let error = writes.write(async |conn| {
             sqlx::query("SELECT 1 / 0").execute(conn).await
@@ -261,7 +346,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_pool_bypasses_the_wait_when_every_reuse_slot_is_occupied() {
-        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let writes = test_writes(db::test_fixtures::create_test_pool().await);
         let held = Arc::clone(&writes.slots).acquire_many_owned(PARALLEL as u32).await.unwrap();
         let mut spare = writes.pool.acquire().await.unwrap();
         spare.return_to_pool().await;
@@ -275,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_slots_allow_normal_checkout_and_prune_expired_waiters() {
-        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let writes = test_writes(db::test_fixtures::create_test_pool().await);
         let held = Arc::clone(&writes.slots).acquire_many_owned(PARALLEL as u32).await.unwrap();
         let mut checked_out = Vec::new();
         for _ in 0..writes.pool.options().get_max_connections() {
@@ -298,7 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn queued_call_observes_prior_commit_in_a_new_transaction() {
-        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let writes = test_writes(db::test_fixtures::create_test_pool().await);
         let held = Arc::clone(&writes.slots).acquire_many_owned((PARALLEL - 1) as u32).await.unwrap();
         let mut turn = writes.checkout().await.unwrap().unwrap();
         let mut others = Vec::new();
@@ -331,16 +416,18 @@ mod tests {
     }
 
     #[test]
-    fn full_size_worker_limits_handoffs_to_five_slots() {
-        assert_eq!(write_slots(10), 3);
-        assert_eq!(write_slots(12), 4);
-        assert_eq!(write_slots(15), 5);
-        assert_eq!(write_slots(60), 5);
+    fn worker_reserves_at_most_one_claim_slot_inside_the_reuse_limit() {
+        assert_eq!(write_slots(10), (3, 0));
+        assert_eq!(write_slots(12), (4, 0));
+        assert_eq!(write_slots(15), (5, 0));
+        assert_eq!(write_slots(18), (5, 1));
+        assert_eq!(write_slots(22), (6, 1));
+        assert_eq!(write_slots(60), (7, 1));
     }
 
     #[tokio::test]
     async fn standby_uses_fresh_transactions_and_expires_without_new_arrivals() {
-        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let writes = test_writes(db::test_fixtures::create_test_pool().await);
         let mut first = writes.acquire().await.unwrap();
         let mut spare = writes.pool.acquire().await.unwrap();
         spare.return_to_pool().await;
@@ -360,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_parking_without_headroom_and_no_reuse_past_deadline() {
-        let writes = QueueWrites::new(db::test_fixtures::create_test_pool().await);
+        let writes = test_writes(db::test_fixtures::create_test_pool().await);
         let mut turn = writes.acquire().await.unwrap();
         let mut others = Vec::new();
         for _ in 1..writes.pool.options().get_max_connections() {

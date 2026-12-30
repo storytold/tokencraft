@@ -1453,7 +1453,7 @@ async fn submit_connector(
                     if connector.fenced_submissions && !run.fallback_requested {
                         let uploads = rerank.as_ref().map(|images| images.ids.as_slice());
                         connector_permit = gateway_requests::begin_fenced_connector_submission_with(
-                            pool, &run, authorization, uploads, || writes.acquire(), |clean| writes.release(clean),
+                            pool, &run, authorization, uploads, || writes.acquire_connector(), |clean| writes.release(clean),
                         ).await?;
                         if connector_permit.is_none() {
                             return Ok(());

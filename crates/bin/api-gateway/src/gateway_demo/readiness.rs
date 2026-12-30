@@ -96,6 +96,9 @@ pub(super) struct Activity {
     claims: [ClaimActivity; 4],
     // Pool checkouts consumed a second time, indexed like claims.
     reused_claim_checkouts: [u64; 4],
+    connector_permit_checkouts: u64,
+    connector_permit_reused: u64,
+    connector_permit_from_claim: u64,
     // Chat, then connector submission.
     submissions: [SubmissionStages; 2],
     early_chat_releases: u64,
@@ -265,6 +268,13 @@ impl Readiness {
         let mut stats = self.activity.lock().unwrap_or_else(|error| error.into_inner());
         stats.early_chat_releases = stats.early_chat_releases.saturating_add(1);
         stats.early_chat_slots = stats.early_chat_slots.saturating_add(count as u64);
+    }
+
+    pub(super) fn record_connector_checkout(&self, reused: bool, from_claim: bool) {
+        let mut stats = self.activity.lock().unwrap_or_else(|error| error.into_inner());
+        stats.connector_permit_checkouts = stats.connector_permit_checkouts.saturating_add(1);
+        stats.connector_permit_reused = stats.connector_permit_reused.saturating_add(u64::from(reused));
+        stats.connector_permit_from_claim = stats.connector_permit_from_claim.saturating_add(u64::from(from_claim));
     }
 
     pub(super) fn record_claim_reuse(&self, group: usize) {
