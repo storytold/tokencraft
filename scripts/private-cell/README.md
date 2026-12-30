@@ -125,6 +125,31 @@ aggregate after authorization. All callers still reach the gateway. The
 selector stores no tokens or responses. Writes keep the normal single
 dispatch rule. Run `node --test scripts/private-cell/placement.test.mjs`.
 
+## Checking provider capacity after a private run
+
+Use `dispatch_capacity.dispatch_capacity(seconds, offers, dispatched)` after
+the audited 260/s phase. Pass per-operation offer counts, including errors,
+and unique initial dispatch counts for chat and media from the same window.
+For example, with the private phase statistics loaded as `stats`, run this
+from `scripts/private-cell`.
+
+```python
+from dispatch_capacity import dispatch_capacity
+
+offers = {op: sum(counts.values()) for op, counts in stats["by_operation"].items()}
+jobs = {op: counts["dispatched_by_cutoff"]
+        for op, counts in stats["provider_dispatch"]["by_adapter"].items()}
+print(dispatch_capacity(stats["offered_seconds"], offers, jobs))
+```
+
+At 250 completions/s, even 78 successful reads, 78 chats and 52 direct
+media calls per second leave 42 workflows to complete. Each needs two media
+jobs. That requires at least 136 media and 214 total first dispatches/s.
+The upper bound assumes every dispatched job succeeds before cutoff and pairs
+remaining media jobs perfectly. It cannot qualify a run. A missing conditional
+minimum means that even all available media jobs could not offset the chat
+shortfall. Recalculate if the fixture mix or workflow definition changes.
+
 ## Replaying chat selection locally
 
 Run this experiment with a PostgreSQL 17 installation and Python 3.12. The
