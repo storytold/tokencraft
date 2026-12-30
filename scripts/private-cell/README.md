@@ -107,3 +107,20 @@ productive. The screen compares this budget to cumulative permit time
 divided by the number of observed holds. It rejects missing intervals,
 replica changes and counter resets. Load can change the average and workers
 still have to finish each job. This model cannot certify throughput.
+
+## Ohio placement and report routing
+
+The private assembler in `.private-scale/assemble-scale-cell.mjs` accepts
+`--writer` with the validated hostname from the disposable Ohio runtime role.
+Pass the host alone. It sets the [Worker TCP placement hint](https://developers.cloudflare.com/workers/configuration/placement/)
+for port 5432. Keep credentials in Worker secrets. The private Worker preserves
+the Eastern North America location hint for first use of each gateway object.
+[Container placement](https://developers.cloudflare.com/containers/concepts/placement/)
+can differ from the object or Worker. Check live measurements before ramping.
+
+For an authenticated default usage read, the selector prefers one healthy
+replica while it is within one pending call of the least loaded replica.
+This gives overlapping reads a chance to share the gateway's in-flight
+aggregate after authorization. All callers still reach the gateway. The
+selector stores no tokens or responses. Writes keep the normal single
+dispatch rule. Run `node --test scripts/private-cell/placement.test.mjs`.

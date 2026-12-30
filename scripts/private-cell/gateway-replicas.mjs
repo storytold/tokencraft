@@ -57,6 +57,19 @@ export function gatewayReplicaPool(env) {
   return pools.get(env);
 }
 
+// Only the gateway can authorize and combine concurrent default usage reads.
+// A routing hint keeps matching calls near its in-flight summary. Never retain
+// a credential, digest, result or response body in the Worker.
+async function usageReplica(request, api) {
+  if (request.method !== "GET") return;
+  const url = new URL(request.url);
+  if (url.pathname !== "/v1/usage" || url.search) return;
+  const auth = request.headers.get("Authorization");
+  if (!auth || auth.length > 512 || !/^Bearer [^\s,]+$/.test(auth)) return;
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(auth));
+  return api[new DataView(bytes).getUint32(0) % api.length];
+}
+
 class ReplicaPool {
   constructor(env, { apis, workers, workflows }) {
     this.env = env;
@@ -124,6 +137,7 @@ class ReplicaPool {
 
   async forward(request, ctx) {
     const { sample, api } = await this.readyMembers(ctx);
+    const preferred = await usageReplica(request, api);
     if (!sample.ready.size) return undefined;
     // Dispatch immediately to any idle, confirmed API. Only overlapping
     // requests wait briefly for the other probes in this same sample.
@@ -151,6 +165,13 @@ class ReplicaPool {
         best = score;
         index = candidate;
       }
+    }
+    // At most one extra outstanding header wait. Never override the 503
+    // penalty, rotate-all-recovering behavior, or membership in the sample.
+    if (preferred && !recovering && sample.ready.has(preferred)
+        && !(this.busyUntil.get(preferred) > now)
+        && (this.pending.get(preferred) ?? 0) <= best + 1) {
+      index = ready.indexOf(preferred);
     }
     const name = ready[index];
     this.cursor = (index + 1) % ready.length;
