@@ -143,7 +143,7 @@ export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; 
         </div>
       </div>}
       <div id={editorId} hidden={!creating}>
-        {creating && !credentialId && <CreateKey disabled={disabled} onCreate={async (input) => {
+        {creating && !credentialId && <CreateKey canFund={isDefault && data?.can_issue_wallet_keys === true} disabled={disabled} onCreate={async (input) => {
           if (await change((signal) => projectsApi.createPrincipal(scope, input, signal),
             input.attach ? `${input.name} is attached to this project.` : `${input.name} was created.`, input.name)) {
             setCreating(false);
@@ -211,6 +211,7 @@ export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; 
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="wrap-anywhere">
                               <code className="font-medium text-fg">{key.key_prefix}…</code>{" · "}
+                              {key.craft_wallet && <Badge tone="brand">Craft Wallet</Badge>}
                               {key.workload_binding && <span className="font-medium text-fg">Workload {key.workload_binding} · </span>}
                               {key.revoked_at ? "Revoked" : active ? "Expires" : "Expired"} {date.format(new Date(key.revoked_at ?? key.expires_at))}
                               {active && key.lifetime_policy_blocked && <span className="block text-xs text-muted">Blocked by lifetime policy</span>}
@@ -256,20 +257,25 @@ export function ProjectCredentials({ scope, isDefault }: { scope: ProjectScope; 
 
 type KeyInput = Parameters<typeof projectsApi.createPrincipal>[1];
 
-function CreateKey({ disabled, onCreate }: { disabled: boolean; onCreate: (input: KeyInput) => Promise<void> }) {
+function CreateKey({ disabled, canFund, onCreate }: { disabled: boolean; canFund: boolean; onCreate: (input: KeyInput) => Promise<void> }) {
   const [name, setName] = useState("");
   const [client, setClient] = useState("");
   const [expires, setExpires] = useState(String(lifetime));
   const [scopes, setScopes] = useState<KeyScope[]>(requestScopes);
   const [attach, setAttach] = useState(true);
+  const [wallet, setWallet] = useState(false);
   const [budget, setBudget] = useState("");
   const [period, setPeriod] = useState<BudgetPeriod>("monthly");
   const limit = parseDollarCap(budget, maxMonthlyBudget);
+  const needsBudget = wallet && (!limit || limit <= 0);
+  const valid = name.trim() && scopes.length && limit !== undefined
+    && (!wallet || (canFund && scopes.includes("requests:submit") && !needsBudget));
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!name.trim() || !scopes.length || disabled || limit === undefined) return;
-    await onCreate({ name: name.trim(), scopes, client_ref: client.trim() || null, expires_in_days: Number(expires), attach,
+    if (!valid || disabled || limit === undefined) return;
+    await onCreate({ name: name.trim(), scopes, client_ref: client.trim() || null, expires_in_days: Number(expires), attach: wallet ? false : attach,
+      ...(wallet && { craft_wallet: true }),
       ...(limit !== null && { budget: { limit_usd_nanos: limit, period } }),
     });
   }
@@ -322,11 +328,20 @@ function CreateKey({ disabled, onCreate }: { disabled: boolean; onCreate: (input
             ))}
           </div>
         </fieldset>
-        <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+        {canFund && <div className="space-y-1.5 rounded-lg border border-border p-3">
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm font-medium">
+            <Checkbox checked={wallet} onCheckedChange={setWallet} />
+            Pay from my Craft Wallet
+          </label>
+          <p className="text-xs text-muted">Anyone with this token can run fixed-price images up to its budget without further approval. Store it as a server secret named <code>TOKENCRAFT_API_KEY</code>. Rotating the token does not transfer Wallet access.</p>
+          {needsBudget && <p role="alert" className="text-xs text-rose-600 dark:text-rose-300">Set a positive token budget for Wallet spending.</p>}
+          {wallet && !scopes.includes("requests:submit") && <p role="alert" className="text-xs text-rose-600 dark:text-rose-300">Enable request submission to use Craft Wallet.</p>}
+        </div>}
+        {!wallet && <label className="flex cursor-pointer items-center gap-2.5 text-sm">
           <Checkbox checked={attach} onCheckedChange={setAttach} />
           Attach as project key
-        </label>
-        <Button type="submit" disabled={!name.trim() || !scopes.length || limit === undefined}>Issue key</Button>
+        </label>}
+        <Button type="submit" disabled={!valid}>Issue key</Button>
       </fieldset>
     </form>
   );

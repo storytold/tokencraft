@@ -43,7 +43,7 @@ Apply migrations 0216 and 0217 and refresh the runtime grants for this sandbox. 
 
 Craft MCP can connect a single linked personal default project through the private `CraftAccess` binding. Approval pins that project and client. Each call rechecks the Craft ID link, current owner and project. Only enable `TOKENCRAFT_CRAFT_MCP_SPEND` on an isolated Worker with a spending-enabled Wallet sandbox. The client must also have a spending ceiling, a generation grant and the user's approval of a specific quoted job.
 
-For an unattended server, sign in as the owner of a linked personal project. Send a session-authenticated `POST /v1/projects/{project}/service-principals?account_id={account}` with this body. The example permits up to $0.05 per day.
+For an unattended server, sign in as the owner of a linked personal project. In **Projects → API keys → Create key**, select **Pay from my Craft Wallet**, choose a positive budget and expiration, then select **Issue key**. This control appears only for eligible owners when spending is available. To issue the same key programmatically, send a session-authenticated `POST /v1/projects/{project}/service-principals?account_id={account}` with this body. The example permits up to $0.05 per day.
 
 ```json
 {

@@ -34,6 +34,8 @@ struct Principal {
 
 #[derive(Serialize)]
 struct KeyMetadata {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    craft_wallet: bool,
     id: GatewayProjectKeyId,
     principal_id: GatewayPrincipalId,
     key_prefix: String,
@@ -46,12 +48,15 @@ struct KeyMetadata {
 
 #[derive(Serialize)]
 pub struct Credentials {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    can_issue_wallet_keys: bool,
     attached_principal_id: Option<GatewayPrincipalId>,
     principals: Vec<Principal>,
     keys: Vec<KeyMetadata>,
 }
 
 pub async fn list(
+    axum::Extension(providers): axum::Extension<Option<std::sync::Arc<super::providers::ProviderRuntime>>>,
     State(state): State<AppState>,
     auth: AuthContext,
     Query(query): Query<OrganizationQuery>,
@@ -62,11 +67,16 @@ pub async fn list(
     db_queries::gateway_requests::read_snapshot(&mut *tx).await?;
     let attached_principal_id = gateway_projects::attached_principal(&mut *tx, &account, &project.id).await?;
     let principals = gateway_projects::list_principals(&mut *tx, &account, &project.id).await?;
+    let can_issue_wallet_keys = project.is_default && !auth.is_impersonation()
+        && providers.as_deref().is_some_and(|p| p.shared_wallet && p.managed_credits_enabled)
+        && gateway_projects::personal_project(&mut *tx, None, Some(&project.id)).await?
+            .is_some_and(|p| p.user == auth.user.id && p.account == account);
     let keys = gateway_projects::list_keys(&mut *tx, &account, &project.id).await?;
     tx.commit().await?;
 
     recheck_browser_account_admin(&state.pool, &auth, &account).await?;
     Ok(Json(Credentials {
+        can_issue_wallet_keys,
         attached_principal_id,
         principals: principals
             .into_iter()
@@ -81,6 +91,7 @@ pub async fn list(
         keys: keys
             .into_iter()
             .map(|row| KeyMetadata {
+                craft_wallet: row.craft_wallet,
                 id: row.id,
                 principal_id: row.principal_id,
                 key_prefix: row.key_prefix,

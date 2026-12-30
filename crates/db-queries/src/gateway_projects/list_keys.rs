@@ -11,6 +11,7 @@ pub async fn list_keys<'e, E: PgExecutor<'e>>(
     sqlx::query_as!(
         KeyRow,
         r#"SELECT k.id AS "id: GatewayProjectKeyId", k.principal_id AS "principal_id: GatewayPrincipalId",
+                  EXISTS (SELECT 1 FROM gateway_wallet_key_grants w WHERE w.key_id = k.id) AS "craft_wallet!",
                   k.key_prefix, k.expires_at, k.revoked_at, k.workload_binding,
                   NOT public.gateway_key_lifetime_permits(a.gateway_key_lifetime_days, k.created_at, k.expires_at)
                     AS "lifetime_policy_blocked!"

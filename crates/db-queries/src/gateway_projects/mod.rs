@@ -65,6 +65,7 @@ pub struct PrincipalRow {
 }
 
 pub struct KeyRow {
+    pub craft_wallet: bool,
     pub workload_binding: Option<String>,
     pub id: GatewayProjectKeyId,
     pub principal_id: GatewayPrincipalId,
