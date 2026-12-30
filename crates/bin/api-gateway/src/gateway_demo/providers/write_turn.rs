@@ -10,14 +10,20 @@ const PARALLEL: usize = 3;
 // On pools of 18+ reserve one reuse slot for a completed media claim.
 // This bounds shared checkouts (not the number of concurrent DB writes).
 fn write_slots(max_connections: u32) -> (usize, usize) {
-    let total = (max_connections as usize / 3).clamp(PARALLEL, 8);
+    // Leave at least half of a large pool outside reusable turns for
+    // claims, recovery and ordinary checkouts. Preserve small pool limits.
+    let total = if max_connections >= 20 {
+        (max_connections as usize / 2).min(12)
+    } else {
+        (max_connections as usize / 3).max(PARALLEL)
+    };
     let claim = usize::from(total > 5);
     (total - claim, claim)
 }
 
 const TURN_LIMIT: u8 = 4;
 const MAX_AGE: Duration = Duration::from_millis(120);
-// Park at most one clean connection between closely spaced writes. The
+// Park only clean connections between closely spaced writes. Each
 // checkout remains inside the original parallelism, age and use bounds.
 const IDLE_GRACE: Duration = Duration::from_millis(8);
 const MAX_WAIT: Duration = Duration::from_millis(12);
@@ -48,7 +54,8 @@ pub(super) struct QueueWrites {
     slots: Arc<Semaphore>,
     claim_slot: Arc<Semaphore>,
     readiness: Arc<Readiness>,
-    standby: Arc<Mutex<Option<Standby>>>,
+    standby: Arc<Mutex<VecDeque<Standby>>>,
+    standby_limit: usize,
     waiting: Mutex<VecDeque<oneshot::Sender<Turn>>>,
 }
 
@@ -62,6 +69,7 @@ impl QueueWrites {
             pool,
             waiting: Mutex::default(),
             standby: Arc::default(),
+            standby_limit: if ordinary >= 9 { 3 } else { 1 },
         }
     }
 
@@ -80,8 +88,13 @@ impl QueueWrites {
     }
 
     fn take_standby(&self) -> Option<Turn> {
-        let ready = self.standby.lock().unwrap().take()?;
-        (Instant::now() < ready.deadline && self.reusable(&ready.turn)).then_some(ready.turn)
+        let mut parked = self.standby.lock().unwrap();
+        while let Some(ready) = parked.pop_front() {
+            if Instant::now() < ready.deadline && self.reusable(&ready.turn) {
+                return Some(ready.turn);
+            }
+        }
+        None
     }
 
     fn park(&self, turn: Turn) {
@@ -92,10 +105,11 @@ impl QueueWrites {
         let ticket = Arc::new(());
         {
             let mut slot = self.standby.lock().unwrap();
-            if slot.is_some() {
+            // Keep spare capacity in the SQLx pool even during bursts.
+            if slot.len() >= self.standby_limit || self.pool.num_idle() <= slot.len() {
                 return;
             }
-            *slot = Some(Standby { turn, deadline, ticket: Arc::clone(&ticket) });
+            slot.push_back(Standby { turn, deadline, ticket: Arc::clone(&ticket) });
         }
         // A stale timer must never dispose of a subsequent checkout. A weak
         // reference lets worker shutdown release the connection immediately.
@@ -103,8 +117,7 @@ impl QueueWrites {
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline.into()).await;
             if let Some(slot) = slot.upgrade() {
-                let expired = slot.lock().unwrap().take_if(|ready| Arc::ptr_eq(&ready.ticket, &ticket));
-                drop(expired);
+                slot.lock().unwrap().retain(|ready| !Arc::ptr_eq(&ready.ticket, &ticket));
             }
         });
     }
@@ -421,8 +434,42 @@ mod tests {
         assert_eq!(write_slots(12), (4, 0));
         assert_eq!(write_slots(15), (5, 0));
         assert_eq!(write_slots(18), (5, 1));
-        assert_eq!(write_slots(22), (6, 1));
-        assert_eq!(write_slots(60), (7, 1));
+        assert_eq!(write_slots(19), (5, 1));
+        assert_eq!(write_slots(20), (9, 1));
+        assert_eq!(write_slots(22), (10, 1));
+        assert_eq!(write_slots(60), (11, 1));
+    }
+
+    #[tokio::test]
+    async fn burst_handoffs_are_bounded_and_skip_expired_checkouts() {
+        let fixture = db::test_fixtures::create_test_pool().await;
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(22)
+            .connect_with(fixture.connect_options().as_ref().clone()).await.unwrap();
+        let writes = test_writes(pool.clone());
+        let mut turns = Vec::new();
+        for _ in 0..4 {
+            turns.push(writes.acquire().await.unwrap());
+        }
+        let mut spare = Vec::new();
+        for _ in 0..3 {
+            spare.push(pool.acquire().await.unwrap());
+        }
+        for mut connection in spare {
+            connection.return_to_pool().await;
+        }
+        for mut turn in turns {
+            turn.started = Instant::now();
+            writes.release(turn);
+        }
+        {
+            let mut parked = writes.standby.lock().unwrap();
+            assert_eq!(parked.len(), 3);
+            parked[0].deadline = Instant::now();
+        }
+        assert_eq!(writes.take_standby().unwrap().uses, 1);
+        assert_eq!(writes.take_standby().unwrap().uses, 1);
+        assert!(writes.take_standby().is_none());
+        assert_eq!(writes.slots.available_permits(), 10);
     }
 
     #[tokio::test]
@@ -442,7 +489,7 @@ mod tests {
         assert_ne!(tx, other);
         writes.release(next);
         wait_for_return(&writes).await;
-        assert!(writes.standby.lock().unwrap().is_none());
+        assert!(writes.standby.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -460,7 +507,7 @@ mod tests {
         others.pop().unwrap().return_to_pool().await;
         turn.started = Instant::now();
         writes.release(turn);
-        writes.standby.lock().unwrap().as_mut().unwrap().deadline = Instant::now();
+        writes.standby.lock().unwrap().front_mut().unwrap().deadline = Instant::now();
         assert!(writes.take_standby().is_none());
         assert_eq!(writes.slots.available_permits(), PARALLEL);
     }

@@ -268,8 +268,9 @@ and commit costs.
 
 Use a fresh Worker and gateway namespace for each trial. The private Worker
 selects the US jurisdiction for gateway Durable Objects, including API-driven
-worker refreshes. The Eastern North America hint and the Ohio writer's TCP
-placement target remain in effect. The jurisdiction excludes non-US gateway
+worker refreshes. The private binding omits the general Eastern North America
+hint so first access from the Worker targeting the Ohio writer over TCP can
+guide initial placement. The jurisdiction excludes non-US gateway
 containers. It cannot guarantee a particular state or latency. Keep the
 per-replica writer screen before sustained load.
 

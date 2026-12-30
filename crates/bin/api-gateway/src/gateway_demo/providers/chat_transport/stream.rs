@@ -173,15 +173,16 @@ async fn collect_deltas<'a>(
 ) {
     let first_output = first.ordinal == 1;
     batch.push(first);
-    if first_output {
-        return;
-    }
-    let deadline = Instant::now() + DELTA_BATCH_WINDOW;
-    while batch.len() < DELTA_FLUSH_COUNT {
-        let Ok(Some(delta)) = timeout_at(deadline, receiver.recv()).await else {
-            return;
-        };
-        batch.push(delta);
+    // Flush the first output immediately, including frames already in the
+    // channel. Only later batches may wait for the flush threshold.
+    if !first_output {
+        let deadline = Instant::now() + DELTA_BATCH_WINDOW;
+        while batch.len() < DELTA_FLUSH_COUNT {
+            let Ok(Some(delta)) = timeout_at(deadline, receiver.recv()).await else {
+                return;
+            };
+            batch.push(delta);
+        }
     }
     // Never wait for extra frames. Preserve the original send order, handles
     // and ciphertext for the lease-checked append and any retries.
@@ -613,7 +614,9 @@ mod tests {
 
         let budget = Semaphore::new(DELTA_BATCH_SIZE + 1);
         for (start, queued, expected) in [
-            (1, 11, 1),
+            (1, 0, 1),
+            (1, 11, 12),
+            (1, DELTA_BATCH_SIZE, DELTA_BATCH_SIZE),
             (2, DELTA_FLUSH_COUNT - 1, DELTA_FLUSH_COUNT),
             (2, 10, 11),
             (2, DELTA_BATCH_SIZE, DELTA_BATCH_SIZE),

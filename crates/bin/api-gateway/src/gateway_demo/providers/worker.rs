@@ -191,6 +191,12 @@ pub(super) async fn run(
             readiness.record_early_chat_release(count);
         }
         slots.reclaim_surplus(ClaimGroup::Connector);
+        // A full chat claim signals more work even without artifact storage.
+        // Protect the next batch from a burst of media refills. Existing
+        // claims keep their reservations and only new allocations are capped.
+        let chat = ClaimGroup::Chat as usize;
+        let busy = independent_claims && cursors[chat].full_submit && retry_after[chat].is_none();
+        slots.connector_limit = connector_budget(runtime.task_limit, reserve_chat, busy);
         let now = Instant::now();
         for group in claim_order.scheduled(independent_claims) {
             if claims.len() >= max_concurrent_claims {
@@ -418,6 +424,12 @@ struct WorkerSlots<'a> {
     connector_limit: usize,
 }
 
+fn connector_budget(tasks: usize, storage_reserve: bool, busy_chat: bool) -> usize {
+    let storage = if storage_reserve { tasks.div_ceil(4) } else { 0 };
+    let demand = if busy_chat { tasks.div_ceil(3).min(MAX_CHAT_SUBMISSION_CLAIM) } else { 0 };
+    tasks - storage.max(demand)
+}
+
 impl<'a> WorkerSlots<'a> {
     fn new(destinations: impl Iterator<Item = (&'a str, String)>, reserve_chat: bool, task_limit: usize) -> Self {
         let bindings: HashMap<_, _> = destinations.collect();
@@ -428,7 +440,7 @@ impl<'a> WorkerSlots<'a> {
         // Leave a slot for other destinations and keep media from monopolizing
         // the tasks needed by chat while shared artifact storage is blocked.
         let destination_limit = task_limit - usize::from(multiple);
-        let connector_limit = task_limit - if reserve_chat { task_limit.div_ceil(4) } else { 0 };
+        let connector_limit = connector_budget(task_limit, reserve_chat, false);
         Self {
             bindings,
             active: HashMap::new(),
@@ -1010,6 +1022,24 @@ impl Work {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_reserve_tracks_full_partial_and_empty_claims_without_stacking() {
+        let now = Instant::now();
+        let mut cursor = ClaimCursor::new(Lane::Chat);
+        let budget = |cursor: &ClaimCursor, storage| connector_budget(32, storage, cursor.full_submit);
+        assert_eq!(budget(&cursor, false), 32);
+        cursor.mark_claimed(Lane::Chat, 2, 2, now);
+        assert_eq!(budget(&cursor, false), 21);
+        assert_eq!(budget(&cursor, true), 21);
+        cursor.mark_claimed(Lane::Chat, 1, 2, now);
+        assert_eq!(budget(&cursor, true), 24);
+        cursor.mark_claimed(Lane::Chat, 1, 1, now);
+        cursor.mark_empty(Lane::Chat, now);
+        assert_eq!(budget(&cursor, false), 32);
+        assert_eq!(connector_budget(128, true, true), 96);
+        assert_eq!(connector_budget(128, false, true), 128 - MAX_CHAT_SUBMISSION_CLAIM);
+    }
 
     #[test]
     fn media_gather_is_only_for_a_small_fresh_reservations_after_a_full_batch() {
