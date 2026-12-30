@@ -88,6 +88,7 @@ def verify_release(stats, evidence, deployment, revision):
 
 
 if __name__ == "__main__":
+    from admission_pressure import admission_pressure
     import argparse
     import json
     from pathlib import Path
@@ -102,8 +103,14 @@ if __name__ == "__main__":
             return json.load(source)
 
     try:
-        result = verify_release(read("smoke.stats.json"), read("smoke/throughput-evidence.json"),
-                                read("confirmed-ha.json"), args.revision)
+        stats = read("smoke.stats.json")
+        timings = verify_release(stats, read("smoke/throughput-evidence.json"),
+                                 read("confirmed-ha.json"), args.revision)
+        with (args.directory / "smoke.samples").open(encoding="utf-8") as stream:
+            pressure = admission_pressure(stats, map(json.loads, stream))
+        if not pressure["enough"]:
+            raise ValueError("Observed admission hold exceeds the budget for 250 completions/s")
+        result = {"writer_ms": timings, "admission": pressure}
     except (OSError, ValueError) as error:
         parser.exit(1, f"Stop before short load. {error}\n")
     print(json.dumps(result, sort_keys=True))

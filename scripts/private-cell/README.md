@@ -98,3 +98,12 @@ time comes from the previous Chicago and Detroit smoke maximum of 27.286 ms
 plus 10%, rounded up. This conservative screen can reject noisy measurements.
 A pass still requires a separate throughput test. Track checkout delay
 separately to distinguish pool pressure from slow queries.
+
+The same command reads the smoke admission counters in `smoke.samples`.
+At the scheduled mix, 260 offers/s include 78 status and usage reads. Even
+if every read succeeds, 250 completions/s need at least 172 admissions/s.
+With 32 API permits that leaves 186.05 ms per admission if all slots are
+productive. The screen compares this budget to cumulative permit time
+divided by the number of observed holds. It rejects missing intervals,
+replica changes and counter resets. Load can change the average and workers
+still have to finish each job. This model cannot certify throughput.
