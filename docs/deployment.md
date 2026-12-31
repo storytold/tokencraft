@@ -805,6 +805,22 @@ HAProxy checks each replica’s `GET /ready`. Newly discovered replicas start do
 
 The proxy forwards requests once. Configure upstream ingress to avoid automatic submission retries as well. After a lost reply, callers can retry with the original idempotency key and intent. Stream reconnects recover retained chunks from cell state. The proxy logs replica selection, response status, queue time, connect time, and response timing.
 
+### Prepare a Linux proxy for sudden connection bursts
+
+If a fresh proxy pauses as concurrent connections climb, compare the proxy's `FDSize` in `/proc/<pid>/status` with the number of open descriptors in `/proc/<pid>/fd`. On Linux a multithreaded process can [wait for synchronization while expanding its descriptor table](https://github.com/torvalds/linux/blob/v6.18/fs/file.c#L227-L252). Check for `synchronize_rcu_normal` in the proxy threads' `wchan` during those pauses. Check the load generator separately.
+
+For a foreground proxy limited to 320 client connections, the following Bash entry point prepares space for both ends of the proxied connections plus listeners and checks. Use a fresh process with a soft file limit above 768 and no inherited listener or service descriptor at 768. Start from the checkout root with the normal proxy environment.
+
+```bash
+#!/bin/bash
+set -euo pipefail
+exec 768</dev/null
+exec 768<&-
+exec haproxy -db -f deploy/haproxy/cell-api.cfg
+```
+
+The shell opens and closes one descriptor before replacing itself with HAProxy. This keeps the expanded table without holding a connection or changing the file limit. Size the descriptor number for your own frontend and backend limits. Verify the table size after startup and after a reload. Compare fresh starts under the same abrupt load, including queue time, dropped arrivals and p99 latency. To revert, start HAProxy directly as above.
+
 ### Scale and verify the cell
 
 The [capacity guide](capacity.md) describes the organization submission bucket, self-service quota tiers, and the opt-in, signal-driven API and worker controller.
