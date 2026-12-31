@@ -599,12 +599,13 @@ impl ActiveRead {
 
     async fn set_policy(&mut self, deadline: i32, custom_plan: bool) -> sqlx::Result<()> {
         let transaction = self.transaction.as_mut().expect("read transaction");
+        // pg_settings enumerates every server setting. Read just this session's
+        // duration, preserving any stricter nonzero limit and its original units.
         sqlx::query(
             "SELECT set_config('statement_timeout',
-                       LEAST($1, COALESCE(NULLIF(setting::int, 0), $1))::text, true),
-                    set_config('plan_cache_mode', CASE WHEN $2 THEN 'force_custom_plan'
-                               ELSE current_setting('plan_cache_mode') END, true)
-             FROM pg_settings WHERE name = 'statement_timeout'",
+                       LEAST($1::int, NULLIF((EXTRACT(EPOCH FROM
+                           current_setting('statement_timeout')::interval) * 1000)::int, 0))::text, true),
+                    CASE WHEN $2 THEN set_config('plan_cache_mode', 'force_custom_plan', true) END",
         )
         .bind(deadline)
         .bind(custom_plan)
@@ -682,6 +683,32 @@ mod tests {
         assert_eq!(capacity.0.history_waiters.available_permits(), MAX_HISTORY_WAITERS);
         drop((admitted, admitted_next));
         assert_eq!(capacity.signals().request_history_active, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
+    async fn read_policy_caps_unlimited_and_long_timeouts_without_raising_shorter_limits() {
+        let pool = db::test_fixtures::create_test_pool().await;
+        for (initial, expected) in [("0", 2500), ("500ms", 500), ("2s", 2000), ("1min", 2500), ("1d", 2500)] {
+            let permits = ReadPermits {
+                _lane: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+                _group: None,
+                _pool: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+            };
+            let mut read = ActiveRead::begin(&pool, AUTHORITY_READ, permits).await.unwrap();
+            sqlx::query("SELECT set_config('statement_timeout', $1, true),
+                                set_config('plan_cache_mode', 'force_generic_plan', true)")
+                .bind(initial).execute(&mut **read.transaction()).await.unwrap();
+            for (custom, mode) in [(false, "force_generic_plan"), (true, "force_custom_plan")] {
+                read.set_policy(2500, custom).await.unwrap();
+                let (ms, actual): (i32, String) = sqlx::query_as(
+                    "SELECT setting::int, current_setting('plan_cache_mode')
+                     FROM pg_settings WHERE name = 'statement_timeout'",
+                ).fetch_one(&mut **read.transaction()).await.unwrap();
+                assert_eq!((ms, actual.as_str()), (expected, mode));
+            }
+            read.finish().await.unwrap();
+        }
     }
 
     #[tokio::test]
