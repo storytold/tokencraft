@@ -74,10 +74,11 @@ impl GatewayCaller {
         if let Some(PresentedKey::Project(token)) = key {
             let hash = sha256_hex(token);
             return credential_read(&state.pool, CredentialRead::ProjectKey, async |connection| {
-                let credential = gateway_projects::find_credential(&mut *connection, &hash)
-                    .await?
+                let (credential, allowed) = gateway_projects::find_credential_with_network(
+                    connection, &hash, key_network::source(),
+                ).await?
                     .ok_or_else(|| ApiError::Unauthorized("invalid project credential".into()))?;
-                key_network::require(connection, &credential.account_id).await?;
+                key_network::require_allowed(allowed)?;
                 Ok(Self::Project(credential))
             }).await;
         }
