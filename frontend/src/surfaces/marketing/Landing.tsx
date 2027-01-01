@@ -125,7 +125,7 @@ function Stage({ className, children }: { className: string; children: (running:
 export default function Landing() {
   const { user, loading } = useAuth();
   useEffect(() => {
-    // Only check a fresh visit to the bare home page. Leave SPA navigation,
+    // Only check a fresh visit or reload to the bare home page. Leave SPA navigation,
     // invites, fragments and returns from the issuer alone.
     if (!gatewayEnabled || API_BASE_URL !== location.origin || window.top !== window.self
       || ("prerendering" in document && document.prerendering)) return;
@@ -134,8 +134,8 @@ export default function Landing() {
       history.replaceState(history.state, "", "/");
       return;
     }
-    if (loading || user || visit?.type !== "navigate" || visit.name !== location.origin + "/"
-      || location.href !== visit.name || document.referrer.startsWith(location.origin + "/")) return;
+    if (loading || user || !visit || (visit.type !== "navigate" && visit.type !== "reload") || visit.name !== location.origin + "/"
+      || location.href !== visit.name || (visit.type !== "reload" && document.referrer.startsWith(location.origin + "/"))) return;
     const controller = new AbortController();
     const { signal } = controller;
     void (async () => {

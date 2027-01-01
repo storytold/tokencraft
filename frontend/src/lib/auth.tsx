@@ -5,7 +5,7 @@ import { watchAppearance } from "./watch-appearance.mjs";
 import { staticPreview } from "./gateway";
 
 type SignOutStatus = "pending" | "failed" | "unavailable" | null;
-type SignOutAttempt = { sessionId: string; destination?: "/"; request?: AbortController };
+type SignOutAttempt = { sessionId: string; manager?: string; destination?: "/"; request?: AbortController };
 type BrowserSession = { id: string | null; user: ApiUser | null; ssoProviders: string[] };
 const signOutTimeoutMs = 10_000;
 
@@ -22,6 +22,8 @@ type AuthContextValue = {
   ssoProviders: string[];
   loading: boolean;
   signOutStatus: SignOutStatus;
+  signedOutManager: string | null;
+  dismissSignOut: () => void;
   login: (email: string, password: string) => Promise<ApiUser>;
   /** `invitation` (code or token) redeems an invite during signup — see api.signup. */
   signup: (email: string, password: string, displayName?: string, invitation?: string) => Promise<ApiUser>;
@@ -36,6 +38,8 @@ const AuthCtx = createContext<AuthContextValue>({
   ssoProviders: [],
   loading: true,
   signOutStatus: null,
+  signedOutManager: null,
+  dismissSignOut: () => {},
   login: async () => {
     throw new Error("AuthProvider missing");
   },
@@ -53,6 +57,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const [session, setSession] = useState(signedOut);
   const [loading, setLoading] = useState(!staticPreview);
+  const [signedOutManager, setSignedOutManager] = useState<string | null>(null);
   const [signOutStatus, setSignOutStatus] = useState<SignOutStatus>(null);
   const sessionId = useRef<string | null>(null);
   const sessionRead = useRef<AbortController | null>(null);
@@ -72,6 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const result = await api.me(controller.signal);
       if (sessionRead.current === controller) {
+        setSignedOutManager(null);
         sessionId.current = result.session_id;
         setSession({ id: result.session_id, user: { ...result.user, appearance: result.appearance, craft_profile: result.craft_profile, account_manager_url: result.account_manager_url, shared_language: result.shared_language, preferred_locale: result.preferred_locale }, ssoProviders: result.sso_providers });
       }
@@ -140,6 +146,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signedIn = useCallback(({ user, session_id }: { user: ApiUser; session_id: string }) => {
     if (signOutAttempt.current) return;
+    setSignedOutManager(null);
     sessionId.current = session_id;
     setSession({ id: session_id, user, ssoProviders: [] });
     setLoading(false);
@@ -160,7 +167,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [signedIn]);
 
   const logout = useCallback(async (destination?: "/") => {
-    const attempt: SignOutAttempt | null = signOutAttempt.current ?? (session.id ? { sessionId: session.id, destination } : null);
+    const attempt: SignOutAttempt | null = signOutAttempt.current ?? (session.id ? { sessionId: session.id, destination, manager: session.user?.account_manager_url } : null);
     if (!attempt || attempt.request) return;
     const request = new AbortController();
     attempt.request = request;
@@ -188,10 +195,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (request.signal.aborted) return;
     try { sessionEvents.current?.postMessage(attempt.sessionId); }
     catch { /* The gateway has already confirmed sign-out. */ }
-    if (attempt.destination) navigate(attempt.destination, { replace: true });
+    if (attempt.destination) {
+      setSignedOutManager(attempt.manager ?? null);
+      navigate(attempt.destination, { replace: true });
+    }
     signOutAttempt.current = null;
     setSignOutStatus(null);
-  }, [cancelSessionRead, navigate, session.id]);
+  }, [cancelSessionRead, navigate, session.id, session.user?.account_manager_url]);
 
   const continueSession = useCallback(() => {
     if (signOutStatus !== "unavailable" || signOutAttempt.current?.request) return;
@@ -202,7 +212,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refresh, signOutStatus]);
 
   return <AuthCtx.Provider value={{ user: session.user, ssoProviders: session.ssoProviders,
-    loading, signOutStatus, login, signup, logout, continueSession, refresh }}>{children}</AuthCtx.Provider>;
+    loading, signOutStatus, signedOutManager, dismissSignOut: () => setSignedOutManager(null), login, signup, logout, continueSession, refresh }}>{children}</AuthCtx.Provider>;
 }
 
 export const useAuth = () => useContext(AuthCtx);

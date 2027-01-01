@@ -194,4 +194,10 @@ test("hosted homepage checks once and returns guests without an interactive logi
   await expect(page).toHaveURL(home.href);
   await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
   expect(starts).toEqual([{ action: "resume" }]);
+  const retry = page.waitForRequest("https://auth.craft.test/**");
+  await page.reload({ waitUntil: "commit" });
+  expect(new URL((await retry).url()).searchParams.get("prompt")).toBe("none");
+  await expect(page).toHaveURL(home.href);
+  await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
+  expect(starts).toEqual([{ action: "resume" }, { action: "resume" }]);
 });
