@@ -12,16 +12,19 @@ const signOutTimeoutMs = 10_000;
 // A 401 on a targeted logout can mean the browser cookie already expired.
 // Remember only the local opt-out deadline, never an account or session ID.
 const optOut = "tokencraft:local-sign-out";
+const acknowledgedOptOut = "tokencraft:acknowledged-sign-out";
 let wasAuthenticated = false;
-export function mayResumeVisit() {
-  if (wasAuthenticated) return false;
-  try { return !(Number(localStorage.getItem(optOut)) > Date.now()); }
-  catch { return true; }
+
+function pendingOptOut() {
+  try {
+    const deadline = localStorage.getItem(optOut);
+    return deadline && Number(deadline) > Date.now() && localStorage.getItem(acknowledgedOptOut) !== deadline
+      ? deadline : null;
+  } catch { return null; }
 }
 
-function authenticated() {
-  wasAuthenticated = true;
-  try { localStorage.removeItem(optOut); } catch { /* The server also guards resumption. */ }
+export function mayResumeVisit() {
+  return !wasAuthenticated && !pendingOptOut();
 }
 
 /**
@@ -89,10 +92,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     cancelSessionRead();
     const controller = new AbortController();
     sessionRead.current = controller;
+    // A delayed /me may overlap sign-out in another tab. Acknowledge only the
+    // deadline seen before this request, without ever erasing a newer one.
+    const previousOptOut = pendingOptOut();
     try {
       const result = await api.me(controller.signal);
       if (sessionRead.current === controller) {
-        authenticated();
+        wasAuthenticated = true;
+        if (previousOptOut && pendingOptOut() === previousOptOut) {
+          try { localStorage.setItem(acknowledgedOptOut, previousOptOut); }
+          catch { /* The gateway also guards resumption. */ }
+        }
         setSignedOutManager(null);
         sessionId.current = result.session_id;
         setSession({ id: result.session_id, user: { ...result.user, appearance: result.appearance, craft_profile: result.craft_profile, account_manager_url: result.account_manager_url, shared_language: result.shared_language, preferred_locale: result.preferred_locale }, ssoProviders: result.sso_providers });
@@ -162,7 +172,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signedIn = useCallback(({ user, session_id }: { user: ApiUser; session_id: string }) => {
     if (signOutAttempt.current) return;
-    authenticated();
+    wasAuthenticated = true;
     setSignedOutManager(null);
     sessionId.current = session_id;
     setSession({ id: session_id, user, ssoProviders: [] });
