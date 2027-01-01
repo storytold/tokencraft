@@ -401,6 +401,34 @@ test('validates pinned video model contracts and rejects unsupported options', (
   assert.equal(provider.input({ model: 'seedance-20', input: { kind: 'video', prompt: 'x', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p', output: { unknown: 1 } } }), undefined);
 });
 
+test('enforces documented Kinovi video duration bounds through provider.input', () => {
+  const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
+  const cases = [
+    { model: 'seedance-20', resolution: '720p', min: 4, max: 15, duration: (value) => String(value) },
+    { model: 'seedance2-fast', resolution: '720p', min: 4, max: 15, duration: (value) => value },
+    { model: 'seedance2.0-mini', resolution: '480p', min: 4, max: 15, duration: (value) => value },
+    { model: 'seedance2-5', resolution: '720p', min: 4, max: 30, duration: (value) => value },
+    { model: 'wan3.0-text-to-video', resolution: '720p', min: 2, max: 30, duration: (value) => value },
+    { model: 'wan3.0-prime-text-to-video', resolution: '1080p', min: 2, max: 30, duration: (value) => value },
+    { model: 'happyhorse1.0', resolution: '720p', min: 3, max: 15, duration: (value) => value },
+    { model: 'minimax-h3-text-to-video', resolution: '768p', min: 4, max: 15, duration: (value) => value },
+  ];
+
+  for (const { model, resolution, min, max, duration } of cases) {
+    const request = (duration_seconds) => ({
+      model,
+      input: { kind: 'video', prompt: 'duration bounds', duration_seconds, aspect_ratio: '16:9', resolution },
+    });
+    for (const accepted of [min, max]) {
+      const built = provider.input(request(accepted));
+      assert.equal(built?.inputs.duration, duration(accepted), model + ' should accept ' + accepted + 's');
+    }
+    for (const rejected of [min - 1, max + 1]) {
+      assert.equal(provider.input(request(rejected)), undefined, model + ' should reject ' + rejected + 's');
+    }
+  }
+});
+
 test('validates pinned image model contracts and maps TokenCraft OutputOptions accurately', () => {
   const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
 

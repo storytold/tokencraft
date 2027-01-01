@@ -229,20 +229,16 @@
       "endpoint": "wan3.0-prime-text-to-video"
     },
     "suno_music": {
-      "provider": "kinovi_web",
-      "endpoint": "suno-music"
+      "provider": "kinovi_web"
     },
     "suno_remix": {
-      "provider": "kinovi_web",
-      "endpoint": "suno-remix"
+      "provider": "kinovi_web"
     },
     "suno_sounds": {
-      "provider": "kinovi_web",
-      "endpoint": "suno-sounds"
+      "provider": "kinovi_web"
     },
     "suno_sample": {
-      "provider": "kinovi_web",
-      "endpoint": "suno-sample"
+      "provider": "kinovi_web"
     },
     "seed_audio_1p0": {
       "provider": "fal",

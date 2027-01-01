@@ -9,7 +9,7 @@ This service connects TokenCraft queued video and image generation to Kinovi's t
 
 Text-to-video and text-to-image only: `first_frame`, `source_image`, and base64 `assets` are rejected until presigned upload integration is added.
 
-Note on `seedream-5.0-pro`: its default 2K PNG output (~5.2 MiB) exceeds the 2 MiB image artifact limit and fails artifact retrieval after generation. Configure explicit `jpeg` output formats on the offer and set `accepts_jpeg_webp: true` on the binding (see [provider connectors](../../../../docs/provider-connectors.md)).
+Note on `seedream-5.0-pro`: its default 2K PNG output (~5.2 MiB) exceeds the 2 MiB image artifact limit, so artifact retrieval fails after generation. The plugin can request JPEG from Kinovi, but the gateway currently accepts a JPEG or WebP offer only when `provider` is `openai`, the upstream model starts with `gpt-image-`, and every aspect ratio is `1:1`, `3:2`, or `2:3`. A Kinovi offer cannot declare `jpeg`, and `accepts_jpeg_webp: true` on the binding does not change that. Until the gateway allows JPEG for this provider, `seedream-5.0-pro` cannot be served through the gateway within the 2 MiB limit. See [provider connectors](../../../../docs/provider-connectors.md).
 
 ## Run locally
 
