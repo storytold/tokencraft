@@ -9,6 +9,8 @@ This service connects TokenCraft queued video and image generation to Kinovi's t
 
 Text-to-video and text-to-image only: `first_frame`, `source_image`, and base64 `assets` are rejected until presigned upload integration is added.
 
+Note on `seedream-5.0-pro`: its default 2K PNG output (~5.2 MiB) exceeds the 2 MiB image artifact limit and fails artifact retrieval after generation. Configure explicit `jpeg` output formats on the offer and set `accepts_jpeg_webp: true` on the binding (see [provider connectors](../../../../docs/provider-connectors.md)).
+
 ## Run locally
 
 Install Node.js 22. Set `KINOVI_KEY` to your API key, `TOKENCRAFT_CONNECTOR_TOKEN_KINOVI` to a generated gateway-to-plugin bearer token, and `KINOVI_ARTIFACT_ORIGINS` to a comma-separated list of reviewed HTTPS artifact origins.

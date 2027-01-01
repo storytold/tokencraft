@@ -443,6 +443,14 @@ test('validates pinned image model contracts and maps TokenCraft OutputOptions a
     provider.input({ model: 'gpt-image-2.5-sunburst', input: { kind: 'image', prompt: 'icon', count: 1, aspect_ratio: '1:1', output: { format: 'jpeg', background: 'transparent' } } }),
     undefined,
   );
+  assert.equal(
+    provider.input({ model: 'gpt-image-2', input: { kind: 'image', prompt: 'logo', count: 1, aspect_ratio: '1:1', first_frame: { media_type: 'image/png', data_base64: 'AQID' } } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'gpt-image-2', input: { kind: 'image', prompt: 'logo', count: 1, aspect_ratio: '1:1', source_image: { media_type: 'image/png', data_base64: 'AQID' } } }),
+    undefined,
+  );
 });
 
 test('enforces per-model image artifact MIME type, image/jpg alias, and 2 MiB size limit', { timeout: 5000 }, async (t) => {

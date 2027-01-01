@@ -106,7 +106,7 @@ export function imageSpec({
     },
     build(model, input) {
       if (!validPrompt(input.prompt, maxPromptBytes)) return undefined;
-      if (input.count !== 1 || input.preview || input.assets?.length) return undefined;
+      if (input.count !== 1 || input.preview || input.first_frame || input.source_image !== undefined || input.assets?.length) return undefined;
       if (typeof input.aspect_ratio !== 'string' || !aspects.has(input.aspect_ratio)) return undefined;
       const output = validOutputObject(input.output, allowedOutputKeys);
       if (!output) return undefined;
