@@ -201,3 +201,26 @@ test("hosted homepage checks once and returns guests without an interactive logi
   await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
   expect(starts).toEqual([{ action: "resume" }, { action: "resume" }]);
 });
+
+test("a reloaded homepage does not silently sign in after a targeted local sign-out", async ({ page }) => {
+  let active = true;
+  const starts = await mockIdentity(page);
+  await page.route("**/v1/auth/me", route => active ? route.fulfill({ json: {
+    user: { id: "fixture-user", email: "studio@example.test", email_verified: true },
+    session_id: "fixture-session", sso_providers: [], account_manager_url: "https://auth.craft.test/realms/artcraft/account/credentials",
+  } }) : route.fulfill({ status: 401, json: {} }));
+  await page.route("**/v1/auth/sessions/fixture-session", route => {
+    expect(route.request().method()).toBe("DELETE");
+    active = false;
+    return route.fulfill({ status: 401, json: {} });
+  });
+  await page.goto("/");
+  await page.reload();
+  await page.getByRole("button", { name: "Account menu for Craft ID" }).click();
+  await expect(page.getByText("s…@example.test")).toBeVisible();
+  await page.getByRole("menuitem", { name: "Sign out of TokenCraft" }).click();
+  await expect(page.getByText("Signed out of TokenCraft.")).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
+  expect(starts).toEqual([]);
+});

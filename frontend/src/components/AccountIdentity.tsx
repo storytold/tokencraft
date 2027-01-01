@@ -85,6 +85,8 @@ export function AccountMenuHeading({ user }: { user: ApiUser }) {
         {(user.display_name || user.craft_profile || user.account_manager_url) && <p className="text-sm font-semibold">{accountName(user)}</p>}
         {user.craft_profile?.handle && <p className="text-xs text-muted">@{user.craft_profile.handle}</p>}
         {!user.account_manager_url && <p className="truncate text-xs text-muted">{user.email}</p>}
+        {user.account_manager_url && !user.display_name?.trim() && !user.craft_profile?.handle &&
+          <p className="truncate text-xs text-muted">{user.email.replace(/^(.).*@/, "$1…@")}</p>}
       </div>
       <AccountManager user={user} menu />
     </>

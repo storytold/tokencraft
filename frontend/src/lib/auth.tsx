@@ -9,6 +9,21 @@ type SignOutAttempt = { sessionId: string; manager?: string; destination?: "/"; 
 type BrowserSession = { id: string | null; user: ApiUser | null; ssoProviders: string[] };
 const signOutTimeoutMs = 10_000;
 
+// A 401 on a targeted logout can mean the browser cookie already expired.
+// Remember only the local opt-out deadline, never an account or session ID.
+const optOut = "tokencraft:local-sign-out";
+let wasAuthenticated = false;
+export function mayResumeVisit() {
+  if (wasAuthenticated) return false;
+  try { return !(Number(localStorage.getItem(optOut)) > Date.now()); }
+  catch { return true; }
+}
+
+function authenticated() {
+  wasAuthenticated = true;
+  try { localStorage.removeItem(optOut); } catch { /* The server also guards resumption. */ }
+}
+
 /**
  * Real auth state, backed by the api-gateway session cookie. Wraps the whole app;
  * `useAuth()` anywhere gives the current user (or null) plus login/signup/logout.
@@ -77,6 +92,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const result = await api.me(controller.signal);
       if (sessionRead.current === controller) {
+        authenticated();
         setSignedOutManager(null);
         sessionId.current = result.session_id;
         setSession({ id: result.session_id, user: { ...result.user, appearance: result.appearance, craft_profile: result.craft_profile, account_manager_url: result.account_manager_url, shared_language: result.shared_language, preferred_locale: result.preferred_locale }, ssoProviders: result.sso_providers });
@@ -146,6 +162,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signedIn = useCallback(({ user, session_id }: { user: ApiUser; session_id: string }) => {
     if (signOutAttempt.current) return;
+    authenticated();
     setSignedOutManager(null);
     sessionId.current = session_id;
     setSession({ id: session_id, user, ssoProviders: [] });
@@ -193,6 +210,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
     if (request.signal.aborted) return;
+    if (attempt.manager) {
+      try { localStorage.setItem(optOut, String(Date.now() + 30 * 86400_000)); }
+      catch { /* A normal revocation also set an HttpOnly marker. */ }
+    }
     try { sessionEvents.current?.postMessage(attempt.sessionId); }
     catch { /* The gateway has already confirmed sign-out. */ }
     if (attempt.destination) {
