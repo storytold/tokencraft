@@ -18,8 +18,7 @@
       "endpoint": "fal-ai/flux-pro/v1.1-ultra"
     },
     "midjourney_7": {
-      "provider": "kinovi_web",
-      "endpoint": "midjourney-v7"
+      "provider": "kinovi_web"
     },
     "midjourney_7_niji": {
       "provider": "kinovi_web",
@@ -97,8 +96,7 @@
       "endpoint": "grok-imagine-video-1.5"
     },
     "happy_horse_1p0": {
-      "provider": "kinovi_web",
-      "endpoint": "happyhorse1.0"
+      "provider": "kinovi_web"
     },
     "kling_1p6_pro": {
       "provider": "fal",

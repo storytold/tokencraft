@@ -401,6 +401,56 @@ test('validates pinned video model contracts and rejects unsupported options', (
   assert.equal(provider.input({ model: 'seedance-20', input: { kind: 'video', prompt: 'x', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p', output: { unknown: 1 } } }), undefined);
 });
 
+test('accepts output.format === mp4 on Seedance presets and rejects unsupported video formats', () => {
+  const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
+  const presets = [
+    { model: 'seedance-20', resolution: '720p', duration: '5' },
+    { model: 'seedance2-fast', resolution: '720p', duration: 5 },
+    { model: 'seedance2.0-mini', resolution: '480p', duration: 5 },
+    { model: 'seedance2-5', resolution: '720p', duration: 5 },
+  ];
+  for (const { model, resolution, duration } of presets) {
+    assert.deepEqual(
+      provider.input({
+        model,
+        input: { kind: 'video', prompt: 'mp4 check', duration_seconds: 5, aspect_ratio: '16:9', resolution, output: { format: 'mp4' } },
+      }),
+      {
+        model,
+        inputs: { prompt: 'mp4 check', duration, outputResolution: resolution, aspectRatio: '16:9' },
+        autoFix: false,
+      },
+      model + ' should accept output.format === mp4',
+    );
+    assert.equal(
+      provider.input({
+        model,
+        input: { kind: 'video', prompt: 'mp4 check', duration_seconds: 5, aspect_ratio: '16:9', resolution, output: { format: 'webm' } },
+      }),
+      undefined,
+      model + ' should reject unsupported output.format',
+    );
+  }
+  assert.deepEqual(
+    provider.input({
+      model: 'minimax-h3-text-to-video',
+      input: { kind: 'video', prompt: 'mp4 check', duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p', output: { format: 'mp4' } },
+    }),
+    {
+      model: 'minimax-h3-text-to-video',
+      inputs: { prompt: 'mp4 check', duration: 6, resolution: '768p', aspectRatio: '16:9' },
+      autoFix: false,
+    },
+  );
+  assert.equal(
+    provider.input({
+      model: 'minimax-h3-text-to-video',
+      input: { kind: 'video', prompt: 'mp4 check', duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p', output: { format: 'webm' } },
+    }),
+    undefined,
+  );
+});
+
 test('enforces documented Kinovi video duration bounds through provider.input', () => {
   const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
   const cases = [

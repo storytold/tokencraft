@@ -39,7 +39,7 @@ export function videoSpec({
   maxSeed = maxUint32,
   happyhorseMode = false,
 }) {
-  const allowedOutputKeys = maxSeed === null ? new Set() : new Set(['seed']);
+  const allowedOutputKeys = maxSeed === null ? new Set(['format']) : new Set(['format', 'seed']);
   return {
     kind: 'video',
     mediaType: 'video/mp4',
@@ -54,6 +54,7 @@ export function videoSpec({
       if (typeof input.resolution !== 'string' || !resolutions.has(input.resolution)) return undefined;
       const output = validOutputObject(input.output, allowedOutputKeys);
       if (!output) return undefined;
+      if (output.format !== undefined && output.format !== 'mp4') return undefined;
       const inputs = {
         prompt: input.prompt,
         duration: durationAsString ? String(duration) : duration,
