@@ -2,6 +2,10 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const consoleReleaseFiles = new Set([
+  // Browser source tracking and contributor instructions are outside the gateway build context.
+  ".github/workflows/craft-ecosystem.yml",
+  "craft-ecosystem.lock.json",
+  "AGENTS.md",
   ".github/workflows/ci.yml",
   ".github/workflows/cloudflare-auth-staging.yml",
   ".github/workflows/cloudflare-production.yml",
