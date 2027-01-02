@@ -847,7 +847,12 @@ async fn read_adapter_evidence(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|row| serde_json::from_value(row).unwrap_or(adapter::Observation::Invalid))
+        .map(|row| {
+            serde_json::from_value(row).unwrap_or_else(|error| {
+                tracing::debug!(%error, request_id = %check.request_id, "stored billing observation is malformed");
+                adapter::Observation::Invalid
+            })
+        })
         .collect())
 }
 

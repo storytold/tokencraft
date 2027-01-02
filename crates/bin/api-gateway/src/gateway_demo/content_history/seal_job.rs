@@ -115,7 +115,13 @@ async fn publish(
             // If removal wins, its purge replaces this key with an empty object.
             let first_dispatch = records::reserve_archive_upload(&mut tx, &job.request_id, object).await?;
             tx.commit().await?;
-            let confirmed = target.publish(name.clone(), payload).await.unwrap_or(false);
+            let confirmed = match target.publish(name.clone(), payload).await {
+                Ok(confirmed) => confirmed,
+                Err(error) => {
+                    tracing::warn!(%error, request_id = %job.request_id, "content archive upload failed");
+                    false
+                }
+            };
             if first_dispatch && confirmed {
                 records::acknowledge_archive_upload(pool, job, object).await?;
             }
@@ -129,10 +135,14 @@ async fn publish(
             tx.commit().await?;
         }
     }
-    let verified = target.read(&name, limit, None).await.ok()
-        .filter(|bytes| digest(bytes) == expected)
-        .map(|_| expected);
-    Ok(verified)
+    let bytes = match target.read(&name, limit, None).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, request_id = %job.request_id, "content archive read-back failed");
+            return Ok(None);
+        }
+    };
+    Ok((digest(&bytes) == expected).then_some(expected))
 }
 
 async fn begin_seal_write(pool: &db::PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
