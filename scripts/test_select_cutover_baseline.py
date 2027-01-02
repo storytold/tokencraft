@@ -3,8 +3,9 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from select_cutover_baseline import git, select
+from select_cutover_baseline import git, migrations, select
 
 
 class CutoverBaselineTest(unittest.TestCase):
@@ -31,6 +32,27 @@ class CutoverBaselineTest(unittest.TestCase):
         git(self.repo, "add", "--", "README.md", "crates/db/migrations")
         git(self.repo, "commit", "--quiet", "-m", title)
         return git(self.repo, "rev-parse", "HEAD")
+
+    def test_fresh_install_only_bridges_the_retired_prelaunch_baseline_in_ci(self):
+        prior = self.commit("Pre-launch", migrations=((1, None), (2, None)))
+        folder = self.repo / "crates/db/migrations"
+        for path in folder.glob("*.sql"):
+            path.unlink()
+        baseline = folder / "0001_tokencraft.sql"
+        baseline.write_text("SELECT 2;\n")
+        initial = self.commit("One initial schema")
+        self.assertEqual(select(self.repo), (initial, 1, True))
+        with self.assertRaisesRegex(ValueError, "byte-identical prefix"):
+            select(self.repo, published_revision=prior, allow_prelaunch_reset=True)
+        with patch("select_cutover_baseline.RETIRED_INITIAL", migrations(self.repo, prior)[1]):
+            with self.assertRaisesRegex(ValueError, "byte-identical prefix"):
+                select(self.repo, published_revision=prior)
+            self.assertEqual(select(self.repo, published_revision=prior, allow_prelaunch_reset=True),
+                             (initial, 1, True))
+        baseline.write_text("SELECT 3;\n")
+        self.commit("Edit the new initial schema")
+        with self.assertRaisesRegex(ValueError, "byte-identical prefix"):
+            select(self.repo, published_revision=initial, allow_prelaunch_reset=True)
 
     def test_uses_the_latest_prior_source_when_two_migrations_land_together(self):
         self.commit("Install schema 111", migrations=((111, None),))

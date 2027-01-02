@@ -69,7 +69,7 @@ pub async fn totals(
         r#"WITH observation AS (
               SELECT statement_timestamp() AS observed_at,
                 greatest(installed_on, (((statement_timestamp() AT TIME ZONE 'UTC')::date - $11::integer)::timestamp AT TIME ZONE 'UTC')) AS available_from
-              FROM _sqlx_migrations WHERE version = 176 AND success
+              FROM _sqlx_migrations WHERE version = 1 AND success
             )
             SELECT observation.observed_at AS "observed_at!", observation.available_from AS "available_from!",
                    totals.hits AS "hits!", totals.coalesced AS "coalesced!"

@@ -88,8 +88,8 @@ mod tests {
     let request = Request::builder()
       .method("POST")
       .uri("/")
-      .header(COOKIE, "foundation_session=first")
-      .header(COOKIE, "foundation_session=second")
+      .header(COOKIE, "tokencraft_session=first")
+      .header(COOKIE, "tokencraft_session=second")
       .body(Body::empty())
       .unwrap();
     let response = app.oneshot(request).await.unwrap();

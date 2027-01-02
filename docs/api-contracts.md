@@ -18,7 +18,7 @@ Store each ID as a variable-length, case-sensitive string and pass it back verba
 
 ### TokenCraft ID prefixes
 
-All newly issued prefixes below use the same lowercase Crockford ULID body, with no cluster code. The [Rust types](https://github.com/storytold/tokencraft/blob/main/crates/core/ids/src/lib.rs) and [PostgreSQL defaults](https://github.com/storytold/tokencraft/blob/main/crates/db/migrations/0205_crockford_entity_ids.sql) map them to individual resources. The [latest default changes](https://github.com/storytold/tokencraft/blob/main/crates/db/migrations/0209_craft_entity_ids.sql) cover users and legacy webhook tables.
+All newly issued prefixes below use the same lowercase Crockford ULID body, with no cluster code. The [Rust types](https://github.com/storytold/tokencraft/blob/main/crates/core/ids/src/lib.rs) and [PostgreSQL defaults](https://github.com/storytold/tokencraft/blob/main/crates/db/migrations/0001_tokencraft.sql) map them to individual resources.
 
 | Resources | Prefixes |
 | --- | --- |
@@ -38,7 +38,9 @@ Organization-scoped sessions, account and project API keys, workflow app keys, d
 
 Account API keys use the organization's default project. The key list shows a coarse last-used timestamp. The gateway can defer that write when the database is busy, and the jobs sweeper also updates the timestamp from recorded activity.
 
-New account API keys start with `tokencraft_api_`. Previously issued `foundation_api_` keys continue to authenticate with their original secrets.
+Account API keys must start with `tokencraft_api_`. Create a replacement for any account key with a different prefix.
+
+Sign-in and session renewal set the `tokencraft_session` HttpOnly cookie. Use a cookie jar so renewal and sign-out apply all `Set-Cookie` headers. An empty or repeated session cookie fails session authentication.
 
 On routes that accept keys or a browser session, send a single explicit credential header. Project keys use `Authorization: Bearer`. Account keys also support `X-API-Key` and their documented Authorization formats. A supplied key header must contain a valid key for that route. Requests using a browser session alone omit both key headers and supply one session cookie.
 
@@ -62,7 +64,7 @@ To poll `GET /v1/requests/{id}/trace`, send the `ETag` from the previous respons
 
 ## Exchange an OIDC workload assertion
 
-An operator can bind a CI job or workload identity to an existing project service principal. Set `TOKENCRAFT_WORKLOAD_TRUST` to a version 1 JSON registry on every API replica after migration `0161`. Put public verification keys from the issuer in `issuers[].jwks`. Use HTTPS issuer identifiers and signing keys with distinct `kid` values in `RS256` or `ES256` format. Publish updated public keys to each API replica and restart those replicas when the issuer rotates its signing keys.
+An operator can bind a CI job or workload identity to an existing project service principal. Set `TOKENCRAFT_WORKLOAD_TRUST` to a version 1 JSON registry on every API replica. Put public verification keys from the issuer in `issuers[].jwks`. Use HTTPS issuer identifiers and signing keys with distinct `kid` values in `RS256` or `ES256` format. Publish updated public keys to each API replica and restart those replicas when the issuer rotates its signing keys.
 
 Each entry in `bindings` uses an `id`, a registry `issuer` ID, the exact `audience` and `subject` expected in the assertion, and the target `account_id`, `project_id`, and `principal_id`. Assign a dedicated audience from the identity provider for each trust boundary. Optional `required_claims` adds exact string matches such as a repository ID. The assertion needs a valid signature, `iat`, and `exp`. `max_token_age_seconds` defaults to 600 and accepts 30 through 900. The exchanged token expires at the earlier of the assertion's expiry or its issuance time plus this maximum age.
 
@@ -144,8 +146,6 @@ With an organization owner or administrator session, call `GET /v1/projects/{pro
 
 Budgets cover every token issued to the principal and include requests already admitted in the selected period. Daily windows start at midnight UTC, weekly windows start each Monday at midnight UTC, and monthly windows start on the first. A lifetime budget includes the principal's full reservation history and returns `null` for `resets_at`. New inference requests reserve their estimated USD cost, including approved fallback capacity and in-flight work. A request canceled before dispatch can release its reservation. Admission checks the principal cap alongside organization, project, and client caps. An exceeded monthly limit returns `409 monthly_budget_exceeded`. Other principal limits return `409 principal_budget_exceeded`. An authorized retry of an accepted request returns its original receipt without a new reservation.
 
-Use the coordinated schema cutover for migration `0159`. The API and workers must enforce the selected period before accepting new admissions. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
-
 ## Limit a client's estimated spend
 
 In **Projects → Routing**, expand **Per-client spending**. One exact client reference can have daily, weekly, monthly, and lifetime caps in the same project. All configured caps apply across the project's keys. An organization owner or administrator can use `GET /v1/projects/{project}/client-budgets/{client_ref}?account_id={account}`, then `PUT` to the same path with the returned `expected_revision`. The required `limit_usd_nanos` field still configures the monthly cap. Add `daily_limit_usd_nanos`, `weekly_limit_usd_nanos`, or `lifetime_limit_usd_nanos` to configure those caps in the same update. Omitted additional fields keep their values. A null amount clears its cap, and zero blocks positive reservations.
@@ -162,7 +162,7 @@ Read `GET /v1/routing-policy?account_id={account}` as an organization owner or a
 
 `monthly_budget` describes the configured monthly window. `budget_windows` lists configured daily, weekly, and lifetime windows with exact decimal reservations and UTC reset times. Weeks start Monday and the lifetime value has a null reset. Requests that exceed an organization or project daily, weekly, or lifetime cap return `409 scope_budget_exceeded`. Monthly caps retain `409 monthly_budget_exceeded`. Retrying an accepted request with its original idempotency key recovers the receipt without repeating reservation.
 
-Daily and weekly totals count workflow child requests when admitted. Outstanding workflow reservations continue to count across resets until transferred to a child or released. Monthly workflow reservations retain their original month. Cancellation before dispatch releases eligible reservations. The same thresholds record alerts for positive limits in each window. Upgrade the gateway and workers through migration `0192` before configuring the new caps. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
+Daily and weekly totals count workflow child requests when admitted. Outstanding workflow reservations continue to count across resets until transferred to a child or released. Monthly workflow reservations retain their original month. Cancellation before dispatch releases eligible reservations. The same thresholds record alerts for positive limits in each window.
 
 ## Read budget alert history
 
@@ -170,9 +170,9 @@ Expand **Budget alert history** under **Usage → Budget Watch** to see which po
 
 An organization owner or administrator can call `GET /v1/usage/budget-alerts?account_id={account}&project_id={project}`. The page includes organization alerts and the selected project's project, client, and principal alerts. A direct administrator session also sees exact-key alerts for that project. Omit `project_id` to read organization alerts only. Read older alerts by copying `next_before` to the `before` parameter with the same scope. Alert amounts refer to estimated reservations. They remain visible when the current Budget Watch values change.
 
-From **Credential inventory**, open **Budget alerts** on an organization API key or project inference key. The same direct administrator session can add `credential_id={key}` to the history API to read only that key, including alerts recorded before rotation or revocation. Supply its exact `project_id` for project inference keys. For an organization key, omit `project_id` to include its alerts from the default project in effect at each admission. Each exact row has `scope: "credential"`, the exact key ID in `subject_ref`, `budget_revision`, and `credential_client_ref` for a client-bound key. A positive reservation can record 80% and 100% once per cap revision and UTC window. Rejected requests, replays and a zero cap do not generate new alerts. History starts with successful admissions after the schema 200 cutover. Exact-key alerts stay in the private console and history API.
+From **Credential inventory**, open **Budget alerts** on an organization API key or project inference key. The same direct administrator session can add `credential_id={key}` to the history API to read only that key, including alerts recorded before rotation or revocation. Supply its exact `project_id` for project inference keys. For an organization key, omit `project_id` to include its alerts from the default project in effect at each admission. Each exact row has `scope: "credential"`, the exact key ID in `subject_ref`, `budget_revision`, and `credential_client_ref` for a client-bound key. A positive reservation can record 80% and 100% once per cap revision and UTC window. Rejected requests, replays and a zero cap do not generate new alerts. History starts with the first successful admission that crosses a threshold. Exact-key alerts stay in the private console and history API.
 
-Apply migration `0162` and reapply runtime grants before upgrading the gateway and workers. The new table starts empty. Thresholds are recorded as successful admissions are checked by upgraded processes. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
+Thresholds are recorded when the gateway checks successful admissions.
 
 ## Promote project routing preferences
 
@@ -209,8 +209,6 @@ Saved reports require a dashboard session with Usage access. List them at `GET /
 
 To create a report, encode a ULID in lowercase Crockford Base32 and prepend `report_`. Send `PUT /v1/analytics/reports/{id}` with `expected_revision: 0`, a label, a specification, and `visibility: "private"` or `"project"`. The API also accepts the existing 32-digit hexadecimal form. Project sharing requires an unbound client scope, and project readers can copy a shared report. The creator can edit or remove it. Supply the current revision when saving or deleting. Retrying the same write with its original ID and revision recovers the committed result while that revision is current. A stale change returns `409`. Removal clears the saved configuration and reserves the retired ID.
 
-Apply migration `0165` and reapply runtime database grants before deploying the API for saved reports. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
-
 ## Manage project webhooks
 
 Rotate using `POST /v1/projects/{project}/webhooks/{subscription}/rotations?account_id=…` with an administrator session, a fresh random `Idempotency-Key` of 32 to 128 allowed characters, and JSON `{"expected_signing_version":1}` using the current version. If the response is lost, the same administrator can repeat that exact request to recover the new signing key during the original 24-hour overlap. Normal subscription reads return metadata. Save the returned key in the receiver's secret store. The console keeps the rotation intent in the current browser tab while recovery is available.
@@ -231,8 +229,6 @@ For OTLP creation, `sampling_basis_points` accepts an integer from `0` through `
 In **Projects → Routing → Delivery**, choose **Budget alert webhook** to forward new project, client, and service principal budget alerts to a registered event destination. The creation API accepts `format: "budget"`. Use `client_ref` to receive only that client's budget alerts. Each project can have four active budget subscriptions, with one per destination and client pair. Organization thresholds appear in Budget Watch. Existing alert history stays available after subscription changes.
 
 Signed `budget.threshold_reached` events include `data.budget_alert_id`, `project_id`, `scope`, `subject_ref`, `period`, `resets_at`, `threshold_percent`, and the exact decimal strings `reserved_usd_nanos` and `limit_usd_nanos`. Deduplicate repeated delivery using the event ID. The same alert has a distinct event ID for each subscription. The worker keeps the same signed body through retries and redrive. Project and client events can use any configured period. Upgrade receivers to the current SDK verifier before configuring daily, weekly, or lifetime caps. [Rust verifier](../sdk/rust/README.md#verify-budget-alerts) · [TypeScript verifier](../sdk/typescript/README.md#verify-budget-alerts)
-
-Apply migration `0163` and upgrade API and delivery workers before activating budget subscriptions. The migration adds indexes to the webhook tables. Allow time for those index builds on installations with a large delivery history. [Schema rollout procedure](deployment.md#roll-out-compatible-database-changes)
 
 Delivery records identify their subject with `request_id`, `workflow_run_id`, or `budget_alert_id` when present. App subscriptions receive terminal events for the assigned app.
 

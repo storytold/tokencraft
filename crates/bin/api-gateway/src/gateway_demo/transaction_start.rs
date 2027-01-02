@@ -56,7 +56,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
+    #[ignore = "requires the disposable TOKENCRAFT_TEST_DATABASE_URL fixture"]
     async fn abandoned_begin_preserves_autocommit_on_reused_connection() {
         const KEY: i64 = 814_520_723;
         let statements = [

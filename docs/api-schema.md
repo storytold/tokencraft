@@ -47,7 +47,7 @@ Automatic events advance in publication order per subscription. Empty or invisib
 
 The watch shows reviewed public model additions that still have an eligible offer in this project. An alias move appears when the current alias still points to its eligible new target. Historical public removals do not establish a project's prior access. Use the linked project retirement schedule for currently visible notices. Follow `next_before` when present, including when no items on the current page match the project's current catalog or watch preferences.
 
-Use `PUT` on the same route with `channel`, `expected_revision`, and `preferences` containing the `added_models` and `alias_promotions` booleans. Include `mark_read_through` to acknowledge that observed sequence and earlier releases. The cursor moves forward within its publication channel. An already applied change can be replayed, and a conflicting revision returns `409`. The console links releases to scoped model comparisons and keeps the read position across devices. Apply migration 197 and refresh runtime grants before enabling the watch.
+Use `PUT` on the same route with `channel`, `expected_revision`, and `preferences` containing the `added_models` and `alias_promotions` booleans. Include `mark_read_through` to acknowledge that observed sequence and earlier releases. The cursor moves forward within its publication channel. An already applied change can be replayed, and a conflicting revision returns `409`. The console links releases to scoped model comparisons and keeps the read position across devices.
 
 ### Read model retirement schedules
 
@@ -73,7 +73,7 @@ Open **Providers → Dispatch policy → Provider impact** to find requests whos
 
 Use a direct organization owner or administrator session for `GET /v1/operations/provider-impact`. Send `account_id`, `provider`, and a half-open RFC 3339 window using `from` and `to`. The window can span up to 31 days. Optional filters are `project_id`, `client_ref`, `model`, and `offer_id`. Each private page returns up to 50 records. Set `limit` from 1 to 50 and reuse `next_before` with the same filters to page back in time.
 
-Each record represents a committed gateway send authorization. Retries and approved fallbacks appear separately with their active offer and concrete model. The authorization occurs before the network call. The API returns a coverage start from migration 188. Upgrade the API and workers together and rerun runtime grants when applying the migration. Use `coverage_started_at` when investigating a window that starts before the rollout. [Database cutover](deployment.md#cut-over-without-schema-overlap) · [OpenRouter provider incident response](https://openrouter.ai/blog/announcements/data-processing-incidents-on-inference-providers/)
+Each record represents a committed gateway send authorization. Retries and approved fallbacks appear separately with their active offer and concrete model. The authorization occurs before the network call. The `coverage_started_at` timestamp marks installation of the initial schema. Use it to identify windows that begin before dispatch tracking was available. [OpenRouter provider incident response](https://openrouter.ai/blog/announcements/data-processing-incidents-on-inference-providers/)
 
 ### Compare model benchmarks
 
@@ -101,7 +101,7 @@ Use **Playground → Evaluations → Saved suites** to save manually curated tes
 - `GET /v1/projects/{project}/evaluation-suites/{slug}` reads the latest revision. Use `/versions` for metadata in descending revision order, with optional `before` from `next_before`, or `/versions/{revision}` to read exact cases.
 - `POST /v1/projects/{project}/evaluation-suites?account_id={account}` creates revision 1 with `{ "slug": "support-regression", "cases": [...] }`. `PUT /v1/projects/{project}/evaluation-suites/{slug}?account_id={account}` appends with `{ "expected_revision": 1, "cases": [...] }`. Conflicting writes return `409`; previous revisions remain readable.
 
-Reads require `requests:read` and the exact organization, project, and client namespace. A client-bound credential uses its own namespace automatically. Unbound credentials use the project-wide namespace unless they select a client with `X-TokenCraft-Client-Ref`. Creating or appending requires a direct organization administrator session. Lists include no case names, prompts, or expected answers. Case content is encrypted with the configured TokenCraft content key and bound to its scope and exact revision. Suite revisions have their own storage and do not follow request-result retention. Apply the migration and rerun the [runtime grant script](deployment.md#roll-out-compatible-database-changes) before opening the console workflow.
+Reads require `requests:read` and the exact organization, project, and client namespace. A client-bound credential uses its own namespace automatically. Unbound credentials use the project-wide namespace unless they select a client with `X-TokenCraft-Client-Ref`. Creating or appending requires a direct organization administrator session. Lists include no case names, prompts, or expected answers. Case content is encrypted with the configured TokenCraft content key and bound to its scope and exact revision. Suite revisions have their own storage and do not follow request-result retention.
 
 Pass `"evaluation_suite": {"slug":"support-regression","revision":1}` alongside the ordered `requests` array in `POST /v1/chat/batches` to bind a run to the saved revision. For each case in suite order, submit one row for each of the same 2–4 distinct named models in the same order. Each `body` contains exactly `model`, a single `messages` entry with `role: "user"` and the saved `content`, and a common `max_completion_tokens` from 1 to 64,000. The gateway verifies the prompts in the exact client namespace. Batch history and the receipt show the verified reference when read in that namespace. Replay with the same key recovers that revision after a newer one is saved. Providers receive the prompt. Expected answers remain in the suite for grading. Use `create_evaluation_chat_batch` in Rust or `createChatBatch` with `evaluationSuite` in TypeScript.
 
@@ -376,8 +376,6 @@ Set `response_healing: true` on Chat Completions or Responses and request `json_
 
 A successful buffered response reports `unchanged`, `repaired`, or `skipped` in `TokenCraft-Response-Healing`. A truncated result keeps its provider finish reason. A malformed completed response that cannot be repaired yields `provider_structured_output_invalid` on its native receipt, along with any reported provider usage and cost. Repair runs locally after provider completion and records its disposition in the request and generation metadata. An idempotent replay returns the same processed result. Whole-response caching is bypassed while healing is enabled.
 
-Apply migration 158 and upgrade the API and workers before enabling response healing.
-
 ### Route a compatible chat request
 
 On `POST /v1/chat/completions` and `POST /v1/responses`, set `provider` to control which TokenCraft catalog providers can serve a request. Use the `provider` object or the `X-TokenCraft-Provider` and `X-TokenCraft-Preferred-Providers` headers. The estimated cost cap header can be used with either form.
@@ -418,8 +416,6 @@ Balanced uses one latency clock for the group. It prefers first stored output wh
 `provider.sort: "tool_quality"` requires enabled function tools on the request. It compares the share of evaluated replies that met the tool contract. Evidence comes from complete buffered replies and complete streams with a confirmed upstream model. Each reply contributes at most one outcome. TokenCraft counts malformed JSON arguments, calls to undeclared tools, and contract violations such as missing required calls and supported schema mismatches. Ordinary text with optional tools, incomplete replies, and argument contracts that TokenCraft cannot evaluate contribute no sample. This evidence measures contract validity. Tool execution and task accuracy have no bearing on it.
 
 Tool quality sorting uses the latest 100 evaluated replies per offer over seven days, matching the current binding, model, client, workload, output, and exact tool parameters. Every comparable offer at the selected priority needs at least 20 evaluated replies. With sparse evidence or tied ratios, the existing estimated-cost order applies. The quote records the counts and available rate on `quote.candidates[].tool_quality`, and the trace records the requested sort and whether it applied. Choose this sort per request.
-
-Apply migration `0170` and upgrade every API and worker that admits or executes compatible chat before submitting requests with this sort. Updated workers start collecting eligible observations after rollout.
 
 ### Choose a provider sort with a model suffix
 
@@ -560,7 +556,7 @@ Use `requestSessions` and `requestSession` in the TypeScript SDK or `request_ses
 
 Affinity is scoped to the account, project, client, actor, exact admitting credential, service tier, and requested model or virtual router. TokenCraft stores a keyed digest and keeps the caller's identifier out of the receipt and upstream request. Use the same identifier on explicit idempotency retries. Requests with a session identifier use ordinary admission when whole-response caching is requested.
 
-Apply migration 190 and update API and workers before using virtual-router affinity. A newer API uses a prior virtual route only when it can verify the successful request that established its concrete model.
+The API uses a prior virtual route only when it can verify the successful request that established its concrete model.
 
 ### Inspect router activity
 
@@ -679,11 +675,9 @@ Reuse makes zero new upstream calls and counts zero new requests in usage. Expli
 
 The reservation deadline is fixed before admission. Hits and concurrent callers with the same lifetime keep that deadline. A coalesced caller that waits past the deadline gets `409 cache_invalidated` after completion. Follow the receipt or use an explicit idempotency key when callers need recovery independent of the cache window.
 
-Apply migration 153 and update API and worker replicas before relying on cross-replica reuse with custom lifetimes. Older APIs treat the TTL-only header as an ordinary request, which can admit a new provider call during a rolling upgrade.
-
 Open **Usage → Exact response cache** to see recorded successful `HIT` and `COALESCED` gateway replies by the time of reuse. `GET /v1/usage/response-cache` uses the same project, UTC `from` and `to`, client, app, provider, model, principal, and exact credential filters as Usage. A project key with `usage:read` can read only its own exact credential activity. Browser sessions use their existing project and client Usage permissions.
 
-The endpoint returns `coverage` and `totals` as null for windows outside instrumentation or retention. A covered window with zero counts has no recorded reuse for the chosen filters. The gateway records successful prepared replies and can omit records during contention or downtime. Counters represent observed handoffs and carry no token, cost, or savings estimate. Apply migration 176 and upgrade API replicas to start recording on each replica. Workers expire daily counters after 92 UTC calendar days.
+The endpoint returns `coverage` and `totals` as null for windows outside instrumentation or retention. A covered window with zero counts has no recorded reuse for the chosen filters. The gateway records successful prepared replies and can omit records during contention or downtime. Counters represent observed handoffs and carry no token, cost, or savings estimate. Coverage begins at installation of the initial schema or the start of the retention window, whichever is later. Workers expire daily counters after 92 UTC calendar days.
 
 ### Read provider source citations
 
@@ -824,7 +818,7 @@ The **Review active credential safety** controls use the server's `as_of` timest
 
 Organization keys show a best-effort key stamp. Project inference keys show their latest retained gateway admission attributed to the exact key, including queued and failed requests. Management keys show a best-effort stamp from a successful authorized management read or committed operation, coalesced to one observation per key every ten minutes. Operations served before management activity recording have no management stamp. Activity coverage varies by source. Check dependencies before revoking a credential, including those with an older observation or no activity evidence.
 
-A revoked service principal makes its keys show as revoked. The `budget` object shows the exact inference key's revision, period, and cap in USD nanodollars. A null cap means the exact key has no configured cap. Zero is a configured cap. Management keys return a null budget object. Organization, project, principal, and client caps apply independently. **Key settings** opens the exact credential's normal project or organization controls. Apply migration 196 and update the runtime grants before enabling management activity tracking.
+A revoked service principal makes its keys show as revoked. The `budget` object shows the exact inference key's revision, period, and cap in USD nanodollars. A null cap means the exact key has no configured cap. Zero is a configured cap. Management keys return a null budget object. Organization, project, principal, and client caps apply independently. **Key settings** opens the exact credential's normal project or organization controls.
 
 Choose **Budget alerts** on an inference credential to inspect its recorded 80% and 100% reservation thresholds, including the cap revision and the applicable UTC window. [Read budget alert history](api-contracts.md#read-budget-alert-history)
 
@@ -834,7 +828,7 @@ Direct organization owners and administrators can configure **Maximum key lifeti
 
 Use `GET /v1/organizations/{account}/key-lifetime` for `maximum_days` and `revision`. Add `preview_days` to include a point-in-time count of how many otherwise-active keys in each family would fail that cap. Use `PUT` on the same path with `expected_revision` and `maximum_days`, including explicit JSON null to disable the cap. A conflicting revision returns `409`. A write requesting the current value returns its current revision, allowing a client to reconcile a lost response. Changes produce an organization audit event. In Credential inventory, `review=lifetime_blocked` lists active credentials rejected by the policy. Their stored expiry and revocation state remain available for review.
 
-At authentication and again at applicable admission or management write boundaries, an active cap blocks existing credentials issued indefinitely or with a recorded lifetime above the configured maximum. For example, a 90-day key presented on its second day fails a 30-day cap. Existing key expirations remain recorded as issued. Relaxing or clearing the policy restores eligibility only for otherwise-live credentials and preserves the shorter expiry already recorded for newly issued keys. Previously admitted requests retain their normal reconciliation behavior. Apply migration 198 using the [non-overlapping database cutover](deployment.md#cut-over-without-schema-overlap) so older authorizers cannot serve requests once the policy is available.
+At authentication and again at applicable admission or management write boundaries, an active cap blocks existing credentials issued indefinitely or with a recorded lifetime above the configured maximum. For example, a 90-day key presented on its second day fails a 30-day cap. Existing key expirations remain recorded as issued. Relaxing or clearing the policy restores eligibility only for otherwise-live credentials and preserves the shorter expiry already recorded for newly issued keys. Previously admitted requests retain their normal reconciliation behavior.
 
 ### Restrict API credentials by network
 
@@ -866,8 +860,6 @@ Write access covers unattached, non-federated principals whose scopes fit the ce
 Supply `Idempotency-Key` on all issuance and rotation requests. First issuance returns `201` with `token`. A replay with identical intent returns `200` and the original credential's metadata. The token is supplied once. If the first response was lost, look up the receipt using the same request, revoke that credential, and use a fresh idempotency key to issue a replacement. Browser-issued management keys and automation-issued inference keys follow the same recovery rule. Audit history attributes automation to the management key ID. Every inference credential has its own expiry and revocation operation.
 
 TypeScript exposes `managedInferenceKeys`, `issueManagedInferenceKey`, `rotateManagedInferenceKey`, and `revokeManagedInferenceKey`. Rust exposes the equivalent `managed_inference_keys`, `issue_managed_inference_key`, `rotate_managed_inference_key`, and `revoke_managed_inference_key` methods. For a capped issuance, set `budget` in the TypeScript input or call Rust's `issue_managed_inference_key_with_budget`. Configure the SDK with the management bearer for these calls.
-
-Apply migration 166 and reapply the runtime grants before starting the new gateway.
 
 ### Automate project chat presets
 

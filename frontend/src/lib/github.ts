@@ -11,7 +11,7 @@ const CLIENT_ID = (import.meta.env.VITE_GITHUB_CLIENT_ID as string | undefined)?
 
 export const githubSsoEnabled = Boolean(CLIENT_ID);
 
-const FLOW_KEY = "foundation:github-oauth-flow";
+const FLOW_KEY = "tokencraft:github-oauth-flow";
 
 function base64url(bytes: Uint8Array): string {
   let s = "";

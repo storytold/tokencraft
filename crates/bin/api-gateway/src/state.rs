@@ -18,7 +18,7 @@ pub struct AppState {
   pub cookie_secure: bool,
   /// Public base URL of the frontend, used to build emailed links.
   pub app_base_url: String,
-  /// Sender in display form for outbound email, e.g. `"Foundation <noreply@…>"`.
+  /// Sender in display form for outbound email, e.g. `"TokenCraft <noreply@…>"`.
   pub email_from: String,
   /// Resend API key. `None` when email is unconfigured — flows that would send just log + no-op
   /// (the request still succeeds), which keeps local dev testable without a key.

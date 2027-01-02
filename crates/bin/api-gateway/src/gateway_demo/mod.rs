@@ -507,7 +507,7 @@ pub(crate) fn startup_config(
     };
     let hosted = environment.is_hosted();
     if !hosted {
-        anyhow::ensure!(environment.is_dev(), "set FOUNDATION_ENV to development, staging, or production");
+        anyhow::ensure!(environment.is_dev(), "set TOKENCRAFT_ENV to development, staging, or production");
         let db: sqlx::postgres::PgConnectOptions = database_url.parse()
             .map_err(|_| anyhow::anyhow!("invalid development database connection settings"))?;
         let host = db.get_host();

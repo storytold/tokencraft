@@ -1,13 +1,13 @@
-//! PostgreSQL fixtures for tests. See `FOUNDATION_TEST_DATABASE_URL`.
+//! PostgreSQL fixtures for tests. See `TOKENCRAFT_TEST_DATABASE_URL`.
 
 use crate::{MIGRATOR, PgPool};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 /// The test database URL. The harness never reads `DATABASE_URL`.
-pub const TEST_DB_ENV: &str = "FOUNDATION_TEST_DATABASE_URL";
+pub const TEST_DB_ENV: &str = "TOKENCRAFT_TEST_DATABASE_URL";
 
 const DEFAULT_TEST_DATABASE_URL: &str =
-    "postgres://foundation:foundation@localhost:5432/foundation_test";
+    "postgres://tokencraft:tokencraft@localhost:5432/tokencraft_test";
 
 /// Connect to a test database and apply migrations before returning the pool.
 pub async fn create_test_pool() -> PgPool {
@@ -32,8 +32,8 @@ fn test_db_options(url: &str) -> PgConnectOptions {
     });
     let database = options.get_database().unwrap_or_default();
     assert!(
-        database.starts_with("foundation_test_") || database.ends_with("_test"),
-        "{TEST_DB_ENV} must select a foundation_test_* or *_test database (got {database:?})",
+        database.starts_with("tokencraft_test_") || database.ends_with("_test"),
+        "{TEST_DB_ENV} must select a tokencraft_test_* or *_test database (got {database:?})",
     );
     options
 }
@@ -44,11 +44,7 @@ mod tests {
 
     #[test]
     fn accepts_test_database_names_and_url_options() {
-        for database in [
-            "foundation_test",
-            "foundation_test_run_123",
-            "tokencraft_test",
-        ] {
+        for database in ["tokencraft_test", "tokencraft_test_run_123", "identity_test"] {
             let url = format!("postgres://localhost/{database}?sslmode=disable");
             guard_test_db(&url);
         }
@@ -56,7 +52,7 @@ mod tests {
 
     #[test]
     fn rejects_non_test_database_names() {
-        for database in ["foundation_development", "foundation_production", "other"] {
+        for database in ["tokencraft_development", "tokencraft_production", "other_test_run", "other"] {
             let url = format!("postgres://localhost/{database}");
             assert!(
                 std::panic::catch_unwind(|| guard_test_db(&url)).is_err(),
@@ -66,8 +62,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "got \"foundation_production\"")]
+    #[should_panic(expected = "got \"tokencraft_production\"")]
     fn rejects_a_url_whose_explicit_database_overrides_the_path() {
-        guard_test_db("postgres://localhost/foundation_test?dbname=foundation_production");
+        guard_test_db("postgres://localhost/tokencraft_test?dbname=tokencraft_production");
     }
 }

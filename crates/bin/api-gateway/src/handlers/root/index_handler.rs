@@ -21,6 +21,9 @@ mod tests {
   #[test]
   fn embedded_page_is_self_contained_and_on_message() {
     assert!(INDEX_HTML.starts_with("<!doctype html>"));
+    assert!(INDEX_HTML.contains("<title>TokenCraft API</title>"));
+    assert!(INDEX_HTML.contains("<strong>TokenCraft</strong> API gateway"));
+    assert!(INDEX_HTML.contains("href=\"/openapi.json\""));
     assert!(INDEX_HTML.contains("<style>") && INDEX_HTML.contains("<script>"));
     for external in ["src=\"http", "href=\"http://cdn", "@import", "fetch("] {
       assert!(!INDEX_HTML.contains(external), "unexpected external reference: {external}");

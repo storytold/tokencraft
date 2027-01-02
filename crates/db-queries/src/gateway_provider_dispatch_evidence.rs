@@ -28,7 +28,7 @@ pub struct Dispatch {
 }
 
 pub async fn coverage_started_at(connection: &mut PgConnection) -> sqlx::Result<DateTime<Utc>> {
-    sqlx::query_scalar("SELECT installed_on FROM _sqlx_migrations WHERE version = 188 AND success")
+    sqlx::query_scalar("SELECT installed_on FROM _sqlx_migrations WHERE version = 1 AND success")
         .fetch_one(connection)
         .await
 }

@@ -80,7 +80,7 @@ export function gatewayRuntime(env) {
       'umask 077; printf \'%s\\n\' \'{"version":1,"offers":[]}\' > "$TOKENCRAFT_CORE_CATALOG"; exec /usr/local/bin/api-gateway',
     ],
     processEnv: {
-      FOUNDATION_ENV: "production",
+      TOKENCRAFT_ENV: "production",
       API_GATEWAY_PORT: String(gatewayPort),
       TOKENCRAFT_LISTEN_IP: "0.0.0.0",
       TOKENCRAFT_PROCESS_ROLE: "combined",

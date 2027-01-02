@@ -1,5 +1,5 @@
 //! End-to-end avatar + email-verification flows through the REAL router against
-//! `foundation_test` — every request runs the full axum stack (routing, CORS, body limits,
+//! `tokencraft_test` — every request runs the full axum stack (routing, CORS, body limits,
 //! cookie middleware, the online session check) via `tower::ServiceExt::oneshot`.
 //!
 //! Fixtures sign up real users over HTTP and act with their session cookie. Where a flow

@@ -18,9 +18,10 @@ export default function ExamplePage() {
 
   useEffect(() => {
     if (example && model) {
-      document.title = `${example.title} — ${model.name} prompt · Foundation`;
+      const previousTitle = document.title;
+      document.title = `${example.title} — ${model.name} prompt · TokenCraft`;
       return () => {
-        document.title = "Foundation";
+        document.title = previousTitle;
       };
     }
   }, [example, model]);

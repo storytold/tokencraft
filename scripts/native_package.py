@@ -268,7 +268,7 @@ def verify_migrations(package, state, pg_bin, db_port, env):
         cwd=package, env=db_env, timeout=10)
     url = f"postgresql://tokencraft:{quote(password, safe='')}@127.0.0.1:{db_port}/{database}"
     cli = package / "bin/admin-cli"
-    cli_env = dict(env, FOUNDATION_ENV="development", DATABASE_URL=url)
+    cli_env = dict(env, TOKENCRAFT_ENV="development", DATABASE_URL=url)
     run([cli, "migrate"], cwd=package, env=cli_env, stdout=subprocess.DEVNULL, timeout=45)
 
     def migration_ledger(name):

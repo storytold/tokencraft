@@ -1,7 +1,7 @@
-//! End-to-end auth flow tests through the real router against `foundation_test`.
+//! End-to-end auth flow tests through the real router against `tokencraft_test`.
 //!
 //! Uses unique emails per run so rows never collide; the test database accumulates harmlessly
-//! in the disposable database selected by `FOUNDATION_TEST_DATABASE_URL`.
+//! in the disposable database selected by `TOKENCRAFT_TEST_DATABASE_URL`.
 
 mod common;
 
@@ -564,7 +564,7 @@ fn google_credential(sub: &str, email: &str, name: &str, email_verified: bool) -
     "exp": now + 300,
   });
   let mut header = Header::new(Algorithm::RS256);
-  header.kid = Some("foundation-test-key".to_string());
+  header.kid = Some("tokencraft-test-key".to_string());
   encode(&header, &claims, &EncodingKey::from_rsa_pem(GOOGLE_TEST_KEY_PEM.as_bytes()).unwrap()).unwrap()
 }
 
@@ -1098,7 +1098,7 @@ async fn unlink_is_refused_when_it_could_lock_the_user_out() {
   .await
   .unwrap();
   let token = JwtKeys::new(JWT_SECRET).mint(session.id.as_str(), user.id.as_str(), user.session_version).unwrap();
-  let cookie = format!("foundation_session={token}");
+  let cookie = format!("tokencraft_session={token}");
 
   // Removal would strand them: no password to log in with, no verified email to reset with.
   let unlink = |cookie: String| {

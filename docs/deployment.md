@@ -5,7 +5,7 @@ Start a PostgreSQL server and the connector services for the offers you intend t
 | Gateway configuration | Value |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL database used by the gateway and workers |
-| `FOUNDATION_ENV`, `API_GATEWAY_PORT` | Use `development` and `4000` for a manual local run |
+| `TOKENCRAFT_ENV`, `API_GATEWAY_PORT` | Use `development` and `4000` for a manual local run |
 | `APP_BASE_URL`, `COOKIE_DOMAIN`, `COOKIE_SECURE` | For local Vite, use `http://localhost:3000`, `localhost`, and `false` |
 | `SESSION_SECRET`, `TOKENCRAFT_DEMO_PAYLOAD_KEY` | Independently generated secrets. For local use run `openssl rand -hex 32` for each. Reuse the payload key for the same database. |
 | `TOKENCRAFT_CORE_CATALOG` | Path to version 1 catalog JSON. Supports [model release aliases](provider-connectors.md#promote-a-model-release-alias) and an optional [cell processing boundary](#restrict-provider-processing-to-a-cell). |
@@ -17,6 +17,12 @@ Start a PostgreSQL server and the connector services for the offers you intend t
 | `TOKENCRAFT_DEMO_ARTIFACT_DIR` | Persistent local artifact directory for a single-host media setup |
 
 The queue protocol accepts a loopback HTTP origin for local development or a configured HTTPS origin. A local chat endpoint uses loopback HTTP and the path `/v1/chat/completions`. Run an OpenRouter plugin on the same host as its gateway worker or configure a supported private compute binding.
+Set `TOKENCRAFT_ENV` in the process environment for every gateway, worker, sweeper and migration job before upgrading. Use `staging` or `production` for hosted deployments. Omitting it selects `development`.
+
+Switch browser traffic to the upgraded gateways together. Sign in again if your browser lacks the `tokencraft_session` cookie. Replace account API keys that lack the `tokencraft_api_` prefix before switching clients. Project keys are unchanged.
+
+For local avatar storage, the default public URL is `http://localhost:9000/tokencraft`. Set `CDN_BASE_URL` explicitly to keep serving an existing bucket at its original path.
+
 
 ### Restrict provider processing to a cell
 
@@ -39,45 +45,25 @@ Workflows uses the existing persistent payload key by default. Each worker proce
 
 A single deployment can use direct ingress and omit the cell ID. Chat compute pools then use `dev-cell`.
 
+## Initialize a new database
+
+Start with an empty PostgreSQL 17 database. Run `admin-cli migrate` as the migration owner, apply the [runtime grants](#separate-migration-and-runtime-roles), and run `admin-cli schema-status` as the runtime role. The initial TokenCraft schema is version 1. A fresh installation starts with open request admissions, paused credit admissions, and a unique storage namespace.
+
+The pre-launch migration ledger through version 218 is incompatible with this baseline. The CLI reports `diverged` even if the application tables match. Keep the original database, state directory, and matching binaries together. Use a separate database or [local state directory](setup.md#backend) for this release. Never edit the ledger to force a match. If you need existing data, plan and verify a separate transfer before directing traffic to the new database. Restoring the entire old database also restores its old ledger.
+
 ## Roll out compatible database changes
 
-Use the target build's migration CLI. Apply additive migrations during a rolling deployment only if every pending migration declares support for the deployed API and worker schema in `public.gateway_schema_compatibility`. Record `migration_version` and `oldest_gateway_schema` in the same transaction as the migration, after testing the oldest supported binaries against the changed schema. Review index builds and backfills for table locks and schedule a maintenance window when writes could be blocked. Use a coordinated cutover for incompatible changes.
+Keep version 1 unchanged and add subsequent migrations starting at `0002`. Use the target build's migration CLI. Apply additive migrations during a rolling deployment only if every pending migration declares support for the deployed API and worker schema in `public.gateway_schema_compatibility`. Record `migration_version` and `oldest_gateway_schema` in the same transaction as the migration, after testing the oldest supported binaries against the changed schema. Review index builds and backfills for table locks and schedule a maintenance window when writes could be blocked. Use a coordinated cutover for incompatible changes.
 
 A gateway needs a writable PostgreSQL primary and a compatible schema. If either check fails after startup, workers pause new background work while work already started can finish under its existing lease. Operational API requests return `503` with `Retry-After: 5` until the checks pass again. Retry submissions with the same body and idempotency key. Health, readiness, and contract endpoints remain reachable for diagnosis.
 
-Migration 0179 adds optional conversation grouping and three partial indexes on `gateway_requests`. The transactional `ALTER TABLE` takes an exclusive lock that lasts until the index builds and migration commit complete. Rehearse on a production-sized copy to measure the lock hold and available disk space. On a busy deployment, pause admissions at ingress, drain active requests and workers, and schedule the migration during a maintenance window. Verify schema status and a scoped Sessions read before restoring traffic. Prior-schema binaries remain compatible and omit grouping on new receipts they admit during rollout.
-
-Migration 0180 adds encrypted request labels and a trigger tied to existing content erasure. Apply the migration and refresh runtime grants before sending labeled requests. The API uses the existing payload key and a one-hour read deadline, and updated workers remove expired encrypted rows. Schema-179 binaries can continue processing older request shapes during rollout. Use schema-180 or newer API replicas to admit and read labels.
-
 Before submitting chat batch rows with private metadata, finish upgrading every API replica that can accept or resume chat batches. An earlier replica records those rows as failed, and replay preserves any outcome already recorded for the original batch.
-
-Migration 0181 adds short-lived encrypted Responses context. Apply the migration, refresh runtime grants, and upgrade all API and provider workers before submitting `store: true` or `previous_response_id`. Older replicas continue to serve stateless requests. A worker needs the new continuation payload decoder and pre-send retention check before it can accept queued continuations. Disable stateful submissions and drain continuations before rolling back those workers.
-
-Migration 0183 adds an immutable purpose to project management keys. Apply it before starting the updated API replicas and refresh runtime grants as usual. Existing inference management keys keep their original credential hashes and permissions. Issue preset-purpose keys after all API replicas behind the management origin support the new purpose. Those bearers use a separate verification domain, and a rolled-back replica rejects their authentication. Administrators can still revoke them through the existing browser route.
-
-Migration 0182 adds nullable input token breakdowns to existing image usage observations. Apply it before rolling out the API and workers. Schema-181 builds can continue processing jobs against the migrated database. Workers that know the new protocol request measured usage when fetching the final PNG. The existing usage table grants cover the added columns. The migration adds no index or backfill.
-
-Migration 0185 adds a bounded table of active and elapsed offer-level dispatch holds. Apply the migration and refresh runtime grants before deploying the API and workers. Finish upgrading every dispatch worker before adding a hold. Clear active holds before rolling back to a build that only enforces provider-wide pauses. [Use exact offer holds](api-schema.md#hold-an-exact-provider-offer)
-
-A rolling upgrade from schema 182 applies 0183, 0184, and 0185 in order, with the corresponding gateway rollout between migrations. Use a coordinated stop and restart when applying the three together. Schema 185 accepts schema-184 binaries during the last rollout step.
-
-Migration 0194 requires a coordinated cutover so every subscription creation API can validate the original sampling intent during replay. Pause ingress, drain and stop the old API and worker processes, then apply the migration, refresh runtime grants, and verify readiness on the updated fleet before restoring traffic. Existing trace subscriptions receive the 100% default. The database chooses whether to enqueue traces inside each terminal request write, including any earlier in-flight statements that execute after migration commit. Before restoring a pre-0194 database or removing the sampling trigger, revoke sampled subscriptions and reconcile pending deliveries with the operators. Restoring earlier schema and data can lose the sampling boundary. [Trace sampling](request-diagnostics.md#send-traces-to-a-collector)
-
-Migration 0195 requires a coordinated cutover because older API and worker processes enforce outbound chat content policy only at the project layer. Drain and stop those processes before applying the migration. Verify readiness on schema-195 or newer processes before saving organization rules or custom redaction actions. Existing block rules continue to use the same rule IDs and serialized forms. [Outbound chat policy](api-schema.md#protect-outbound-chat-text)
-
-Migration 0198 requires a coordinated cutover so all deployed gateways enforce the organization's maximum key lifetime. Verify readiness on the updated fleet before enabling a limit. Existing keys keep their stored expiry, and the policy is disabled until an administrator sets a maximum. [Organization key lifetime](api-schema.md#configure-the-organization-maximum-api-key-lifetime)
-
-Migration 0199 requires a coordinated cutover so all processes use the same storage lock and separate quotas for temporary and retained inputs. Drain and stop older API and worker processes, apply the migration, refresh the runtime grants, and verify readiness on the updated fleet before resuming uploads. Existing assets remain temporary and keep their deadlines. [Private input assets](api-schema.md#quote-with-a-private-input-asset)
-
-Migration 0203 requires a coordinated cutover because earlier API builds do not enforce credential network restrictions. Apply the migration and refresh runtime grants after draining the old fleet. Verify each API replica's source detection before administrators enable a network allowlist. Existing organizations start with the network policy disabled. [Organization key network policy](api-schema.md#restrict-api-credentials-by-network)
-
-Migration 0209 updates the PostgreSQL entity ID generator to issue timestamped Craft IDs. It replaces the generator in place and changes three column defaults. It can overlap schema-205 or newer gateways when every intervening migration supports the deployed build. Existing rows, foreign keys, and stored object paths keep their original values. Apply with the migration owner's CLI, refresh runtime grants, and deploy the matching gateway and console to complete the switch for application-issued IDs.
 
 ### Check the database before rollout
 
 Run `admin-cli schema-status` from the target build using the gateway runtime role and the deployment's verified database connection. It reads the migration ledger and reports the binary schema, the database schema when present, and any pending versions. It exits successfully for compatible states. Recheck after applying migrations and runtime grants.
 
-The release cutover workflow checks that the destination branch's migration ledger is a byte-identical prefix of the candidate. When the candidate adds migrations, the rehearsal starts at the destination branch and exercises the full pending sequence. For a manual run, set **published_revision** to the deployed gateway's Git SHA to rehearse from that release.
+The release cutover workflow checks that the destination branch's migration ledger is a byte-identical prefix of the candidate. For the pre-launch reset only, automated checks rehearse a fresh installation and restore using the new build on both sides. A manual run with **published_revision** always requires a matching ledger prefix. When new migrations are pending, the rehearsal exercises the full sequence from the selected revision.
 
 | Status | Meaning |
 | --- | --- |
@@ -91,23 +77,7 @@ The release cutover workflow checks that the destination branch's migration ledg
 
 ### Cut over without schema overlap
 
-Migration 0155 introduces service principal estimate budgets and requires this cutover. Older gateways can admit requests without checking an enabled principal cap. Pause new admissions and stop all older API processes before applying this migration. Resume admissions only when every writer is on a build that enforces the cap. A rollback to an earlier build requires the prior database recovery point and reconciliation of writes accepted after that backup.
-
-Migration 0160 also requires a coordinated cutover. Older workers omit the effort from queued reasoning requests. Stop every older API and worker before migrating and publish reasoning declarations after the new fleet is ready. Roll back against the prior recovery point and reconcile any requests accepted after that backup before resuming admissions.
-
-Migration 0169 extends client caps to daily, weekly, and lifetime windows. Pause admissions and stop all older API and worker processes before applying the migration. Resume only after every writer enforces all configured windows. Restore the prior recovery point and reconcile intervening writes before resuming admissions on an earlier release.
-
-Migration 0172 adds exact inference credential budgets. Pause admissions and stop older API and worker processes before migration. Resume only after every writer enforces those budgets. Restore the pre-migration recovery point and reconcile intervening writes before resuming on an earlier release.
-
-Migration 0175 adds synthetic webhook and OTLP verification. Stop all older API and delivery workers before migration. An older worker can select a queued test and then fail its subject check without advancing the queue. Resume with every delivery worker on schema 175 or newer. Roll back using the prior database recovery point and reconcile activity after that backup before restarting the older fleet.
-
-Migration 0177 adds input asset retirement and an inventory index. Pause new admissions and stop every older API and worker before migration. Resume after every admission writer uses schema 177 or newer and checks asset retirement before committing a new receipt. Prepare a recovery point before migration and reconcile writes after that point before restarting an older release.
-
-Migration 0178 permits precision and unit-price settings on saved chat preset revisions. Upgrade workers before enabling new capped requests on API replicas. A schema-177 worker rejects the constrained payload before sending it upstream. A schema-177 API rejects a preset's unknown price rules when resolving its revision. Keep all admission and dispatch processes on 178 or newer while issuing the new controls.
-
-Migration 0205 switches new entity IDs to random Crockford Base32 suffixes. Apply it during a coordinated cutover because earlier gateways reject the new export, budget alert, and provider evidence cursors. Upgrade signed budget webhook receivers to a verifier that accepts `bal_` IDs before the cutover. The migration sets defaults and builds pagination indexes, so measure its lock and disk impact on a representative copy first. Existing entity IDs, references, checkout attempts, and storage paths remain valid. After installing the matching gateway and console, verify a saved receipt and artifact, create a test user with a `usr_` ID, and follow a newly issued export cursor before resuming traffic.
-
-The shared Craft Wallet rollout combines the existing wallet migrations 0206 and 0207 with the timestamped Craft ID migration 0209. On a hosted wallet sandbox already at 0207, only 0209 is pending. On a deployment that took 0209 from the wallet-free release, the candidate's schema check reports 0206 and 0207 as pending after verifying the installed checksums. Use the coordinated cutover below for that path. Inserting the missing migrations changes the earlier release's expected migration prefix, so start the matching gateway and worker before opening admissions. Existing Craft Wallet receipts remain readable with their original IDs. Keep the shared wallet's sandbox configuration out of the production deployment. [Craft Wallet sandbox](commerce.md#craft-wallet-sandbox)
+Use this procedure for incompatible changes between builds that share a migration history. For the pre-launch reset, follow [database initialization](#initialize-a-new-database).
 
 1. Pause submissions at ingress and use [cell admission control](#pause-new-admissions-in-a-cell) while the old API still serves status and results. Drain active work and deliveries, then stop the API and workers before taking a backup.
 2. Retain the old image and deployment configuration. Back up PostgreSQL and record the corresponding recovery points for artifact storage, connector state, and retained keys. Verify that the backup can be restored to a separate database.
@@ -133,9 +103,9 @@ Use the [Operations console](../deploy/monitoring/README.md#read-the-operational
 
 ### Rehearse the cutover before release
 
-The **Release cutover** workflow exercises upgrade and rollback on disposable PostgreSQL. It verifies readiness, receipt replay, recovery of an accepted provider job without resubmission, artifact reads, and signed webhook delivery. Supply the deployed gateway's source revision as `published_revision` when dispatching manually. The rehearsal uses that revision even for a code-only candidate with the same migration ledger. A cutover from schema 0209 through migration 0211 also verifies a stored inline input's scoped receipt and encrypted bytes on both sides of the rollback.
+The **Release cutover** workflow exercises upgrade and rollback on disposable PostgreSQL. It verifies readiness, receipt replay, recovery of an accepted provider job without resubmission, artifact reads, and signed webhook delivery. Supply the deployed gateway's source revision as `published_revision` when dispatching manually. The rehearsal uses that revision even for a code-only candidate with the same migration ledger. The rehearsal also verifies the saved input receipt, encrypted bytes, export data, and cursors before and after rollback.
 
-To run the rehearsal locally, use matching binaries for each build, PostgreSQL 17, OpenSSL, and a free loopback port 4019. Build revisions in separate Cargo target directories so Cargo cannot reuse workspace libraries from the other revision. Set `baseline_schema` to the baseline build's `binary schema` from `admin-cli schema-status`. Add `--expect-baseline-overlap` when every pending migration declares support for the baseline schema.
+To run the rehearsal locally, use matching binaries for each build, PostgreSQL 17, OpenSSL, and a free loopback port 4019. Build revisions in separate Cargo target directories so Cargo cannot reuse workspace libraries from the other revision. Set `baseline_schema` to the baseline build's `binary schema` from `admin-cli schema-status`. Add `--expect-baseline-overlap` for builds on the same schema or when every pending migration declares support for the baseline schema.
 
 ```sh
 python3 -B scripts/smoke_release_cutover.py \
@@ -274,7 +244,7 @@ to pause new provider-account work.
 
 Save the confidential Keycloak client secret for `craft-tokencraft` as the Worker secret `TOKENCRAFT_ARTCRAFT_CLIENT_SECRET`. The production config supplies the public issuer and client ID. Enable the authorization code flow with S256 PKCE, RS256 ID tokens, and the optional `email` scope. Register the exact redirect URI `https://tokencraft-console.brandon-396.workers.dev/v1/auth/craft/callback` for this client. The gateway connects to the public ArtCraft realm over HTTPS.
 
-Apply migration 150 and the runtime grants before deploying this release. The previous gateway at schema 149 can still start after the migration. The new gateway reads and consumes temporary OIDC flows in PostgreSQL and issues the same locally revocable TokenCraft sessions as its other sign-in methods.
+The gateway reads and consumes temporary OIDC flows in PostgreSQL and issues the same locally revocable TokenCraft sessions as its other sign-in methods.
 
 The hosted console opens the shared ArtCraft ID screen for sign-in and onboarding, then returns users to the TokenCraft page they requested. Keycloak can reuse an existing ArtCraft ID session and shows the available providers and **Register** when sign-in is required. Enable the intended identity providers and registration in Keycloak. After a failed or cancelled handoff, the console offers a fresh sign-in, registration, and the original TokenCraft sign-in.
 
@@ -284,7 +254,7 @@ For a self-hosted same-origin deployment, set `TOKENCRAFT_ARTCRAFT_ISSUER`, `TOK
 
 ### Import input assets from Storage Craft
 
-Apply migration 204 and the runtime grants. Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, enable fal or ArtCraft inference, set the origin as a repository variable, and store the credentials as Worker secrets. Leave the origin unset until the preview and ArtCraft ID sign-in are available.
+Register `tokencraft` as a Storage Craft app with a dedicated app secret and the exact callback at the TokenCraft console origin followed by `/v1/assets/import/storage-craft/callback`. Set `TOKENCRAFT_STORAGE_CRAFT_ORIGIN` to the Storage Craft HTTPS origin and provision `TOKENCRAFT_STORAGE_CRAFT_APP_SECRET` through the secret store. For an Access-protected staff preview, also provision the paired `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_ID` and `TOKENCRAFT_STORAGE_CRAFT_ACCESS_CLIENT_SECRET`. For the Cloudflare workflow, enable fal or ArtCraft inference, set the origin as a repository variable, and store the credentials as Worker secrets. Leave the origin unset until the preview and ArtCraft ID sign-in are available.
 
 Open **Requests → Library → Input assets** in a project as an administrator or developer with a linked ArtCraft ID. **Import from Storage Craft** lets the user approve a selection of supported files totaling up to 16 MiB. Imports become private input assets in the selected project and client scope with the normal one-hour expiry. Check that a different ArtCraft ID, a revoked project role, and retrying a consumed callback cannot import a file.
 
@@ -386,7 +356,7 @@ Run the image on your private ingress network. Supply the [production configurat
 
 Set `--stop-timeout 25` when creating the API and worker containers with Docker, or set `stop_grace_period: 25s` in Docker Compose. Docker's 10-second default for Linux containers can interrupt the gateway's 18-second drain. [Docker stop timeout](https://docs.docker.com/reference/cli/docker/container/stop/#stop-container-with-timeout--t---timeout)
 
-Use the same image with `--entrypoint admin-cli` and the argument `migrate` as a one-off job. Set `FOUNDATION_ENV` to `staging` or `production` and use the migration owner's verified database connection. Then run the API and worker roles from that image. The [Compose quickstart](setup.md#start-with-docker-compose) provides local synthetic inference with its own disposable state.
+Use the same image with `--entrypoint admin-cli` and the argument `migrate` as a one-off job. Set `TOKENCRAFT_ENV` to `staging` or `production` and use the migration owner's verified database connection. Then run the API and worker roles from that image. The [Compose quickstart](setup.md#start-with-docker-compose) provides local synthetic inference with its own disposable state.
 
 The **Container smoke** workflow builds both targets on pull requests, pushes to `main`, version tags, and manual runs. It verifies that the Docker context contains the native package inputs and checks the Linux image architecture, source revision, release profile, and matching package versions. A version tag must match the package version, for example `v0.1.0`. The workflow applies migrations with the gateway image and starts two API replicas and a separate worker using restricted PostgreSQL credentials. The private capacity probe verifies all three process identities and roles. The workflow checks that the replicas share the organization quota, accepted requests replay across replicas, and the worker completes the original request and records its usage once. It also exercises the demo's bundled connector and persistence across container recreation. The optional mount serves a launcher console built from the same revision. The smoke check verifies the API port, entry script, release manifest, public catalog, and OpenAPI document. Version tags and manual runs reload the archived gateway image and verify its image ID before upload. In the extracted CI artifact, run `sha256sum -c SHA256SUMS`, then load the tarball with `docker load -i tokencraft-gateway-0.1.0-linux-amd64.tar.gz` using the file's actual version.
 
@@ -578,7 +548,7 @@ An operator can open `/admin` from the console and drill down from accounts to p
 
 ## Run behind an HTTPS ingress
 
-Set `FOUNDATION_ENV=production` or `FOUNDATION_ENV=staging` and set `TOKENCRAFT_CORE_CATALOG` to your operator-reviewed catalog. Both environments use the same production safeguards for any operator.
+Set `TOKENCRAFT_ENV=production` or `TOKENCRAFT_ENV=staging` and set `TOKENCRAFT_CORE_CATALOG` to your operator-reviewed catalog. Both environments use the same production safeguards for any operator.
 
 | Production setting | Value |
 | --- | --- |
@@ -652,9 +622,9 @@ The example estimate caps are $1 for video and $0.01 for speech. Each command ch
 
 To deliver signed customer webhooks, set `TOKENCRAFT_DEMO_WEBHOOK_CONFIG` to an operator-maintained JSON registry such as `{"destinations":{"customer_updates":"https://events.example.com/tokencraft"}}`. Give the API and workers the same independent 32-byte hex `TOKENCRAFT_DEMO_WEBHOOK_KEY`. Hosts use the standard public certificate roots by default. Set `TOKENCRAFT_WEBHOOK_CA_FILE` to an operator-managed PEM bundle to use a private trust store for all webhook destinations. Tenants select a registry entry by ID. Register reviewed HTTPS destinations and set egress policy for the hosts you allow. TLS verifies the destination hostname and the client rejects redirects.
 
-Add a `trace_destinations` map such as `{"trace_destinations":{"collector":"https://telemetry.example.com/v1/traces"}}` for OTLP/HTTP JSON. Destination IDs are unique across both maps. Use a collector or relay that accepts signed JSON requests over HTTPS and can verify the subscription signing secret. Apply migration 152 and roll every API and worker to the supporting build before adding `trace_destinations` or activating trace subscriptions. Review the replacement delivery index builds for write-lock impact. Before rolling back to an event-only build, revoke trace subscriptions, let outstanding attempts settle, and remove `trace_destinations` from the registry. [Trace subscriptions](request-diagnostics.md#send-traces-to-a-collector)
+Add a `trace_destinations` map such as `{"trace_destinations":{"collector":"https://telemetry.example.com/v1/traces"}}` for OTLP/HTTP JSON. Destination IDs are unique across both maps. Use a collector or relay that accepts signed JSON requests over HTTPS and can verify the subscription signing secret. Configure the same registry on the API and workers before activating trace subscriptions. Review the replacement delivery index builds for write-lock impact. Before rolling back to an event-only build, revoke trace subscriptions, let outstanding attempts settle, and remove `trace_destinations` from the registry. [Trace subscriptions](request-diagnostics.md#send-traces-to-a-collector)
 
-Migration 0201 adds signed catalog release subscriptions. Stop older API and delivery workers before applying it. An older claim query can select the new format without resolving its subject. Restart the fleet with migration 0201 or later and the same reviewed catalog publication and webhook registry on API and workers. A worker with a different publication can still send synthetic destination tests and close expired or revoked deliveries. Use the coordinated database rollback procedure and its recovery point if an older build is required. [Catalog release API and subscriptions](api-schema.md#send-catalog-release-webhooks)
+For signed catalog release subscriptions, use the same reviewed catalog publication and webhook registry on the API and workers. A worker with a different publication can still send synthetic destination tests and close expired or revoked deliveries. Use the coordinated database rollback procedure and its recovery point if an older build is required. [Catalog release API and subscriptions](api-schema.md#send-catalog-release-webhooks)
 
 A worker can send only when its registry contains the subscription's saved destination ID and URL. During a registry rollout, a matching worker can pick up queued deliveries within their original retry window. A worker with a different registry can still close expired or revoked deliveries. Roll out this worker behavior across the cell before changing registry entries, then keep the original destinations available until their pending deliveries drain.
 
@@ -672,7 +642,7 @@ For retryable responses, the worker honors `Retry-After` in seconds or as an HTT
 
 ### Enable inference app authorization
 
-Apply migration `0171` and reapply runtime grants. Set `TOKENCRAFT_INFERENCE_OAUTH_ORIGIN` on the scoped API processes that serve this feature. Use the public HTTPS API origin without a trailing slash, for example `https://api.example.com`. Development can use an exact loopback HTTP origin. Expose `/inference/oauth/authorize` and `/v1/auth/inference/token` through that origin. The gateway sends signed-out browsers to the login page at `APP_BASE_URL`.
+Set `TOKENCRAFT_INFERENCE_OAUTH_ORIGIN` on the scoped API processes that serve this feature. Use the public HTTPS API origin without a trailing slash, for example `https://api.example.com`. Development can use an exact loopback HTTP origin. Expose `/inference/oauth/authorize` and `/v1/auth/inference/token` through that origin. The gateway sends signed-out browsers to the login page at `APP_BASE_URL`.
 
 Use the same issuer origin and session signing configuration across the API replicas serving consent and exchange. Preserve POST bodies through the ingress and exclude them from proxy and application logging. Upgrade the console and API before linking users to app approval. When the origin setting is absent, older or disabled API processes continue to serve existing inference project keys. Revoking an app in Project Settings also revokes its issued keys. [Register an inference app](api-contracts.md#connect-an-inference-app-with-pkce)
 
@@ -690,7 +660,7 @@ docker run --rm --network none --entrypoint cat tokencraft-gateway:0.1.0 \
 Use `-f grant-runtime.sql` below when using the extracted copy.
 
 ```sh
-FOUNDATION_ENV=production admin-cli migrate
+TOKENCRAFT_ENV=production admin-cli migrate
 psql -X "service=tokencraft_migration" -v runtime_role=tokencraft_runtime \
   -f deploy/postgres/grant-runtime.sql
 ```
@@ -699,9 +669,7 @@ The [grant script](../deploy/postgres/grant-runtime.sql) grants access to the ow
 
 ## Use StorageCraft for active files
 
-Follow the [coordinated cutover](#cut-over-without-schema-overlap) to apply migration 0211 and refresh [runtime grants](../deploy/postgres/grant-runtime.sql). Deploy StorageCraft with its TokenCraft managed asset endpoint and a dedicated 32-byte base64url secret in `STORAGE_TOKENCRAFT_MANAGED_SECRET`. Configure the API and workers with `TOKENCRAFT_MANAGED_STORAGE_ORIGIN` and the matching `TOKENCRAFT_MANAGED_STORAGE_SECRET`. The origin must use HTTPS or literal loopback HTTP for a local fixture. Keep the managed origin stable while its files are retained. On Cloudflare, enable fal or ArtCraft inference, configure the origin and write setting as repository variables, and provision the credential as a Worker secret. Keep a provider-backed profile active while managed references remain.
-
-Migration 0211 takes exclusive locks while it validates storage constraints and builds indexes on the active asset tables. Before applying it, drain long-running reads and writes against `gateway_artifact_objects`, `gateway_assets`, and `workflow_tool_artifacts`. Measure the lock window on a representative database copy when planning the maintenance window.
+Deploy StorageCraft with its TokenCraft managed asset endpoint and a dedicated 32-byte base64url secret in `STORAGE_TOKENCRAFT_MANAGED_SECRET`. Configure the API and workers with `TOKENCRAFT_MANAGED_STORAGE_ORIGIN` and the matching `TOKENCRAFT_MANAGED_STORAGE_SECRET`. The origin must use HTTPS or literal loopback HTTP for a local fixture. Keep the managed origin stable while its files are retained. On Cloudflare, enable fal or ArtCraft inference, configure the origin and write setting as repository variables, and provision the credential as a Worker secret. Keep a provider-backed profile active while managed references remain.
 
 Set `TOKENCRAFT_MANAGED_STORAGE_WRITES=0` to deploy readers first. Keep the managed connection and any required legacy stores configured on both roles. Pause admissions, drain existing work, and switch new uploads, generated files, and workflow files together by setting writes to `1` or omitting the setting. TokenCraft keeps file encryption, project quotas, expiry, and download routes. An unavailable store blocks file publication without resubmitting completed provider work. On rollback, set writes back to `0` on the same reader-capable release.
 

@@ -12,10 +12,3 @@ pub mod sso_verify;
 pub mod token;
 
 pub(crate) const ACCOUNT_API_KEY_PREFIX: &str = "tokencraft_api_";
-const LEGACY_ACCOUNT_API_KEY_PREFIX: &str = "foundation_api_";
-
-pub(crate) fn account_api_key_suffix(value: &str) -> Option<&str> {
-  value
-    .strip_prefix(ACCOUNT_API_KEY_PREFIX)
-    .or_else(|| value.strip_prefix(LEGACY_ACCOUNT_API_KEY_PREFIX))
-}

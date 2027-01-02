@@ -1,4 +1,4 @@
-//! End-to-end business-name tests through the real router against `foundation_test`:
+//! End-to-end business-name tests through the real router against `tokencraft_test`:
 //! signup mints a placeholder, owners/admins can set/clear `business_name`, members and
 //! owners/admins of OTHER accounts cannot.
 

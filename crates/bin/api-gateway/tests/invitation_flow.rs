@@ -1,5 +1,5 @@
 //! End-to-end invitation flows (accounts.md §4) through the real router against
-//! `foundation_test`: the join page's resolve, invited signup (new user), signup-as-login
+//! `tokencraft_test`: the join page's resolve, invited signup (new user), signup-as-login
 //! redemption (existing user), and the no-double-invites rules.
 
 mod common;

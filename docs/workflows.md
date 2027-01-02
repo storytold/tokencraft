@@ -244,7 +244,7 @@ Status reads report `awaiting_review` and a `reviews` array with exact step IDs,
 
 The console sends the decision to `POST /v1/projects/{project_id}/workflows/{workflow_id}/runs/{run_id}/reviews/{node_id}?account_id={account_id}` with `{"approved":true}` or `{"approved":false}` and the administrator’s authenticated browser session. Repeat the same choice if a response was lost. A different choice after a decision has been recorded returns `409`. Publishing still requires a successful test of the saved draft.
 
-Apply migration `0202_workflow_run_reviews.sql`, refresh the runtime grants, and upgrade gateway API and workflow workers before importing or saving a graph with human review. The editor offers the component when the gateway advertises `approval_step`. [OpenRouter human review pattern](https://openrouter.ai/blog/tutorials/human-in-the-loop-tools/)
+The editor offers the component when the gateway advertises `approval_step`. [OpenRouter human review pattern](https://openrouter.ai/blog/tutorials/human-in-the-loop-tools/)
 
 ## Receive terminal events
 

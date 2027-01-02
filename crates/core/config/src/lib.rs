@@ -9,7 +9,7 @@
 //!   - `{app}.development-secrets.env` — dev secrets (**gitignored**; see the `.example` template)
 //!   - `{app}.production.env`          — prod config (committed; real secrets injected at deploy)
 //!
-//! `FOUNDATION_ENV` (read from the process environment BEFORE any file) picks the set; default is
+//! `TOKENCRAFT_ENV` (read from the process environment BEFORE any file) picks the set; default is
 //! dev. Real process env vars always win over file values, and more-specific files win over
 //! `common` — so a deploy platform or a one-off `DATABASE_URL=… cargo run` override just works.
 
@@ -28,6 +28,10 @@ pub enum Environment {
 }
 
 impl Environment {
+    fn from_env() -> Self {
+        Self::parse(&std::env::var("TOKENCRAFT_ENV").unwrap_or_default())
+    }
+
     fn parse(s: &str) -> Environment {
         match s {
             "prod" | "production" => Environment::Prod,
@@ -122,7 +126,7 @@ impl std::fmt::Debug for GithubOauthConfig {
 #[derive(Clone, Debug, Default)]
 pub struct EmailConfig {
     pub resend_api_key: Option<String>,
-    /// Sender in display form, e.g. `"Foundation <noreply@example.com>"`. Must be a Resend-verified
+    /// Sender in display form, e.g. `"TokenCraft <noreply@example.com>"`. Must be a Resend-verified
     /// sender domain.
     pub from_address: String,
 }
@@ -151,7 +155,7 @@ pub fn normalize_base_url(raw: &str) -> String {
 /// file takes effect) and before [`Config::load`].
 ///
 /// Semantics:
-///   - `FOUNDATION_ENV` is read from the process environment only (a file can't switch it —
+///   - `TOKENCRAFT_ENV` is read from the process environment only (a file can't switch it —
 ///     chicken-and-egg), defaulting to dev.
 ///   - Files load most-specific-first (`…-secrets` → `…{env}` → `common`); dotenvy never
 ///     overrides an already-set var, so earlier-loaded files and the real process env win.
@@ -161,7 +165,7 @@ pub fn normalize_base_url(raw: &str) -> String {
 ///
 /// Returns the paths actually loaded so the caller can log them once tracing is up.
 pub fn load_env_files(app_name: &str) -> Vec<PathBuf> {
-    let environment = Environment::parse(&std::env::var("FOUNDATION_ENV").unwrap_or_default());
+    let environment = Environment::from_env();
 
     let file_names: Vec<String> = match environment {
         Environment::Dev => vec![
@@ -198,13 +202,13 @@ impl Config {
     /// [`load_env_files`] first (every binary's `main` does).
     pub fn load() -> Result<Config> {
         Ok(Config {
-            environment: Environment::parse(&std::env::var("FOUNDATION_ENV").unwrap_or_default()),
+            environment: Environment::from_env(),
             database_url: std::env::var("DATABASE_URL").context("DATABASE_URL is required")?,
             api_gateway_port: opt("API_GATEWAY_PORT")
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(4000),
             cdn_base_url: normalize_base_url(
-                &opt("CDN_BASE_URL").unwrap_or_else(|| "http://localhost:9000/foundation".into()),
+                &opt("CDN_BASE_URL").unwrap_or_else(|| "http://localhost:9000/tokencraft".into()),
             ),
             session_secret: std::env::var("SESSION_SECRET")
                 .unwrap_or_else(|_| "dev-insecure-session-secret-change-me".into()),
@@ -216,7 +220,7 @@ impl Config {
             email: EmailConfig {
                 resend_api_key: opt("RESEND_API_KEY"),
                 from_address: std::env::var("EMAIL_FROM_ADDRESS")
-                    .unwrap_or_else(|_| "Foundation <noreply@localhost>".into()),
+                    .unwrap_or_else(|_| "TokenCraft <noreply@localhost>".into()),
             },
             status_message: opt("API_STATUS_MESSAGE"),
             google_client_id: opt("GOOGLE_CLIENT_ID"),
@@ -247,19 +251,19 @@ mod tests {
     #[test]
     fn base_url_keeps_absolute_urls() {
         assert_eq!(normalize_base_url("https://pub-abc.r2.dev"), "https://pub-abc.r2.dev");
-        assert_eq!(normalize_base_url("http://localhost:9000/foundation"), "http://localhost:9000/foundation");
+        assert_eq!(normalize_base_url("http://localhost:9000/tokencraft"), "http://localhost:9000/tokencraft");
     }
 
     #[test]
     fn base_url_trims_trailing_slash() {
-        assert_eq!(normalize_base_url("https://cdn.foundation.ai/"), "https://cdn.foundation.ai");
+        assert_eq!(normalize_base_url("https://cdn.example.com/"), "https://cdn.example.com");
     }
 
     #[test]
     fn base_url_adds_missing_scheme() {
         // A scheme-less host would reach browsers as a RELATIVE path — never allow it.
         assert_eq!(normalize_base_url("pub-abc.r2.dev"), "https://pub-abc.r2.dev");
-        assert_eq!(normalize_base_url("localhost:9000/foundation"), "http://localhost:9000/foundation");
+        assert_eq!(normalize_base_url("localhost:9000/tokencraft"), "http://localhost:9000/tokencraft");
         assert_eq!(normalize_base_url("127.0.0.1:9000/x"), "http://127.0.0.1:9000/x");
     }
 }

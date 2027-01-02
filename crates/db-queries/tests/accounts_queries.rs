@@ -1,4 +1,4 @@
-//! Integration tests for the account/auth queries against `foundation_test`.
+//! Integration tests for the account/auth queries against `tokencraft_test`.
 //!
 //! Each test runs inside a transaction that is rolled back (dropped) at the end, so the test
 //! database stays clean and tests don't interfere. The pool comes from `db::test_fixtures`,

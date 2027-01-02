@@ -22,7 +22,7 @@ use crate::middleware::cache_control::PublicSchema;
   info(
     title = "TokenCraft API",
     description = "Discover model offers, quote and submit work, and inspect request and usage evidence. \
-                   Interactive account operations use the `foundation_session` HttpOnly cookie. \
+                   Interactive account operations use the `tokencraft_session` HttpOnly cookie. \
                    Project bearer keys authorize native and compatible request operations.",
     version = env!("CARGO_PKG_VERSION"),
   ),
@@ -185,7 +185,7 @@ impl Modify for SessionCookieSecurity {
           .description(Some(
             "Send an account API key as `Authorization: Bearer`. The gateway also accepts \
              `X-API-Key`, `Authorization: Key`, bare `Authorization`, and Basic auth with the key \
-             as the username. New keys start with `tokencraft_api_`. Existing `foundation_api_` keys remain valid.",
+             as the username. Account keys start with `tokencraft_api_`.",
           ))
           .build(),
       ),

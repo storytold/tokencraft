@@ -2,7 +2,7 @@
 
 use axum::http::HeaderMap;
 
-pub const COOKIE_NAME: &str = "foundation_session";
+pub const COOKIE_NAME: &str = "tokencraft_session";
 
 /// Build the `Set-Cookie` value that installs the session token.
 pub fn set_cookie(token: &str, domain: &str, secure: bool, max_age_secs: i64) -> String {
@@ -51,7 +51,7 @@ mod tests {
   #[test]
   fn set_cookie_has_expected_attrs() {
     let c = set_cookie("tok123", ".example.com", true, 3600);
-    assert!(c.contains("foundation_session=tok123"));
+    assert!(c.contains("tokencraft_session=tok123"));
     assert!(c.contains("HttpOnly"));
     assert!(c.contains("Secure"));
     assert!(c.contains("SameSite=Lax"));
@@ -68,15 +68,15 @@ mod tests {
   #[test]
   fn empty_domain_sets_and_clears_host_only_cookies() {
     assert_eq!(set_cookie("token", "", true, 60),
-      "foundation_session=token; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60");
+      "tokencraft_session=token; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60");
     assert_eq!(clear_cookie("", true),
-      "foundation_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0");
+      "tokencraft_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0");
   }
 
   #[test]
   fn read_extracts_token_among_others() {
     let mut headers = HeaderMap::new();
-    headers.insert(COOKIE, HeaderValue::from_static("other=1; foundation_session=abc.def.ghi; x=2"));
+    headers.insert(COOKIE, HeaderValue::from_static("other=1; tokencraft_session=abc.def.ghi; x=2"));
     assert!(matches!(session_cookie(&headers), SessionCookie::Token("abc.def.ghi")));
   }
 
@@ -91,7 +91,7 @@ mod tests {
   fn accepts_one_session_in_separate_cookie_fields() {
     let mut headers = HeaderMap::new();
     headers.append(COOKIE, HeaderValue::from_static("other=first"));
-    headers.append(COOKIE, HeaderValue::from_static("foundation_session=fixture"));
+    headers.append(COOKIE, HeaderValue::from_static("tokencraft_session=fixture"));
     headers.append(COOKIE, HeaderValue::from_static("other=last"));
     assert!(matches!(session_cookie(&headers), SessionCookie::Token("fixture")));
   }
@@ -99,12 +99,12 @@ mod tests {
   #[test]
   fn rejects_empty_and_repeated_session_cookies() {
     let mut headers = HeaderMap::new();
-    headers.append(COOKIE, HeaderValue::from_static("foundation_session="));
+    headers.append(COOKIE, HeaderValue::from_static("tokencraft_session="));
     assert!(matches!(session_cookie(&headers), SessionCookie::Invalid));
-    headers.insert(COOKIE, HeaderValue::from_static("foundation_session=first; foundation_session=second"));
+    headers.insert(COOKIE, HeaderValue::from_static("tokencraft_session=first; tokencraft_session=second"));
     assert!(matches!(session_cookie(&headers), SessionCookie::Invalid));
-    headers.insert(COOKIE, HeaderValue::from_static("foundation_session=first"));
-    headers.append(COOKIE, HeaderValue::from_static("foundation_session=first"));
+    headers.insert(COOKIE, HeaderValue::from_static("tokencraft_session=first"));
+    headers.append(COOKIE, HeaderValue::from_static("tokencraft_session=first"));
     assert!(matches!(session_cookie(&headers), SessionCookie::Invalid));
   }
 }

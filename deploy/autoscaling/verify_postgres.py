@@ -62,15 +62,13 @@ def check_queries(pg_bin, directory):
         ], env=ENV, check=True, capture_output=True, text=True).stdout.strip()
 
     migrations = sorted((HERE.parents[1] / "crates/db/migrations").glob("*.sql"))
-    limit_index = next(index for index, path in enumerate(migrations)
-                       if path.name.endswith("_gateway_submission_rate_limits.sql"))
-    gate_index = next(index for index, path in enumerate(migrations)
-                      if path.name.endswith("_gateway_admission_control.sql"))
-    query("--single-transaction", *(arg for path in migrations[:limit_index] for arg in ("-f", path)))
+    for path in migrations:
+        if not path.name.endswith(".down.sql"):
+            flags = () if path.read_text().startswith("-- no-transaction") else ("--single-transaction",)
+            query(*flags, "-f", path)
     query("-c", "INSERT INTO accounts(id, placeholder_business_name, status) VALUES ('second', 'Existing', 'active')")
-    query("--single-transaction", *(arg for path in migrations[limit_index:gate_index] for arg in ("-f", path)))
     assert query("-c", "SELECT * FROM gateway_submission_limit('second')") == "120|20|240||f"
-    print("PASS an existing organization inherits the default limit after migration")
+    print("PASS an organization without a custom limit inherits the default")
 
     query("-c", """
         INSERT INTO accounts(id, placeholder_business_name, status)
@@ -131,12 +129,14 @@ def check_queries(pg_bin, directory):
             role=role,
         ))
 
+    # Exercise the missing-table fallback independently of the installed schema.
+    query("-c", "ALTER TABLE gateway_admission_control RENAME TO hidden_admission_control")
     measured = sample()
     assert measured["oldest_ready_age_seconds"] >= 30 and measured["eligible_sample"] == 1, measured
     assert measured["additional_connections"] > 0, measured
     assert measured["database_primary"] is True
     assert measured["admissions_paused"] is None
-    query("--single-transaction", *(arg for path in migrations[gate_index:] for arg in ("-f", path)))
+    query("-c", "ALTER TABLE hidden_admission_control RENAME TO gateway_admission_control")
     assert sample()["admissions_paused"] is False
     query("-c", """
         CREATE ROLE capacity_collector LOGIN;

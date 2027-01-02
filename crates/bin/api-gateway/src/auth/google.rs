@@ -287,7 +287,7 @@ mod tests {
 
   #[tokio::test]
   async fn valid_credential_verifies() {
-    let token = sign(&claims(), "foundation-test-key");
+    let token = sign(&claims(), "tokencraft-test-key");
     let id = verifier().verify(&token).await.unwrap();
     assert_eq!(id.sub, "108812345678901234567");
     assert_eq!(id.email, "ada@example.com");
@@ -299,7 +299,7 @@ mod tests {
   async fn bare_issuer_form_is_accepted() {
     let mut c = claims();
     c.iss = "accounts.google.com";
-    let id = verifier().verify(&sign(&c, "foundation-test-key")).await.unwrap();
+    let id = verifier().verify(&sign(&c, "tokencraft-test-key")).await.unwrap();
     assert_eq!(id.email, "ada@example.com");
   }
 
@@ -307,21 +307,21 @@ mod tests {
   async fn wrong_audience_is_rejected() {
     let mut c = claims();
     c.aud = "someone-elses-client-id.apps.googleusercontent.com";
-    assert!(verifier().verify(&sign(&c, "foundation-test-key")).await.is_err());
+    assert!(verifier().verify(&sign(&c, "tokencraft-test-key")).await.is_err());
   }
 
   #[tokio::test]
   async fn wrong_issuer_is_rejected() {
     let mut c = claims();
     c.iss = "https://evil.example.com";
-    assert!(verifier().verify(&sign(&c, "foundation-test-key")).await.is_err());
+    assert!(verifier().verify(&sign(&c, "tokencraft-test-key")).await.is_err());
   }
 
   #[tokio::test]
   async fn expired_credential_is_rejected() {
     let mut c = claims();
     c.exp = chrono::Utc::now().timestamp() - 600;
-    assert!(verifier().verify(&sign(&c, "foundation-test-key")).await.is_err());
+    assert!(verifier().verify(&sign(&c, "tokencraft-test-key")).await.is_err());
   }
 
   #[tokio::test]

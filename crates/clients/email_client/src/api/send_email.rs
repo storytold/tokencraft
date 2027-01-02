@@ -8,13 +8,13 @@ use crate::error::email_error::EmailError;
 /// Base URL for the Resend email API.
 const RESEND_API_BASE_URL: &str = "https://api.resend.com";
 /// User-Agent sent on every Resend request.
-const EMAIL_USER_AGENT: &str = "foundation/email-client";
+const EMAIL_USER_AGENT: &str = "tokencraft/email-client";
 
 /// A fully-rendered email ready to hand to the provider. Templating happens in the caller — this
 /// crate only transports what it's given.
 #[derive(Clone, Debug)]
 pub struct EmailMessage {
-  /// Sender in display form, e.g. `"Foundation <noreply@example.com>"`. Must be a Resend-verified
+  /// Sender in display form, e.g. `"TokenCraft <noreply@example.com>"`. Must be a Resend-verified
   /// sender domain.
   pub from: String,
   /// Recipient address (canonicalized by the caller).
@@ -101,7 +101,7 @@ mod tests {
 
   fn sample_message() -> EmailMessage {
     EmailMessage {
-      from: "Foundation <noreply@example.com>".to_string(),
+      from: "TokenCraft <noreply@example.com>".to_string(),
       to: "user@example.com".to_string(),
       subject: "Reset your password".to_string(),
       html: "<a href=\"https://app/reset?token=abc\">Reset</a>".to_string(),
@@ -118,7 +118,7 @@ mod tests {
       html: &msg.html,
     };
     let json = serde_json::to_string(&body).unwrap();
-    assert!(json.contains("\"from\":\"Foundation <noreply@example.com>\""), "got: {json}");
+    assert!(json.contains("\"from\":\"TokenCraft <noreply@example.com>\""), "got: {json}");
     // `to` is a single-element array.
     assert!(json.contains("\"to\":[\"user@example.com\"]"), "got: {json}");
     assert!(json.contains("\"subject\":\"Reset your password\""), "got: {json}");

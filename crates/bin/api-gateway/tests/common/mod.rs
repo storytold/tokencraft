@@ -22,10 +22,10 @@ pub fn test_state(pool: db::PgPool) -> AppState {
     cookie_domain: "localhost".into(),
     cookie_secure: false,
     app_base_url: "http://localhost:3000".into(),
-    email_from: "Foundation <noreply@localhost>".into(),
+    email_from: "TokenCraft <noreply@localhost>".into(),
     resend_api_key: None,
     bucket: None,
-    cdn_base_url: "http://localhost:9000/foundation".into(),
+    cdn_base_url: "http://localhost:9000/tokencraft".into(),
     environment: config::Environment::Test,
     status_message: None,
     google: None,
@@ -61,7 +61,7 @@ pub fn unique_email() -> String {
 pub fn session_cookie(response: &Response) -> Option<String> {
   response.headers().get_all(header::SET_COOKIE).iter().find_map(|value| {
     let cookie = value.to_str().ok()?.split(';').next()?;
-    let token = cookie.strip_prefix("foundation_session=")?;
+    let token = cookie.strip_prefix("tokencraft_session=")?;
     (!token.is_empty()).then(|| cookie.to_owned())
   })
 }

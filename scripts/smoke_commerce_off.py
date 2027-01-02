@@ -87,7 +87,7 @@ def verify(gateway, admin, folder, console):
         stack.enter_context(service("postgres-tls", [pg / "postgres", "-D", data, "-h", HOST, "-p", str(db_port),
             "-c", "unix_socket_directories=", "-c", "ssl=on", "-c", f"ssl_cert_file={certificate}",
             "-c", f"ssl_key_file={server_key}"], folder, path, db_ready, shutdown=signal.SIGINT))
-        command(admin, "migrate", cwd=folder, env=dict(path, FOUNDATION_ENV="production",
+        command(admin, "migrate", cwd=folder, env=dict(path, TOKENCRAFT_ENV="production",
                 DATABASE_URL=url("tokencraft", owner_password)))
         command(*psql, "-v", "runtime_role=tokencraft_runtime", "-f", FIXTURES / "create-runtime-role.sql",
                 "-f", ROOT / "deploy/postgres/grant-runtime.sql", cwd=folder,
@@ -105,7 +105,7 @@ def verify(gateway, admin, folder, console):
         servers["partner"].RequestHandlerClass = KeyedProvider
         servers["partner"].fixture_key = token_hex(24)
         origin = stack.enter_context(ingress(gateway_port, console or folder, tls=(certificate, server_key)))
-        env = dict(path, FOUNDATION_ENV="production", COOKIE_SECURE="true", APP_BASE_URL=origin,
+        env = dict(path, TOKENCRAFT_ENV="production", COOKIE_SECURE="true", APP_BASE_URL=origin,
                    DATABASE_URL=url("tokencraft_runtime", runtime_password), API_GATEWAY_PORT=str(gateway_port),
                    TOKENCRAFT_CORE_CATALOG=str(catalog_path), TOKENCRAFT_LOCAL_CHAT_BINDINGS=str(bindings_path),
                    TOKENCRAFT_LOCAL_CHAT_KEY_PARTNER=servers["partner"].fixture_key, SESSION_SECRET=token_hex(32),

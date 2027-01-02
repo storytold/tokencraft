@@ -51,7 +51,7 @@ async fn reset_links_are_bound_to_current_identity_and_preserve_optional_session
   assert_eq!(unknown.status(), StatusCode::OK);
   assert_eq!(body_json(known).await, body_json(unknown).await);
 
-  // The legacy insert shape represents a link carried forward from schema 120.
+  // A reset link without an identity generation must be rejected.
   let legacy = format!("legacy-{}", ids::PasswordResetId::generate());
   sqlx::query("INSERT INTO password_resets (id, user_id, token_hash, expires_at) \
                VALUES ($1, $2, $3, clock_timestamp() + interval '1 hour')")

@@ -13,11 +13,11 @@ The connector durably accepts a request before sending it once to OpenAI. Replay
 
 The gateway verifies PNG content and scope before it returns each preview. OpenAI may complete before emitting two partials. Stop polling when the receipt becomes terminal and read the final output normally. [Image preview API](../../../../docs/api-schema.md#read-live-image-previews)
 
-Provider token usage is captured from the final OpenAI completion event when available. The connector returns the bounded report only on a final artifact fetch where the worker explicitly requests it. Apply gateway migration 0182 before rolling out token reporting. Earlier workers and connector revisions continue normal PNG delivery during the rollout. The token report preserves the supplier's counts independently of reviewed offer rates. [Image token report](../../../../docs/api-schema.md#generate-and-edit-images)
+Provider token usage is captured from the final OpenAI completion event when available. The connector returns the bounded report only on a final artifact fetch where the worker explicitly requests it. The token report preserves the supplier's counts independently of reviewed offer rates. [Image token report](../../../../docs/api-schema.md#generate-and-edit-images)
 
 ## Enable JPEG and WebP
 
-Apply migration 0186, then deploy updated API, workers, and the connector before publishing a new format. The migration broadens the existing artifact size check and validates new writes without scanning old rows. Follow the [database rollout procedure](../../../../docs/deployment.md#roll-out-compatible-database-changes).
+Deploy the API, workers, and connector with support for the new format before publishing it.
 
 Adapt the [compressed image offer](compressed.catalog.example.json) and [binding](compressed.bindings.example.json). Keep the existing PNG binding for outstanding requests. Use a reviewed exact GPT Image model ID in both the catalog and `OPENAI_IMAGE_MODELS`. Review the model’s JPEG, WebP, compression, background, and size support and replace the placeholder price before publishing. Use the same service token with the new binding and run binding preflight.
 
@@ -31,6 +31,6 @@ The connector sends one source PNG and an optional mask PNG as multipart bytes t
 
 ## Enable animated GIFs
 
-Apply migration 0189 and deploy the updated API, workers, and connector before publishing the dedicated [animation offer](gif.catalog.example.json) and [binding](gif.bindings.example.json). Request supplier GIF access for the selected GPT Image 2.6 model. Add the exact upstream ID to both `OPENAI_IMAGE_MODELS` and `OPENAI_IMAGE_GIF_MODELS`. Use a managed credential with receipt lookup, and run binding preflight. Replace the placeholder estimate with a reviewed rate that covers the largest configured animation.
+Deploy the updated API, workers, and connector before publishing the dedicated [animation offer](gif.catalog.example.json) and [binding](gif.bindings.example.json). Request supplier GIF access for the selected GPT Image 2.6 model. Add the exact upstream ID to both `OPENAI_IMAGE_MODELS` and `OPENAI_IMAGE_GIF_MODELS`. Use a managed credential with receipt lookup, and run binding preflight. Replace the placeholder estimate with a reviewed rate that covers the largest configured animation.
 
 The connector sends one buffered JSON request to `/v1/images/generations`, with explicit dimensions, frame count, and delay. It accepts one base64 image and captures valid token usage reported in the response. The gateway checks every decoded frame against the sealed quote and returns the original verified file. The supplier labels GIF access as preview. Existing streaming image bindings use their ordinary paths. [GPT Image GIF guide](https://developers.openai.com/api/docs/guides/image-generation#generate-animated-gif-output) · [TokenCraft GIF API](../../../../docs/api-schema.md#generate-an-animated-gif)

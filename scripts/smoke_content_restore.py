@@ -21,7 +21,8 @@ import smoke_artifact_downloads as media
 from smoke_cell_faults import BucketHandler, Connector, HeldBucket, PIXELS, eventually, serve
 from smoke_connector_recovery import wait_for_status
 from smoke_workflow_contract import (
-    HOST, ROOT, assert_private_response, call, command, loopback_port, provision, ready, rehearse, service, wait_for_run,
+    HOST, ROOT, assert_private_response, call, command, login_session, loopback_port, provision, ready,
+    rehearse, service, wait_for_run,
 )
 
 
@@ -296,7 +297,7 @@ def verify_workflow_downloads(port, session, account, project, bucket, query, st
     return live_read, new_key
 
 
-def verify(gateway, directory, settings, session, account, project, baseline=None):
+def verify(gateway, directory, settings, session, account, project, baseline=None, signup_credentials=None):
     media.DURATION = 1
     port, worker_port = int(settings["API_GATEWAY_PORT"]), loopback_port()
     with ExitStack() as stack:
@@ -403,7 +404,7 @@ def verify(gateway, directory, settings, session, account, project, baseline=Non
                 bucket.cold.update((manifest, artifact))
             return rid, base, (manifest, artifact)
 
-        def check_late_upload(action, old_port=None, hold_ack=False):
+        def check_late_upload(action, old_port=None, hold_ack=False, removal_session=session):
             rid, history = submit_audio()
             prefix = f"/fixture-bucket/tokencraft-content/v1/{rid}"
             object_path = prefix + ("-0.tcm" if action == "remove" else ".tch")
@@ -426,7 +427,7 @@ def verify(gateway, directory, settings, session, account, project, baseline=Non
                         dict(worker, API_GATEWAY_PORT=str(old_worker_port)), lambda: ready(old_worker_port)))
                 if action == "remove":
                     removal = f"/v1/projects/{project}/requests/{rid}/content" + admin_scope
-                    call(old_port or port, removal, 200, method="DELETE", headers=session, timeout=2.5)
+                    call(old_port or port, removal, 200, method="DELETE", headers=removal_session, timeout=2.5)
                 else:
                     query(rid, """
                         UPDATE gateway_content_history
@@ -441,7 +442,7 @@ def verify(gateway, directory, settings, session, account, project, baseline=Non
                 if control:
                     # Prove the old worker still purges ordinary rows on the migrated DB.
                     control_removal = f"/v1/projects/{project}/requests/{control}/content" + admin_scope
-                    call(old_port, control_removal, 200, method="DELETE", headers=session)
+                    call(old_port, control_removal, 200, method="DELETE", headers=removal_session)
                     eventually(lambda: query(control, """
                         SELECT purged_at IS NOT NULL FROM gateway_content_history WHERE request_id = :'request';
                     """) == "t", "the previous worker to purge an ordinary removal", timeout=6)
@@ -473,7 +474,7 @@ def verify(gateway, directory, settings, session, account, project, baseline=Non
             stack.enter_context(service("archive-old-api", [baseline], directory,
                 dict(settings, API_GATEWAY_PORT=str(old_port), APP_BASE_URL=f"http://localhost:{old_port}"),
                 lambda: ready(old_port)))
-            check_late_upload("remove", old_port)
+            check_late_upload("remove", old_port, removal_session=login_session(old_port, signup_credentials))
             print("PASS previous API hid content, previous worker respected the fence, and its replacement blocked the late upload")
             return
 
@@ -1076,8 +1077,10 @@ def main():
     args = parser.parse_args()
     with TemporaryDirectory(prefix="tokencraft-content-restore-") as folder:
         baseline = args.baseline_gateway.resolve(strict=True) if args.baseline_gateway else None
+        credentials = {"email": f"restore-{token_hex(8)}@example.test", "password": token_hex(24)} if baseline else None
         rehearse(args.gateway.resolve(strict=True), args.admin.resolve(strict=True), Path(folder),
-                 verification=partial(verify, baseline=baseline))
+                 signup_credentials=credentials,
+                 verification=partial(verify, baseline=baseline, signup_credentials=credentials))
 
 
 if __name__ == "__main__":

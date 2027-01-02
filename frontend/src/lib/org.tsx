@@ -17,7 +17,7 @@ import { errorMessage } from "./gateway";
  * in the URL) redirects a multi-org user back to where they were.
  */
 
-const LAST_ACCOUNT_COOKIE = "foundation_last_account";
+const LAST_ACCOUNT_COOKIE = "tokencraft_last_account";
 const organizationReadTimeoutMs = 15_000;
 const emptyAccounts: ApiAccount[] = [];
 

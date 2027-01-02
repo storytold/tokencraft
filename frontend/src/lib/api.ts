@@ -4,7 +4,7 @@
  * Vite development uses http://localhost:4000. Static builds use the console
  * origin. VITE_API_BASE_URL can point the console at a separate gateway.
  *
- * All requests send credentials (the `foundation_session` HttpOnly cookie);
+ * All requests send credentials (the `tokencraft_session` HttpOnly cookie);
  * the gateway's CORS layer allows the dev origins.
  */
 
@@ -25,6 +25,7 @@ function resolveApiBaseUrl(): string {
 }
 
 export const API_BASE_URL = resolveApiBaseUrl();
+export const API_REQUEST_FAILED_EVENT = "tokencraft:api-request-failed";
 
 /** The `{ error: { code, message } }` envelope the gateway returns on failure. */
 export class ApiError extends Error {
@@ -47,7 +48,7 @@ export function isDefiniteClientRejection(error: unknown, signal: AbortSignal): 
 /** Nudge the status banner (lib/api-status.ts) to re-check sooner. Fire-and-forget. */
 function reportRequestFailure() {
   try {
-    window.dispatchEvent(new Event("foundation:api-request-failed"));
+    window.dispatchEvent(new Event(API_REQUEST_FAILED_EVENT));
   } catch {
     // never let the helper hurt the actual request path
   }

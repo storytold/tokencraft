@@ -106,6 +106,13 @@ test("a matching original TokenCraft account reaches its recovery form", async (
   expect(starts).toEqual([]);
 });
 
+test("the outage banner identifies TokenCraft when the gateway is unreachable", async ({ page }) => {
+  await mockIdentity(page, false);
+  await page.route("**/v1/api_status", route => route.abort());
+  await page.goto("/login?artcraft=cancelled");
+  await expect(page.getByRole("status")).toContainText("We can’t reach TokenCraft");
+});
+
 test("the local signup form stays available when shared sign-in is disabled", async ({ page }) => {
   const starts = await mockIdentity(page, false);
   await page.goto(`/signup?${redirectQuery}`);

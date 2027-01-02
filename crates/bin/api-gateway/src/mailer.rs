@@ -18,13 +18,13 @@ use crate::state::AppState;
 /// lands on the frontend's reset page.
 pub async fn send_password_reset_email(state: &AppState, user_id: &UserId, to_email: &str, token: &str) {
   let link = format!("{}/reset-password?token={}", state.app_base_url.trim_end_matches('/'), token);
-  let subject = "Reset your Foundation password";
+  let subject = "Reset your TokenCraft password";
   let html = format!(
-    r#"<p>We received a request to reset your Foundation password.</p>
+    r#"<p>We received a request to reset your TokenCraft password.</p>
        <p><a href="{link}">Click here to choose a new password</a>. This link expires in about an hour and can be used once.</p>
        <p>If the link doesn't work, paste this into your browser:<br>{link}</p>
        <p>If you didn't request this, you can safely ignore this email — your password won't change.</p>
-       <p>— The Foundation team</p>"#
+       <p>— The TokenCraft team</p>"#
   );
   deliver(state, Some(user_id), to_email, EmailTemplate::PasswordReset, subject, &html).await;
 }
@@ -33,13 +33,13 @@ pub async fn send_password_reset_email(state: &AppState, user_id: &UserId, to_em
 /// link lands on the frontend's verify page.
 pub async fn send_verification_email(state: &AppState, user_id: &UserId, to_email: &str, token: &str) {
   let link = format!("{}/verify-email?token={}", state.app_base_url.trim_end_matches('/'), token);
-  let subject = "Verify your Foundation email";
+  let subject = "Verify your TokenCraft email";
   let html = format!(
-    r#"<p>Confirm this is you: verify your email address for Foundation.</p>
+    r#"<p>Please verify your email address for TokenCraft.</p>
        <p><a href="{link}">Click here to verify your email</a>. This link expires in 24 hours and can be used once.</p>
        <p>If the link doesn't work, paste this into your browser:<br>{link}</p>
        <p>If you didn't request this, you can safely ignore this email.</p>
-       <p>— The Foundation team</p>"#
+       <p>— The TokenCraft team</p>"#
   );
   deliver(state, Some(user_id), to_email, EmailTemplate::EmailVerify, subject, &html).await;
 }
@@ -64,15 +64,15 @@ pub struct InvitationEmailArgs<'a> {
 pub async fn send_invitation_email(state: &AppState, args: InvitationEmailArgs<'_>) {
   let link = format!("{}/join?token={}", state.app_base_url.trim_end_matches('/'), args.token);
   let org = args.account_name.map(|n| format!("the {n} organization")).unwrap_or_else(|| "an organization".into());
-  let subject = format!("{} invited you to join {org} on Foundation", args.inviter);
+  let subject = format!("{} invited you to join {org} on TokenCraft", args.inviter);
   // Inviter and org names are user-controlled — escape them (tokens/codes are server-minted).
   let html = format!(
-    r#"<p>{inviter} invited you to join {org} on Foundation as {role}.</p>
+    r#"<p>{inviter} invited you to join {org} on TokenCraft as {role}.</p>
        <p><a href="{link}">Click here to accept the invitation</a>. It expires in 7 days.</p>
        <p>If the link doesn't work, paste this into your browser:<br>{link}</p>
        <p>Or go to the join page and enter this code: <b>{code}</b></p>
        <p>If you weren't expecting this, you can safely ignore this email.</p>
-       <p>— The Foundation team</p>"#,
+       <p>— The TokenCraft team</p>"#,
     inviter = escape_html(args.inviter),
     org = escape_html(&org),
     role = escape_html(args.role),

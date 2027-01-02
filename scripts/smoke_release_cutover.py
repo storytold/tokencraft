@@ -25,7 +25,6 @@ import smoke_workflow_contract as smoke
 from postgres_tools import create_tls_files
 from smoke_cell_faults import eventually, serve
 
-BASELINE_SCHEMA = 70
 EXAMPLE_CONNECTOR_PORT = 4019
 
 
@@ -182,7 +181,7 @@ def rehearse(args, folder, stack):
     def cli(user, secret, database="postgres", environment="staging", *, port=pg_port):
         root_cert = quote(str(ca), safe="")
         url = f"postgresql://{user}:{secret}@localhost:{port}/{database}?sslmode=verify-full&sslrootcert={root_cert}"
-        return dict(env, FOUNDATION_ENV=environment, DATABASE_URL=url)
+        return dict(env, TOKENCRAFT_ENV=environment, DATABASE_URL=url)
 
     def psql(sql, *, database="postgres", port=pg_port):
         return run(pg / "psql", "-XqAtw", "-d", database, "-v", "ON_ERROR_STOP=1", "-c", sql,
@@ -209,8 +208,6 @@ def rehearse(args, folder, stack):
         digest = headers["X-TokenCraft-Content-Sha256"]
         assert digest == sha256(body).hexdigest()
         return body, digest, headers["X-TokenCraft-Next-After"]
-
-    export_proof = []
 
     def verify_saved_exports(port, session):
         for path, expected in export_proof:
@@ -297,20 +294,17 @@ def rehearse(args, folder, stack):
         "SELECT p.upstream_handle FROM public.gateway_provider_runs p "
         "JOIN public.gateway_requests r ON r.id = p.request_id WHERE p.accepted_at IS NOT NULL AND r.app_ref = "
     )
-    legacy_input = None
 
-    def verify_legacy_input(port, database="postgres"):
-        if legacy_input is None:
-            return
-        receipt, digest, ciphertext = legacy_input
-        assert smoke.call(port, f"/v1/assets/{receipt['id']}", 200, headers=auth)[0] == receipt
+    def verify_saved_input(port, database="postgres"):
+        assert smoke.call(port, f"/v1/assets/{asset['id']}", 200, headers=auth)[0] == asset
         query = f"SELECT encode(payload, 'hex') FROM public.gateway_assets WHERE sha256 = '{digest}'"
         assert psql(query, database=database) == ciphertext
 
     with ExitStack() as upstream:
         start_connector(args.baseline_connector, jobs, upstream)
         api = gateway(args.baseline_gateway, "api", upstream)
-        session, account, project = smoke.provision(api)
+        credentials = {"email": f"cutover-{token_hex(8)}@example.test", "password": token_hex(24)}
+        session, account, project = smoke.provision(api, **credentials)
         base = f"/v1/projects/{project}"
         query = f"?account_id={account}"
         subscription, _ = smoke.call(api, base + "/webhooks" + query, 201, method="POST", headers=session,
@@ -321,17 +315,15 @@ def rehearse(args, folder, stack):
         )
         auth = {"Authorization": "Bearer " + principal["token"]}
 
-        if 209 <= baseline_schema < 211 <= latest:
-            body = b"Synthetic inline asset saved by schema 209."
-            digest = sha256(body).hexdigest()
-            receipt, _ = smoke.call(api, "/v1/assets", 201, method="POST", body=body, headers={
-                **auth, "Content-Type": "text/plain", "X-TokenCraft-Content-Sha256": digest,
-            })
-            assert receipt["sha256"] == digest and receipt["byte_length"] == len(body)
-            ciphertext = psql(f"SELECT encode(payload, 'hex') FROM public.gateway_assets WHERE sha256 = '{digest}'")
-            assert ciphertext and bytes.fromhex(ciphertext) != body
-            legacy_input = receipt, digest, ciphertext
-            verify_legacy_input(api)
+        body = b"Synthetic inline asset saved before cutover."
+        digest = sha256(body).hexdigest()
+        asset, _ = smoke.call(api, "/v1/assets", 201, method="POST", body=body, headers={
+            **auth, "Content-Type": "text/plain", "X-TokenCraft-Content-Sha256": digest,
+        })
+        assert asset["sha256"] == digest and asset["byte_length"] == len(body)
+        ciphertext = psql(f"SELECT encode(payload, 'hex') FROM public.gateway_assets WHERE sha256 = '{digest}'")
+        assert ciphertext and bytes.fromhex(ciphertext) != body
+        verify_saved_input(api)
 
         def prepare_submission(port, app_ref, *, subscription_id=None):
             quote, _ = smoke.call(
@@ -373,24 +365,23 @@ def rehearse(args, folder, stack):
         legacy_hex = psql(payload)
         handle = psql(handle_query + "'before-upgrade'")
         assert legacy_hex and handle and receiver.received.empty()
-        if baseline_schema >= 119:
-            export_scope = f"account_id={account}&project_id={project}"
-            feed = f"/v1/exports/events?{export_scope}&limit=1"
-            snapshot, _ = smoke.call(
-                api, "/v1/exports", 201, method="POST", headers={**session, "Idempotency-Key": token_hex(16)},
-                body={"account_id": account, "project_id": project},
-            )
-            first = export_bytes(api, feed, session)
-            assert first[2] and json.loads(first[0])["type"] == "request.accepted"
-            after = f"{feed}&after={quote(first[2], safe='')}"
-            second = export_bytes(api, after, session)
-            dispatch = json.loads(second[0])
-            assert dispatch["type"] == "request.dispatched"
-            assert dispatch["data"]["dispatch_evidence"] == "submission_authorized"
-            snapshot_path = f"/v1/exports/{snapshot['id']}/data?{export_scope}"
-            export_proof.extend([
-                (feed, first), (after, second), (snapshot_path, export_bytes(api, snapshot_path, session)),
-            ])
+        export_scope = f"account_id={account}&project_id={project}"
+        feed = f"/v1/exports/events?{export_scope}&limit=1"
+        snapshot, _ = smoke.call(
+            api, "/v1/exports", 201, method="POST", headers={**session, "Idempotency-Key": token_hex(16)},
+            body={"account_id": account, "project_id": project},
+        )
+        first = export_bytes(api, feed, session)
+        assert first[2] and json.loads(first[0])["type"] == "request.accepted"
+        after = f"{feed}&after={quote(first[2], safe='')}"
+        second = export_bytes(api, after, session)
+        dispatch = json.loads(second[0])
+        assert dispatch["type"] == "request.dispatched"
+        assert dispatch["data"]["dispatch_evidence"] == "submission_authorized"
+        snapshot_path = f"/v1/exports/{snapshot['id']}/data?{export_scope}"
+        export_proof = [
+            (feed, first), (after, second), (snapshot_path, export_bytes(api, snapshot_path, session)),
+        ]
 
     relay.assert_submissions(completed, running)
     original_artifact, = artifact_files(artifacts, completed)
@@ -408,7 +399,9 @@ def rehearse(args, folder, stack):
     saved_artifact, = artifact_files(saved_artifacts, completed)
     assert saved_artifact.read_bytes() == original_artifact.read_bytes()
     run(pg / "pg_dump", "--format=custom", "--file", dump, "postgres", settings=pg_env)
-    storage_namespace = psql("SELECT id FROM public.gateway_artifact_namespace WHERE singleton") if baseline_schema < 205 else None
+    namespace_query = "SELECT id FROM public.gateway_artifact_namespace WHERE singleton"
+    storage_namespace = psql(namespace_query)
+    assert re.fullmatch(r"ans_[0-7][0-9a-hjkmnp-tv-z]{25}", storage_namespace)
     migration = run(args.candidate_admin, "migrate", "--pause-admissions", settings=owner)
     assert migration.endswith("\nadmissions: paused"), migration
     grant()
@@ -485,7 +478,7 @@ def rehearse(args, folder, stack):
         eventually(lambda: smoke.call(api, "/ready", (200, 503))[0]["ready"] is True,
                    "the gateway to observe a writable connection")
         assert read_image(api, completed, auth) == contents
-        verify_legacy_input(api)
+        verify_saved_input(api)
     print("PASS the running API withdrew readiness on read-only connections and recovered the original result",
           flush=True)
 
@@ -494,15 +487,9 @@ def rehearse(args, folder, stack):
     )
     assert versions == ",".join(map(str, expected))
     assert psql(payload) == legacy_hex
-    if latest >= 205:
-        assert psql("SELECT public.crockford_entity_id('usr', '550e8400-e29b-41d4-a716-446655440000')") == (
-            "usr_2n1t201rmv87aae5j4csam8000")
-        namespace, storage = psql(
-            "SELECT id, legacy_storage_prefix FROM public.gateway_artifact_namespace WHERE singleton"
-        ).split("|")
-        assert re.fullmatch(r"ans_[0-7][0-9a-hjkmnp-tv-z]{25}", namespace)
-        if storage_namespace is not None:
-            assert storage == storage_namespace
+    assert psql("SELECT public.crockford_entity_id('usr', '550e8400-e29b-41d4-a716-446655440000')") == (
+        "usr_2n1t201rmv87aae5j4csam8000")
+    assert psql(namespace_query) == storage_namespace
     if pending is None:
         assert ledger() == before
         print("PASS the same-schema cutover preserved every migration checksum", flush=True)
@@ -523,7 +510,7 @@ def rehearse(args, folder, stack):
         assert connector_result(handle) == contents
         assert connector_result(running_handle) == running_contents
 
-    def verify_legacy_delivery(port):
+    def verify_legacy_delivery(port, session):
         delivery = smoke.verify_signed_delivery(
             port, base + "/webhook-deliveries", query, session, receiver, subscription, "request.succeeded",
             {"request_id": completed["id"], "project_id": project, "status": "succeeded",
@@ -546,8 +533,12 @@ def rehearse(args, folder, stack):
         if args.expect_baseline_overlap:
             prior_api = gateway(args.baseline_gateway, "api", upgraded)
             gateway(args.baseline_gateway, "worker", upgraded)
-        verify_saved_exports(api, session)
-        recovered_subscription = verify_migrated_webhooks(api, base, query, session, subscription, prior_api=prior_api)
+        # Each gateway version issues its own browser cookie for the same account.
+        current_session = smoke.login_session(api, credentials)
+        verify_saved_exports(api, current_session)
+        recovered_subscription = verify_migrated_webhooks(
+            api, base, query, current_session, subscription, prior_api=prior_api, prior_session=session,
+        )
         upgraded_headers, upgraded_body = prepare_submission(
             api, "after-upgrade", subscription_id=recovered_subscription["id"],
         )
@@ -563,14 +554,14 @@ def rehearse(args, folder, stack):
         assert psql(handle_query + "'accepted-before-upgrade'") == running_handle
         queued_contents = read_image(api, queued, auth)
         verify_usage(api, "before-upgrade", "accepted-before-upgrade", "pending-upgrade")
-        reader, _ = smoke.call(api, base + "/service-principals" + query, 201, method="POST", headers=session,
+        reader, _ = smoke.call(api, base + "/service-principals" + query, 201, method="POST", headers=current_session,
                                body={"name": "Read-only release smoke", "scopes": ["requests:read", "usage:read"]})
         print(run(
             sys.executable, "-B", root / "scripts/smoke_authenticated_gateway.py",
             "--api", f"http://{smoke.HOST}:{api}", "--request-id", completed["id"],
             settings=dict(env, TOKENCRAFT_SMOKE_API_KEY=reader["token"]),
         ), flush=True)
-        verify_legacy_delivery(api)
+        verify_legacy_delivery(api, current_session)
         assert psql(payload) == legacy_hex
         assert run(args.candidate_admin, "admissions", "resume", settings=owner) == "admissions: open"
         assert run(args.candidate_admin, "admissions", "status", "--expect", "open",
@@ -579,34 +570,31 @@ def rehearse(args, folder, stack):
         upgraded_only, _ = smoke.call(api, "/v1/requests", 202, method="POST",
                                       headers=upgraded_headers, body=upgraded_body)
         read_image(api, upgraded_only, auth)
-        if latest >= 205:
-            assert re.fullmatch(r"req_[0-7][0-9a-hjkmnp-tv-z]{25}", upgraded_only["id"])
-            new_session, _, _ = smoke.provision(api, email=f"crockford-{token_hex(8)}@example.test")
-            identity, _ = smoke.call(api, "/v1/auth/me", 200, headers=new_session)
-            user_prefix = "user" if latest >= 209 else "usr"
-            assert re.fullmatch(rf"{user_prefix}_[0-7][0-9a-hjkmnp-tv-z]{{25}}", identity["user"]["id"])
-            first = psql(
-                "SELECT id FROM public.gateway_export_events WHERE request_id = "
-                f"'{upgraded_only['id']}' ORDER BY published_seq NULLS LAST, sid LIMIT 1"
-            )
-            assert re.fullmatch(r"evt_[0-7][0-9a-hjkmnp-tv-z]{25}", first)
-            if latest >= 209:
-                alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
-                minted_before = time_ns() // 1_000_000
-                for craft_id in (upgraded_only["id"], identity["user"]["id"], first):
-                    timestamp = 0
-                    for digit in craft_id.rsplit("_", 1)[1][:10]:
-                        timestamp = timestamp * 32 + alphabet.index(digit)
-                    assert minted_after <= timestamp <= minted_before, craft_id
-            page_path = f"/v1/exports/events?account_id={account}&project_id={project}&after={first}"
-            export_bytes(api, page_path, session)
-            print("PASS new user, request and event IDs and the export cursor use Crockford Base32", flush=True)
+        assert re.fullmatch(r"req_[0-7][0-9a-hjkmnp-tv-z]{25}", upgraded_only["id"])
+        new_session, _, _ = smoke.provision(api, email=f"crockford-{token_hex(8)}@example.test")
+        identity, _ = smoke.call(api, "/v1/auth/me", 200, headers=new_session)
+        assert re.fullmatch(r"user_[0-7][0-9a-hjkmnp-tv-z]{25}", identity["user"]["id"])
+        first = psql(
+            "SELECT id FROM public.gateway_export_events WHERE request_id = "
+            f"'{upgraded_only['id']}' ORDER BY published_seq NULLS LAST, sid LIMIT 1"
+        )
+        assert re.fullmatch(r"evt_[0-7][0-9a-hjkmnp-tv-z]{25}", first)
+        alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+        minted_before = time_ns() // 1_000_000
+        for craft_id in (upgraded_only["id"], identity["user"]["id"], first):
+            timestamp = 0
+            for digit in craft_id.rsplit("_", 1)[1][:10]:
+                timestamp = timestamp * 32 + alphabet.index(digit)
+            assert minted_after <= timestamp <= minted_before, craft_id
+        page_path = f"/v1/exports/events?account_id={account}&project_id={project}&after={first}"
+        export_bytes(api, page_path, current_session)
+        print("PASS new user, request and event IDs and the export cursor use Crockford Base32", flush=True)
         upgraded_handle = psql(handle_query + "'after-upgrade'")
         assert upgraded_handle and upgraded_handle != handle
         replay(api, upgraded_only, upgraded_headers, upgraded_body)
         verify_usage(api, "after-upgrade")
         smoke.verify_signed_delivery(
-            api, base + "/webhook-deliveries", query, session, receiver, recovered_subscription, "request.succeeded",
+            api, base + "/webhook-deliveries", query, current_session, receiver, recovered_subscription, "request.succeeded",
             {"request_id": upgraded_only["id"], "project_id": project, "status": "succeeded",
              "fetch_url": upgraded_only["status_url"]},
         )
@@ -634,7 +622,7 @@ def rehearse(args, folder, stack):
         smoke.call(EXAMPLE_CONNECTOR_PORT, f"/v1/jobs/{upgraded_handle}", 404, headers=connector_auth)
         api = gateway(args.baseline_gateway, "api", restored, database="rollback_rehearsal")
         verify_saved_exports(api, session)
-        verify_legacy_input(api, "rollback_rehearsal")
+        verify_saved_input(api, "rollback_rehearsal")
         replay(api, completed, completed_headers, completed_body)
         replay(api, running, running_headers, running_body)
         replay(api, queued, queued_headers, queued_body)
@@ -651,7 +639,7 @@ def rehearse(args, folder, stack):
         read_image(api, restored_only, auth)
         replay(api, restored_only, restored_headers, restored_body)
         verify_usage(api, "before-upgrade", "accepted-before-upgrade", "pending-upgrade", "after-rollback")
-        verify_legacy_delivery(api)
+        verify_legacy_delivery(api, session)
     # The undispatched request is submitted once in each independent job store.
     relay.assert_submissions(completed, running, queued, upgraded_only, queued, restored_only)
     restored_artifact, = artifact_files(saved_artifacts, restored_only)
@@ -663,31 +651,29 @@ def rehearse(args, folder, stack):
     print("PASS the restored prior fleet replayed receipts, read the saved artifact, resumed the accepted job without "
           "resubmission, and delivered the original signed event", flush=True)
     print("PASS the independent database, connector, and filesystem snapshots excluded the post-cutover request", flush=True)
-    if legacy_input:
-        print("PASS the upgrade and rollback preserved a scoped inline input receipt and its encrypted bytes", flush=True)
-    if export_proof:
-        print("PASS the upgrade and rollback preserved historical feed and snapshot bytes, digests, and cursors", flush=True)
+    print("PASS the upgrade and rollback preserved a scoped inline input receipt and its encrypted bytes", flush=True)
+    print("PASS the upgrade and rollback preserved historical feed and snapshot bytes, digests, and cursors", flush=True)
 
 
-def verify_migrated_webhooks(api, base, query, session, original, *, prior_api):
+def verify_migrated_webhooks(api, base, query, session, original, *, prior_api, prior_session):
     path = base + "/webhooks"
 
-    def check_metadata(port, subscription):
-        metadata, _ = smoke.call(port, path + "/" + subscription["id"] + query, 200, headers=session)
+    def check_metadata(port, subscription, headers):
+        metadata, _ = smoke.call(port, path + "/" + subscription["id"] + query, 200, headers=headers)
         assert metadata == {name: value for name, value in subscription.items() if name != "signing_secret"}
 
-    check_metadata(api, original)
+    check_metadata(api, original, session)
     payload = {"name": "Current notification", "destination_id": "fixture"}
     receipt = {**session, "Idempotency-Key": token_hex(24)}
     issued, _ = smoke.call(api, path + "/creations" + query, 201, method="POST", headers=receipt, body=payload)
     if prior_api is not None:
-        check_metadata(prior_api, original)
-        check_metadata(prior_api, issued)
+        check_metadata(prior_api, original, prior_session)
+        check_metadata(prior_api, issued, prior_session)
         old_format, _ = smoke.call(
-            prior_api, path + query, 201, method="POST", headers=session,
+            prior_api, path + query, 201, method="POST", headers=prior_session,
             body={"name": "Notification created by the prior API", "destination_id": "fixture"},
         )
-        check_metadata(api, old_format)
+        check_metadata(api, old_format, session)
     recovered, _ = smoke.call(api, path + "/creations" + query, 201, method="POST", headers=receipt, body=payload)
     assert recovered == issued
     if prior_api is not None:
@@ -706,7 +692,7 @@ def main():
     parser.add_argument("--candidate-gateway", type=Path, required=True)
     parser.add_argument("--baseline-connector", type=Path, required=True)
     parser.add_argument("--candidate-connector", "--connector", type=Path, required=True)
-    parser.add_argument("--baseline-schema", type=int, default=BASELINE_SCHEMA)
+    parser.add_argument("--baseline-schema", type=int, required=True)
     parser.add_argument("--expect-baseline-overlap", action="store_true",
                         help="Verify both API versions and the prior webhook worker on the migrated database.")
     args = argparse.Namespace(**{

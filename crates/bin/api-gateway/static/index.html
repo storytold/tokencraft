@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Foundation API</title>
+<title>TokenCraft API</title>
 <style>
   :root {
     /* light sage / moss, like a sunny forest clearing */
@@ -14,7 +14,6 @@
     --bark: #7a5e40;
     --bark-dim: rgba(122, 94, 64, 0.4);
     --leaf: #4c7a33;
-    --rust: #b3541e;
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { height: 100%; }
@@ -98,10 +97,6 @@
     background: rgba(143, 191, 111, 0.1);
     transform: translateY(-1px);
   }
-  .hiring { font-size: 15px; color: var(--muted); }
-  .hiring .rust { color: var(--rust); font-weight: 700; }
-  .hiring a { color: var(--fg); font-weight: 600; text-decoration: none; border-bottom: 1px solid var(--rust); }
-  .hiring a:hover { color: var(--rust); }
   .hint { margin-top: 15px; font-size: 13px; color: var(--muted); opacity: 0.85; }
   #score { color: var(--leaf); font-weight: 700; font-variant-numeric: tabular-nums; }
   @media (prefers-reduced-motion: reduce) {
@@ -117,18 +112,14 @@
     <span class="korok-wrap"><pre id="korok" aria-label="a little forest friend"></pre></span>
     <h1>Ya ha ha! You found me!</h1>
     <p class="sub">
-      You've wandered into the <strong>Foundation</strong> API gateway — generative media and
-      LLMs behind one clean API. The real treasure hides under <code>/v1</code>.
+      You've found the <strong>TokenCraft</strong> API gateway. Explore models and
+      route requests across providers under <code>/v1</code>.
     </p>
     <nav>
-      <a href="https://foundation.ai">Website</a>
-      <a href="https://discord.gg/foundation">Discord</a>
-      <a href="https://github.com/foundation-ai">GitHub</a>
+      <a href="/openapi.json">OpenAPI</a>
+      <a href="https://github.com/storytold/tokencraft/blob/main/docs/quickstart.md">Quickstart</a>
+      <a href="https://github.com/storytold/tokencraft">GitHub</a>
     </nav>
-    <p class="hiring">
-      P.S. — we're hiring <span class="rust">Rust</span> engineers.
-      <a href="https://foundation.ai/careers">Come build with us →</a>
-    </p>
     <p class="hint" id="hint">Psst — pop the bubbles drifting through the forest. <span id="score"></span></p>
   </div>
 </main>
@@ -307,7 +298,7 @@
     bubbles.splice(idx, 1);
     score++;
     scoreEl.textContent = score + (score === 1 ? " bubble" : " bubbles");
-    if (score === 10) hintEl.firstChild.textContent = "Ya ha ha! Ten bubbles! Maybe apply? ";
+    if (score === 10) hintEl.firstChild.textContent = "Ya ha ha! Ten bubbles! ";
     if (!reduced) {
       for (let i = 0; i < 14; i++) {
         const a = (Math.PI * 2 * i) / 14;

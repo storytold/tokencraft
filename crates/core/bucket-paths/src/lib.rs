@@ -52,7 +52,7 @@ pub struct ObjectKeyParts<'a> {
   pub folder: BucketFolder,
   /// 32-char lowercase Crockford entropy ([`mint_bucket_hash`]).
   pub hash: &'a str,
-  /// Optional filename prefix, e.g. `foundation_`.
+  /// Optional filename prefix, e.g. `tokencraft_`.
   pub prefix: Option<&'a str>,
   /// Optional pre-extension suffix, e.g. `_512`.
   pub suffix: Option<&'a str>,
@@ -92,12 +92,12 @@ mod tests {
     let key = object_key(ObjectKeyParts {
       folder: BucketFolder::Generations,
       hash: HASH,
-      prefix: Some("foundation_"),
+      prefix: Some("tokencraft_"),
       suffix: Some("_seedance2p5"),
       version: Some(4),
       extension: Some(".mp4"),
     });
-    assert_eq!(key, "generations/7/q/3/k/9/m/foundation_7q3k9m2r5t8x1c4f7j0v2b5d8g1n4p6s_seedance2p5_v4.mp4");
+    assert_eq!(key, "generations/7/q/3/k/9/m/tokencraft_7q3k9m2r5t8x1c4f7j0v2b5d8g1n4p6s_seedance2p5_v4.mp4");
   }
 
   #[test]
@@ -137,7 +137,7 @@ mod tests {
 
   #[test]
   fn cdn_url_joins_without_double_slash() {
-    assert_eq!(cdn_url("https://cdn.foundation.ai/", "avatars/a/b.png"), "https://cdn.foundation.ai/avatars/a/b.png");
-    assert_eq!(cdn_url("https://cdn.foundation.ai", "avatars/a/b.png"), "https://cdn.foundation.ai/avatars/a/b.png");
+    assert_eq!(cdn_url("https://cdn.example.com/", "avatars/a/b.png"), "https://cdn.example.com/avatars/a/b.png");
+    assert_eq!(cdn_url("https://cdn.example.com", "avatars/a/b.png"), "https://cdn.example.com/avatars/a/b.png");
   }
 }

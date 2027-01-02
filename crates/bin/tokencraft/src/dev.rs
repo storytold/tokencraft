@@ -313,7 +313,7 @@ async fn run_stack(
         .env_clear()
         .env("LC_ALL", "C")
         .env("DATABASE_URL", database_url)
-        .env("FOUNDATION_ENV", "development")
+        .env("TOKENCRAFT_ENV", "development")
         .env("API_GATEWAY_PORT", options.api_port.to_string())
         .env(
             "APP_BASE_URL",

@@ -109,7 +109,7 @@ For a Gemini model and an OpenAI-compatible binding that accept a native thinkin
 
 Verify the configured model and endpoint accept that range before publishing it. Some Gemini models accept thinking levels instead of token budgets. The `gemini_openai` dialect sends the exact caller budget as `extra_body.google.thinking_config.thinking_budget`, sets `include_thoughts` to false, and sends the admitted total through `max_tokens`. `supported_efforts` may coexist with the budget when the upstream model also accepts effort. TokenCraft records valid reported token counts and keeps hidden reasoning out of results and traces. Publish budget declarations after upgrading API replicas and dispatch workers. [Gemini OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai#thinking) · [Gemini thinking models](https://ai.google.dev/gemini-api/docs/thinking) · [Set a reasoning token budget](api-schema.md#set-a-reasoning-token-budget)
 
-Complete the coordinated migration 0160 cutover before publishing declarations. Keep declared effort support available while queued requests drain. A worker rejects a queued request when its saved effort is no longer supported by the active route. [Database cutover](deployment.md#cut-over-without-schema-overlap)
+Keep declared effort support available while queued requests drain. A worker rejects a queued request when its saved effort is no longer supported by the active route. [Database cutover](deployment.md#cut-over-without-schema-overlap)
 
 ## Promote a model release alias
 
@@ -147,7 +147,7 @@ The gateway uses its UTC clock when it evaluates new quotes and provider submiss
 
 ### Publish public catalog release history
 
-Apply migration 0167 and [reapply the runtime grants](deployment.md#roll-out-compatible-database-changes) before enabling history. Upgrade the API and workers before adding `public_release` to a catalog they load. Add the following field to a reviewed catalog that already defines its offers and, optionally, model aliases.
+Add the following field to a reviewed catalog that already defines its offers and, optionally, model aliases.
 
 ```json
 {
@@ -565,7 +565,7 @@ The provider credential PUT accepts an optional `allowed_models` array of one to
 
 A request keeps its admitted credential version. Before a send, the worker requires the model to be permitted by both that version and the current policy on the same credential slot. If a newer version restricts a model, already accepted jobs can still reconcile with the original key. Alternate routing checks the credential for the proposed offer before sending. Selected scoped quotes may report `provider_credential_model_excluded` for an offer whose key excludes the model.
 
-Pause admissions and stop earlier API and worker releases before migrating to schema 187. Older gateway builds cannot enforce these restrictions. Upgrade every participant before enabling restricted versions. The vault authenticates version model metadata with the encrypted key, so earlier vault readers cannot decrypt restricted versions.
+Upgrade every participant before enabling restricted versions. The vault authenticates version model metadata with the encrypted key, so earlier vault readers cannot decrypt restricted versions.
 
 The organization key is the default for projects. A project override takes precedence. Choose **Use organization default** in the console or send `{"expected_version":2,"inherit":true}` through the API to return a project to its active organization key. A revoked override makes the offer unavailable until an organization admin saves another key or selects inheritance. Scoped quotes exclude unavailable bindings.
 

@@ -1,5 +1,5 @@
 //! Integration tests for the avatar, email-change, and email-verification queries against
-//! `foundation_test`. Same harness as `accounts_queries.rs`: every test runs inside a
+//! `tokencraft_test`. Same harness as `accounts_queries.rs`: every test runs inside a
 //! transaction that is dropped (rolled back) at the end; `db::test_fixtures` hard-guards the
 //! URL is a `*_test` database.
 

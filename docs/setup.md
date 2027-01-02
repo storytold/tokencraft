@@ -16,6 +16,8 @@ The gateway defaults to `http://localhost:4000`, PostgreSQL to `127.0.0.1:55439`
 
 First start migrates PostgreSQL and builds the gateway against that schema for SQLx. For an offline start with cached dependencies, pass `--offline` to both Cargo and the dev command. For a prebuilt installation, put matching `tokencraft` and `api-gateway` binaries in the same directory on `PATH`, then run `tokencraft dev`.
 
+If you used an earlier development build with the pre-launch migration history, keep its state directory intact. Start the new schema in a separate directory with `cargo run --locked -p tokencraft -- dev --state-dir "$HOME/.tokencraft-dev-v1"`. Use the same flag on subsequent starts. Stop the old launcher first if it uses the same ports. See [database initialization](deployment.md#initialize-a-new-database) for externally managed databases.
+
 ### Start with Docker Compose
 
 From the core repository root, build and start the demo using Docker Engine 28 or newer and Docker Compose. The image builds through the same packaging check as the native distribution. At runtime it starts PostgreSQL 17, the gateway, and the synthetic image connector on a single machine. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)

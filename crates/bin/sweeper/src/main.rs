@@ -52,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
     }
   };
 
-  let ctx = TaskContext { pool, http: client_core::http_client("foundation/sweeper"), bucket };
+  let ctx = TaskContext { pool, http: client_core::http_client("tokencraft/sweeper"), bucket };
   let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
   tracing::info!(mirroring = ctx.bucket.is_some(), "sweeper connected to database; starting tasks");

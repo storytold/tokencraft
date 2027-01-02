@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
+    #[ignore = "requires the disposable TOKENCRAFT_TEST_DATABASE_URL fixture"]
     async fn abandoned_report_keeps_its_slot_until_the_database_finishes() {
         let pool = db::test_fixtures::create_test_pool().await;
         let _shared_pool = super::super::capacity::POOL_SLOTS_TEST_LOCK.lock().await;

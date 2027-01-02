@@ -183,7 +183,7 @@ impl BucketClient {
 //   r2_endpoint.txt           e.g. https://<account_id>.r2.cloudflarestorage.com
 //   r2_access_key_id.txt
 //   r2_secret_access_key.txt
-//   r2_bucket_name.txt        e.g. foundation-dev
+//   r2_bucket_name.txt        e.g. tokencraft-dev
 // then run:  cargo test -p bucket_client -- --ignored
 #[cfg(test)]
 mod live_tests {

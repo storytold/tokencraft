@@ -1,4 +1,4 @@
-//! End-to-end organization + audit-log flows through the REAL router against `foundation_test`
+//! End-to-end organization + audit-log flows through the REAL router against `tokencraft_test`
 //! — full axum stack via `tower::ServiceExt::oneshot`, real signups, cookie sessions.
 
 mod common;

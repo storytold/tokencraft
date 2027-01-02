@@ -12,10 +12,6 @@ export type ApiStatus = {
   message: string | null;
 };
 
-/** Fired by the api client when a request dies on network error or a 5xx — a nudge to
- * re-check status sooner than the next scheduled poll. */
-export const API_REQUEST_FAILED_EVENT = "foundation:api-request-failed";
-
 export async function fetchApiStatus(): Promise<ApiStatus> {
   try {
     const resp = await fetch(`${API_BASE_URL}/v1/api_status`, { signal: AbortSignal.timeout(5000) });

@@ -32,8 +32,6 @@ Use the separate `fal_edit` binding for source-image offers. The plugin sends th
 
 ## Enable editable SVG generation
 
-Apply migration 0184 before deploying the updated gateway and worker. The migration adds SVG to the existing artifact size check without rewriting stored media. It uses a brief table lock to replace the constraint and validates new writes immediately. For existing rows, run `ALTER TABLE public.gateway_artifacts VALIDATE CONSTRAINT gateway_artifacts_media_size_check` in a separate maintenance window if you need the historical rows formally revalidated. Follow the normal [database rollout procedure](../../../../docs/deployment.md#roll-out-compatible-database-changes).
-
 Update the fal plugin, then copy the [optional Recraft vector offer](recraft-vector.catalog.example.json) into the reviewed catalog. Replace its placeholder rate with your approved per-image estimate. Verify the existing `fal` binding points to the updated connector. Add only the HTTPS Fal artifact origins you have approved for this route and run [binding preflight](../../../../docs/provider-connectors.md#check-catalog-bindings). The supplier response example uses `https://v3b.fal.media`. [Fal Recraft V4.1 Vector API](https://fal.ai/models/fal-ai/recraft/v4.1/text-to-vector/api)
 
 Publish the offer after every serving API and worker can read and deliver SVG. Requests must explicitly choose SVG. The gateway preserves original validated geometry and exposes the result as a download. [Editable SVG API](../../../../docs/api-schema.md#generate-editable-svg)

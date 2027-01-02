@@ -1,5 +1,5 @@
 //! Integration tests for the organization-membership and audit-log queries against
-//! `foundation_test` (tx-rollback harness, hard-guarded test db).
+//! `tokencraft_test` (tx-rollback harness, hard-guarded test db).
 
 use db_queries::users::NewUser;
 use db_queries::{account_audit_logs, accounts, members, user_audit_logs, users};

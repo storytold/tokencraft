@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CloudOff, Megaphone } from "lucide-react";
-import { API_REQUEST_FAILED_EVENT, fetchApiStatus, type ApiStatus } from "@/lib/api-status";
+import { API_REQUEST_FAILED_EVENT } from "@/lib/api";
+import { fetchApiStatus, type ApiStatus } from "@/lib/api-status";
 
 /** Healthy cadence — lazy; this is a helper, not a heartbeat. */
 const HEALTHY_POLL_MS = 30_000;
@@ -81,7 +82,7 @@ export function ApiStatusBanner() {
       {status.reachable ? <Megaphone className="h-4 w-4 shrink-0" /> : <CloudOff className="h-4 w-4 shrink-0" />}
       <span>
         {status.message ??
-          "We're having trouble reaching Foundation right now — check your connection, or hang tight while we look into it."}
+          "We can’t reach TokenCraft right now. Check your connection or try again in a moment."}
       </span>
     </div>
   );

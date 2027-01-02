@@ -81,7 +81,7 @@ async fn exchange(
   );
   let now = Utc::now().timestamp();
   let mut header = Header::new(Algorithm::RS256);
-  header.kid = Some("foundation-test-key".into());
+  header.kid = Some("tokencraft-test-key".into());
   let key = EncodingKey::from_rsa_pem(include_bytes!("fixtures/google_test_key.pem")).unwrap();
   let id_token = encode(
     &header,

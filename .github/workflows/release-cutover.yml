@@ -57,75 +57,59 @@ jobs:
         shell: bash
         run: |
           args=(--deepen)
+          if [[ "${{ github.event_name }}" != workflow_dispatch ]]; then
+            args+=(--allow-prelaunch-reset)
+          fi
           if [[ -n "$PUBLISHED_REVISION" && ! "$PUBLISHED_REVISION" =~ ^0+$ ]]; then
             args+=(--published-revision "$PUBLISHED_REVISION")
           fi
           python3 -B scripts/select_cutover_baseline.py "${args[@]}" >> "$GITHUB_OUTPUT"
       - name: Check out the source revision for rolling cutover
+        if: steps.rolling.outputs.revision != github.sha
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.rolling.outputs.revision }}
           path: cutover-rolling
           persist-credentials: false
-      - name: Check out the schema-70 release
-        uses: actions/checkout@v4
-        with:
-          ref: 06276c924ad921a3b4b00a27d3a85b4b525b046c
-          path: cutover-baseline
-          persist-credentials: false
       - name: Install PostgreSQL 17
         run: bash .github/scripts/install-postgresql17-ubuntu.sh
-      - name: Build the candidate and both baselines against their own schemas
+      - name: Build each revision against its own schema
         shell: bash
         run: |
           PYTHONPATH=scripts python3 -B - "$RUNNER_TEMP" <<'PY'
           from pathlib import Path
-          import shutil
           import sys
-          from tempfile import TemporaryDirectory
 
-          from native_package import BINARIES, build_binaries
+          from native_package import build_binaries
           from postgres_tools import postgres_bin
 
           runner = Path(sys.argv[1])
-          target = runner / "cutover-target"
           pg = postgres_bin()
-          # Keep builds separate for releases with the same workspace crate versions.
-          for track, source in (("legacy", "cutover-baseline"), ("rolling", "cutover-rolling")):
-              saved = runner / f"cutover-{track}-bin"
-              saved.mkdir()
-              with TemporaryDirectory(prefix=f"cutover-{track}-target-", dir=runner) as directory:
-                  baseline = build_binaries(pg, Path(directory), "dev", False, source=Path(source))
-                  for binary in BINARIES:
-                      shutil.copy2(baseline / binary, saved / binary)
-          build_binaries(pg, target, "dev", False)
+          prior = Path("cutover-rolling")
+          if prior.is_dir():
+              build_binaries(pg, runner / "cutover-prior", "dev", False, source=prior)
+          build_binaries(pg, runner / "cutover-target", "dev", False)
           PY
-      - name: Verify both cutovers and restore each prior release
+      - name: Verify cutover and restore the prior snapshot
         shell: bash
         env:
-          ROLLING_SCHEMA: ${{ steps.rolling.outputs.schema }}
-          ROLLING_OVERLAP: ${{ steps.rolling.outputs.overlap }}
+          BASELINE_REVISION: ${{ steps.rolling.outputs.revision }}
+          BASELINE_SCHEMA: ${{ steps.rolling.outputs.schema }}
+          BASELINE_OVERLAP: ${{ steps.rolling.outputs.overlap }}
         run: |
           candidate="$RUNNER_TEMP/cutover-target/debug"
-          for track in legacy rolling; do
-            baseline="$RUNNER_TEMP/cutover-$track-bin"
-            flags=(--baseline-schema 70)
-            if [[ "$track" == rolling ]]; then
-              flags=(--baseline-schema "$ROLLING_SCHEMA")
-              if [[ "$ROLLING_OVERLAP" == true ]]; then
-                flags+=(--expect-baseline-overlap)
-              fi
-            fi
-            printf 'Rehearsing the %s cutover\n' "$track"
-            python3 -B scripts/smoke_release_cutover.py \
-              --baseline-admin "$baseline/admin-cli" \
-              --baseline-gateway "$baseline/api-gateway" \
-              --baseline-connector "$baseline/tokencraft" \
-              --candidate-admin "$candidate/admin-cli" \
-              --candidate-gateway "$candidate/api-gateway" \
-              --candidate-connector "$candidate/tokencraft" "${flags[@]}"
-            if [[ "$track" == rolling && "$ROLLING_SCHEMA" == 147 && "$ROLLING_OVERLAP" == true ]]; then
-              python3 -uB scripts/smoke_content_restore.py \
-                "$candidate/api-gateway" "$candidate/admin-cli" --baseline-gateway "$baseline/api-gateway"
-            fi
-          done
+          baseline="$RUNNER_TEMP/cutover-prior/debug"
+          if [[ "$BASELINE_REVISION" == "$GITHUB_SHA" ]]; then
+            baseline="$candidate"
+          fi
+          flags=(--baseline-schema "$BASELINE_SCHEMA")
+          if [[ "$BASELINE_OVERLAP" == true ]]; then
+            flags+=(--expect-baseline-overlap)
+          fi
+          python3 -B scripts/smoke_release_cutover.py \
+            --baseline-admin "$baseline/admin-cli" \
+            --baseline-gateway "$baseline/api-gateway" \
+            --baseline-connector "$baseline/tokencraft" \
+            --candidate-admin "$candidate/admin-cli" \
+            --candidate-gateway "$candidate/api-gateway" \
+            --candidate-connector "$candidate/tokencraft" "${flags[@]}"

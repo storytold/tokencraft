@@ -18,7 +18,7 @@ use serde::Deserialize;
 const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const GITHUB_API_BASE: &str = "https://api.github.com";
 /// GitHub requires a User-Agent on API calls.
-const USER_AGENT: &str = "foundation-api-gateway";
+const USER_AGENT: &str = "tokencraft-api-gateway";
 const API_VERSION: (&str, &str) = ("X-GitHub-Api-Version", "2022-11-28");
 
 /// The verified identity the rest of the auth flow consumes.

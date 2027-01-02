@@ -258,6 +258,11 @@ def setup_gateway_role(gateway, directory, settings, role):
         yield port, config
 
 
+def login_session(port, credentials):
+    _, headers = call(port, "/v1/auth/login", 200, method="POST", body=credentials)
+    return {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
+
+
 def provision(port, *, origin=None, email=None, password=None):
     origin_header = {} if origin is None else {"Origin": origin}
     _, headers = call(port, "/v1/auth/signup", 201, method="POST", body={
@@ -3984,7 +3989,7 @@ def verify_operations_pause(port, api_port, monitor_auth, request_auth, subscrip
           "and kept the API healthy", flush=True)
 
 
-def rehearse(gateway, admin, directory, *, verification=None, with_owner=False):
+def rehearse(gateway, admin, directory, *, verification=None, with_owner=False, signup_credentials=None):
     env = {"PATH": os.environ["PATH"], "LANG": "C", "RUST_LOG": "warn"}
     pg = postgres_bin()
     data = directory / "pg"
@@ -4002,7 +4007,7 @@ def rehearse(gateway, admin, directory, *, verification=None, with_owner=False):
     with ExitStack() as stack:
         stack.enter_context(service("postgres", [pg / "postgres", "-D", data, "-h", HOST, "-p", str(db_port),
             "-c", "unix_socket_directories="], directory, env, db_ready, shutdown=signal.SIGINT))
-        owner = dict(env, FOUNDATION_ENV="development",
+        owner = dict(env, TOKENCRAFT_ENV="development",
                      DATABASE_URL=f"postgresql://tokencraft:{password}@{HOST}:{db_port}/postgres")
         psql = (pg / "psql", "-XAtw", "-d", "postgres", "-v", "ON_ERROR_STOP=1")
         def schema_status(settings, state, *, ready=False):
@@ -4030,7 +4035,7 @@ def rehearse(gateway, admin, directory, *, verification=None, with_owner=False):
                 cwd=directory, env=dict(pg_env, TOKENCRAFT_RUNTIME_APP_PASSWORD=runtime_password))
         capacity_token = token_hex(32)
         profile, compute = stack.enter_context(compute_profile(directory))
-        settings = dict(env, FOUNDATION_ENV="development", TOKENCRAFT_PROCESS_ROLE="api",
+        settings = dict(env, TOKENCRAFT_ENV="development", TOKENCRAFT_PROCESS_ROLE="api",
             DATABASE_URL=f"postgresql://tokencraft_runtime:{runtime_password}@{HOST}:{db_port}/postgres",
             COOKIE_DOMAIN="localhost", COOKIE_SECURE="false", SESSION_SECRET=token_hex(32),
             TOKENCRAFT_CAPACITY_TOKEN=capacity_token,
@@ -4043,7 +4048,7 @@ def rehearse(gateway, admin, directory, *, verification=None, with_owner=False):
         assert "pending migrations" not in current
         print("PASS startup initializes an empty schema and schema status verifies the ledger with the runtime login")
         with setup_api(gateway, directory, settings) as (api_port, settings):
-            session, account, project = provision(api_port)
+            session, account, project = provision(api_port, **(signup_credentials or {}))
             verify_cache_policy(api_port, session, account, project)
             contract, _ = call(api_port, "/openapi.json", 200)
             for path in ("/v1/setup/status", "/v1/operations/queues", "/v1/operations/artifact-publication"):

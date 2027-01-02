@@ -51,7 +51,7 @@ def jose_ec_signature(der):
     return b"".join(coordinates)
 
 
-def assertion(*, signing_key=FIXTURES / "google_test_key.pem", alg="RS256", kid="foundation-test-key", **changes):
+def assertion(*, signing_key=FIXTURES / "google_test_key.pem", alg="RS256", kid="tokencraft-test-key", **changes):
     now = int(time.time())
     claims = {"iss": ISSUER, "aud": AUDIENCE, "sub": SUBJECT, "iat": now,
               "exp": now + 120, "repository_id": "1234", **changes}

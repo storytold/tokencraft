@@ -56,7 +56,7 @@ async fn signup(app: &Router, pool: &db::PgPool) -> (String, UserId, AccountId) 
         .find_map(|value| {
             let cookie = value.to_str().ok()?.split(';').next()?;
             cookie
-                .starts_with("foundation_session=")
+                .starts_with("tokencraft_session=")
                 .then(|| cookie.to_owned())
         })
         .unwrap();

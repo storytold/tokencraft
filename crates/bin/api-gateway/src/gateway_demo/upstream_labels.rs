@@ -1,4 +1,4 @@
-use crate::auth::account_api_key_suffix;
+use crate::auth::ACCOUNT_API_KEY_PREFIX;
 use crate::middleware::api_caller::PROJECT_KEY_PREFIX;
 
 pub(super) fn model_label(value: Option<&str>) -> Option<&str> {
@@ -32,7 +32,11 @@ fn metadata_label(value: Option<&str>, limit: usize) -> Option<&str> {
 
 pub(super) fn resembles_credential(value: &str) -> bool {
     value.starts_with("sk-")
-        || account_api_key_suffix(value).is_some()
+        || value.starts_with(ACCOUNT_API_KEY_PREFIX)
+        // Keep full key-shaped secrets out of traces even under an unrecognized prefix.
+        || value.split_once("_api_").is_some_and(|(_, suffix)| {
+            suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        })
         || value.starts_with(PROJECT_KEY_PREFIX)
 }
 
@@ -42,7 +46,8 @@ mod tests {
 
     #[test]
     fn omits_account_keys_from_upstream_labels() {
-        for value in ["tokencraft_api_fixture", "foundation_api_fixture"] {
+        let other = format!("other_api_{}", "ab".repeat(32));
+        for value in ["tokencraft_api_fixture", other.as_str()] {
             assert_eq!(model_label(Some(value)), None);
             assert_eq!(provider_label(Some(value)), None);
         }

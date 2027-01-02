@@ -202,7 +202,7 @@ function SampleLightbox({
             <Stat label="Model" value={modelName} />
             <Stat label="Task" value={KIND_LABEL[item.kind]} />
             <Stat label="Format" value={item.kind.endsWith("video") ? "animated webp · looping · muted" : "webp"} />
-            <Stat label="Made via" value="live Foundation API" />
+            <Stat label="Made via" value="live TokenCraft API" />
           </div>
         </div>
       </div>
