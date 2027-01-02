@@ -58,7 +58,11 @@ pub(crate) fn source() -> Option<IpAddr> {
 }
 
 pub(crate) async fn require<'e>(exec: impl PgExecutor<'e>, account: &AccountId) -> ApiResult<()> {
-    if db_queries::gateway_key_networks::permits(exec, account, source()).await? {
+    require_allowed(db_queries::gateway_key_networks::permits(exec, account, source()).await?)
+}
+
+pub(crate) fn require_allowed(allowed: bool) -> ApiResult<()> {
+    if allowed {
         return Ok(());
     }
     Err(ApiError::Forbidden("organization key access is restricted to approved networks".into()))

@@ -26,13 +26,32 @@ const REPORT_DEADLINE_MS: i32 = 8_000;
 const HISTORY_DEADLINE_MS: i32 = 4_000;
 const SCOPED_READ_WAIT: Duration = Duration::from_secs(2);
 const SCOPED_QUEUE_WAIT: Duration = Duration::from_millis(250);
-const SCOPED_STATEMENT_MS: i32 = 2_500;
 const CHAT_READ_DEADLINE_MS: i32 = 1_000;
 const SHORT_READ_WAIT: Duration = Duration::from_millis(500);
 const SHORT_STATEMENT_MS: i32 = 350;
 const CREDENTIAL_READ_LIMIT: usize = 4;
 const SNAPSHOT_READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
-const AUTHORITY_READ: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
+// pg_settings enumerates every server setting. Read just this session's
+// duration, preserving any stricter nonzero limit and its original units.
+macro_rules! timeout_sql {
+    ($limit:literal) => {
+        concat!(
+            "SELECT set_config('statement_timeout', LEAST(", $limit,
+            ", NULLIF((EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval)",
+            " * 1000)::int, 0))::text, true)"
+        )
+    };
+}
+
+// Send the fixed scoped policy with BEGIN. In READ COMMITTED the next
+// statement still takes a fresh snapshot after the timeout is installed.
+macro_rules! scoped_begin {
+    ($begin:literal) => { concat!($begin, "; ", timeout_sql!("2500")) };
+}
+
+const AUTHORITY_READ: &str = scoped_begin!("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+const SCOPED_SNAPSHOT: &str = scoped_begin!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+const LOCKING_READ: &str = scoped_begin!("BEGIN ISOLATION LEVEL READ COMMITTED");
 static COMMUNITY_READS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 static CATALOG_RATE_READS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 static INPUT_ASSET_READS: LazyLock<Lane> = LazyLock::new(|| Lane::new(2));
@@ -389,7 +408,7 @@ async fn scoped_read<T>(
     busy: impl Fn() -> ApiError,
     query: impl AsyncFnOnce(&mut PgConnection) -> ApiResult<T>,
 ) -> ApiResult<T> {
-    let begin = begin_scoped_read(pool, lane, &busy, SNAPSHOT_READ);
+    let begin = begin_scoped_read(pool, lane, &busy, SCOPED_SNAPSHOT);
     run_scoped_read(lane, &busy, begin, query).await
 }
 
@@ -440,10 +459,9 @@ impl LockingRead {
 
     pub(super) async fn begin(self, pool: &db::PgPool) -> ApiResult<ActiveRead> {
         // Read the latest committed data after waiting for another transaction.
-        let transaction = "BEGIN ISOLATION LEVEL READ COMMITTED";
         match self {
-            Self::Scope => begin_authorization_read(pool, self.lane(), transaction).await,
-            _ => begin_scoped_read(pool, self.lane(), || self.busy(), transaction).await,
+            Self::Scope => begin_authorization_read(pool, self.lane(), LOCKING_READ).await,
+            _ => begin_scoped_read(pool, self.lane(), || self.busy(), LOCKING_READ).await,
         }
     }
 
@@ -491,10 +509,7 @@ async fn begin_read(
         lane.rejected.fetch_add(1, Ordering::Relaxed);
         return Err(busy());
     };
-    let mut active = ActiveRead::begin(pool, begin, permits).await?;
-    // Keep the slot occupied until PostgreSQL finishes cleanup after client cancellation.
-    active.set_policy(SCOPED_STATEMENT_MS, false).await?;
-    Ok(active)
+    Ok(ActiveRead::begin(pool, begin, permits).await?)
 }
 
 pub(super) async fn chat_read<T>(
@@ -599,13 +614,10 @@ impl ActiveRead {
 
     async fn set_policy(&mut self, deadline: i32, custom_plan: bool) -> sqlx::Result<()> {
         let transaction = self.transaction.as_mut().expect("read transaction");
-        sqlx::query(
-            "SELECT set_config('statement_timeout',
-                       LEAST($1, COALESCE(NULLIF(setting::int, 0), $1))::text, true),
-                    set_config('plan_cache_mode', CASE WHEN $2 THEN 'force_custom_plan'
-                               ELSE current_setting('plan_cache_mode') END, true)
-             FROM pg_settings WHERE name = 'statement_timeout'",
-        )
+        sqlx::query(concat!(
+            timeout_sql!("$1::int"),
+            ", CASE WHEN $2 THEN set_config('plan_cache_mode', 'force_custom_plan', true) END"
+        ))
         .bind(deadline)
         .bind(custom_plan)
         .execute(&mut **transaction)
@@ -682,6 +694,61 @@ mod tests {
         assert_eq!(capacity.0.history_waiters.available_permits(), MAX_HISTORY_WAITERS);
         drop((admitted, admitted_next));
         assert_eq!(capacity.signals().request_history_active, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
+    async fn read_policy_caps_unlimited_and_long_timeouts_without_raising_shorter_limits() {
+        let pool = db::test_fixtures::create_test_pool().await;
+        for (initial, expected) in [("0", 2500), ("500ms", 500), ("2s", 2000), ("1min", 2500), ("1d", 2500)] {
+            let permits = ReadPermits {
+                _lane: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+                _group: None,
+                _pool: Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+            };
+            let mut read = ActiveRead::begin(&pool, SNAPSHOT_READ, permits).await.unwrap();
+            sqlx::query("SELECT set_config('statement_timeout', $1, true),
+                                set_config('plan_cache_mode', 'force_generic_plan', true)")
+                .bind(initial).execute(&mut **read.transaction()).await.unwrap();
+            for (custom, mode) in [(false, "force_generic_plan"), (true, "force_custom_plan")] {
+                read.set_policy(2500, custom).await.unwrap();
+                let (ms, actual): (i32, String) = sqlx::query_as(
+                    "SELECT setting::int, current_setting('plan_cache_mode')
+                     FROM pg_settings WHERE name = 'statement_timeout'",
+                ).fetch_one(&mut **read.transaction()).await.unwrap();
+                assert_eq!((ms, actual.as_str()), (expected, mode));
+            }
+            read.finish().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the disposable FOUNDATION_TEST_DATABASE_URL fixture"]
+    async fn scoped_begin_caps_the_session_timeout_and_rolls_it_back() {
+        let fixture = db::test_fixtures::create_test_pool().await;
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1)
+            .connect_with(fixture.connect_options().as_ref().clone()).await.unwrap();
+        for (initial, expected) in [("0", 2500), ("500ms", 500), ("1min", 2500)] {
+            sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                .bind(initial).execute(&pool).await.unwrap();
+            for (statement, isolation, read_only) in [
+                (AUTHORITY_READ, "read committed", "on"),
+                (SCOPED_SNAPSHOT, "repeatable read", "on"),
+                (LOCKING_READ, "read committed", "off"),
+            ] {
+                let (mut tx, ()) = transaction_start::begin(&pool, statement, ()).await.unwrap();
+                let (ms, level, mode): (i32, String, String) = sqlx::query_as(
+                    "SELECT setting::int, current_setting('transaction_isolation'),
+                            current_setting('transaction_read_only')
+                     FROM pg_settings WHERE name = 'statement_timeout'",
+                ).fetch_one(&mut *tx).await.unwrap();
+                assert_eq!((ms, level.as_str(), mode.as_str()), (expected, isolation, read_only));
+                tx.rollback().await.unwrap();
+                let restored: String = sqlx::query_scalar("SHOW statement_timeout")
+                    .fetch_one(&pool).await.unwrap();
+                assert_eq!(restored, initial);
+            }
+        }
     }
 
     #[tokio::test]
