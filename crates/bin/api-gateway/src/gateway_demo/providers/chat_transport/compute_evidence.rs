@@ -60,7 +60,7 @@ impl<'a> ComputeTrace<'a> {
             {
                 Ok(Ok(Some(slot))) => slot,
                 _ => {
-                    tracing::warn!("could not record compute dispatch");
+                    tracing::debug!("could not record compute dispatch");
                     return Err(unavailable());
                 }
             };
@@ -94,13 +94,17 @@ impl Attempt<'_> {
                     }
                 }
             }
-            let Ok(result) = serde_json::to_value(ComputeResponse {
+            let result = match serde_json::to_value(ComputeResponse {
                 status: outcome,
                 http_status: response.map(|response| response.status().as_u16()),
                 observed_manifest_sha256,
                 runtime_manifest_mismatch,
-            }) else {
-                return;
+            }) {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::debug!(%error, "could not serialize compute submission outcome");
+                    return;
+                }
             };
             let write = finish_compute_attempt(
                 stored.pool,
@@ -115,7 +119,7 @@ impl Attempt<'_> {
                 Ok(Ok(true))
             ) {
                 // The response still governs acceptance and retry safety when evidence is incomplete.
-                tracing::warn!("could not record compute submission outcome");
+                tracing::debug!("could not record compute submission outcome");
             }
         }
     }
