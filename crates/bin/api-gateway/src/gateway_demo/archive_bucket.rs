@@ -331,10 +331,13 @@ mod tests {
 }
 
 async fn has_error(response: Response, tag: &str) -> bool {
-    read_bounded(response, 4096)
-        .await
-        .ok()
-        .is_some_and(|body| String::from_utf8_lossy(&body).contains(tag))
+    match read_bounded(response, 4096).await {
+        Ok(body) => String::from_utf8_lossy(&body).contains(tag),
+        Err(error) => {
+            tracing::warn!(error, "archive bucket error body could not be read");
+            false
+        }
+    }
 }
 
 fn setting(name: &str) -> anyhow::Result<String> {
