@@ -10,7 +10,11 @@ import { fileQueueState } from '../queue-state.mjs';
 
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const baseHeaders = { 'cache-control': 'no-store' };
-const maxBackoffMs = 60_000;
+export const maxBackoffMs = 60_000;
+const imageEditSourceLimit = 2 * 1024 * 1024;
+const imagePromptByteLimit = 4_000;
+// Allow the source's base64 expansion, six bytes per escaped prompt byte, and the job metadata.
+const maxSubmissionBytes = 2 * Math.ceil(imageEditSourceLimit / 3) * 4 + imagePromptByteLimit * 6 + 8 * 1024;
 
 export function send(response, code, value, headers = {}) {
   response.writeHead(code, { ...baseHeaders, 'content-type': 'application/json', ...headers });
@@ -44,7 +48,7 @@ class ReadBackoff extends Error {
   }
 }
 
-function retryAfterMs(response) {
+export function retryAfterMs(response) {
   const header = response.headers.get('retry-after')?.trim();
   if (!header || header.length > 64) return 0;
   const date = new Date(header);
@@ -127,7 +131,7 @@ export async function queueServer({ state: statePath, token, provider, tenantKey
   }
 
   async function submit(request, response) {
-    const job = await readJson(request);
+    const job = await readJson(request, maxSubmissionBytes);
     const id = job?.request_id;
     if (job?.version !== 1 || typeof id !== 'string' || !identifier.test(id)
         || request.headers['idempotency-key'] !== id) {

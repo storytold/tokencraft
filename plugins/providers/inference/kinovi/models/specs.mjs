@@ -17,6 +17,24 @@ const qualityToKinovi = new Map([
   ['high', 'high'],
 ]);
 
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+const pngIhdr = Buffer.from('IHDR');
+
+// TokenCraft forwards an image edit source as { media_type: 'image/png', data_base64 }.
+// Mirror fal's pngInput checks: canonical base64, PNG signature, IHDR, and the 2 MiB source limit.
+export function pngSource(value) {
+  const encoded = value?.data_base64;
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).some((key) => key !== 'media_type' && key !== 'data_base64')
+      || value.media_type !== 'image/png' || typeof encoded !== 'string'
+      || encoded.length > Math.ceil(maxImageBytes / 3) * 4) return undefined;
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length < 24 || bytes.length > maxImageBytes || bytes.toString('base64') !== encoded
+      || !bytes.subarray(0, pngSignature.length).equals(pngSignature)
+      || !bytes.subarray(12, 16).equals(pngIhdr)) return undefined;
+  return encoded;
+}
+
 function validPrompt(prompt, maxBytes) {
   return typeof prompt === 'string' && prompt.trim().length > 0 && Buffer.byteLength(prompt) <= maxBytes;
 }
@@ -80,6 +98,9 @@ export function imageSpec({
   backgrounds,
   supportsCompression = false,
   supportsSeed = false,
+  maxSeed = maxUint32,
+  kind = 'image',
+  requiresSource = false,
 }) {
   const allowedOutputKeys = new Set(['format']);
   if (supportsQuality) allowedOutputKeys.add('quality');
@@ -95,7 +116,7 @@ export function imageSpec({
   );
 
   return {
-    kind: 'image',
+    kind,
     mediaType: 'image/png',
     maxBytes: maxImageBytes,
     artifactPolicy(mediaType = 'image/png') {
@@ -108,7 +129,12 @@ export function imageSpec({
     },
     build(model, input) {
       if (!validPrompt(input.prompt, maxPromptBytes)) return undefined;
-      if (input.count !== 1 || input.preview || input.first_frame || input.source_image !== undefined || input.assets?.length) return undefined;
+      if (input.count !== 1 || input.preview || input.first_frame || input.assets?.length) return undefined;
+      let sourceImage;
+      if (requiresSource) {
+        sourceImage = pngSource(input.source_image);
+        if (!sourceImage) return undefined;
+      } else if (input.source_image !== undefined) return undefined;
       if (typeof input.aspect_ratio !== 'string' || !aspects.has(input.aspect_ratio)) return undefined;
       const output = validOutputObject(input.output, allowedOutputKeys);
       if (!output) return undefined;
@@ -139,10 +165,10 @@ export function imageSpec({
         inputs.outputCompression = output.output_compression;
       }
       if (output.seed !== undefined) {
-        if (!Number.isInteger(output.seed) || output.seed < 0 || output.seed > maxUint32) return undefined;
+        if (!Number.isInteger(output.seed) || output.seed < 0 || output.seed > maxSeed) return undefined;
         inputs.seed = output.seed;
       }
-      return { model, inputs, autoFix: false };
+      return { model, inputs, autoFix: false, ...(sourceImage && { sourceImage }) };
     },
   };
 }

@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { queueServer, readJson, send } from './queue.mjs';
+import { maxImageBytes } from './models.mjs';
 import { kinovi } from './provider.mjs';
+import { uploadBudgetMs, uploadImage } from './upload.mjs';
 
 const model = 'seedance-20';
 const authorization = 'Bearer test-vendor-key';
@@ -651,4 +653,317 @@ test('pins Seedream PNG to 1K and aborts chunked streams exceeding 2 MiB', { tim
   const response = await fetch(`${pluginOrigin}/v1/jobs/chunked-img-1/artifacts/0`, { headers: { authorization: 'Bearer test-gateway-key' } });
   assert.equal(response.status, 200);
   await assert.rejects(response.arrayBuffer());
+});
+
+function pngFixture(width = 64, height = 64, fill = 0x5a) {
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, 'ascii');
+    data.copy(out, 8);
+    return out; // CRC is not checked by the connector's header validation.
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', Buffer.alloc(256, fill)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const pngSourceImage = (bytes = pngFixture()) => ({ media_type: 'image/png', data_base64: bytes.toString('base64') });
+
+test('validates Seedream 5.5 generation and edit contracts', () => {
+  const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
+  const source = pngSourceImage();
+
+  assert.deepEqual(
+    provider.input({ model: 'seedream-5.5', input: { kind: 'image', prompt: 'a lighthouse', count: 1, aspect_ratio: '21:9' } }),
+    { model: 'seedream-5.5', inputs: { prompt: 'a lighthouse', aspectRatio: '21:9', outputFormat: 'png' }, autoFix: false },
+  );
+  assert.deepEqual(
+    provider.input({
+      model: 'seedream-5.5',
+      input: { kind: 'image', prompt: 'logo', count: 1, aspect_ratio: '3:2', output: { format: 'png', background: 'transparent', seed: 2147483647 } },
+    }),
+    { model: 'seedream-5.5', inputs: { prompt: 'logo', aspectRatio: '3:2', outputFormat: 'png', background: 'transparent', seed: 2147483647 }, autoFix: false },
+  );
+  for (const output of [
+    { format: 'webp' },
+    { format: 'jpeg', background: 'transparent' },
+    { background: 'auto' },
+    { seed: 2147483648 },
+    { seed: -1 },
+    { dimensions: { width: 1024, height: 1024 } },
+    { quality: 'high' },
+  ]) {
+    assert.equal(provider.input({ model: 'seedream-5.5', input: { kind: 'image', prompt: 'x', count: 1, aspect_ratio: '1:1', output } }), undefined, JSON.stringify(output));
+  }
+  assert.equal(provider.input({ model: 'seedream-5.5', input: { kind: 'image', prompt: 'x', count: 1, aspect_ratio: '5:4' } }), undefined);
+  assert.equal(provider.input({ model: 'seedream-5.5', input: { kind: 'image', prompt: 'x', count: 2, aspect_ratio: '1:1' } }), undefined);
+  assert.equal(provider.input({ model: 'seedream-5.5', input: { kind: 'image_edit', prompt: 'x', count: 1, aspect_ratio: '1:1', source_image: source } }), undefined);
+  assert.equal(provider.input({ model: 'seedream-5.5', input: { kind: 'image', prompt: 'x', count: 1, aspect_ratio: '1:1', source_image: source } }), undefined);
+  assert.equal(provider.input({ model: 'seedream-5.0-pro', input: { kind: 'image', prompt: 'x', count: 1, aspect_ratio: '1:1', output: { background: 'opaque' } } }), undefined);
+
+  // The edit keeps the validated source bytes for fingerprinting and uploads them at submit time.
+  assert.deepEqual(
+    provider.input({
+      model: 'seedream-5.5-edit',
+      input: { kind: 'image_edit', prompt: 'make it night', count: 1, aspect_ratio: '16:9', source_image: source, output: { format: 'jpeg', background: 'opaque', seed: 7 } },
+    }),
+    { model: 'seedream-5.5-edit', inputs: { prompt: 'make it night', aspectRatio: '16:9', outputFormat: 'jpeg', background: 'opaque', seed: 7 }, autoFix: false, sourceImage: source.data_base64 },
+  );
+  const edit = (extra) => provider.input({ model: 'seedream-5.5-edit', input: { kind: 'image_edit', prompt: 'edit', count: 1, aspect_ratio: '1:1', source_image: source, ...extra } });
+  assert.equal(edit({ kind: 'image' }), undefined);
+  assert.equal(edit({ source_image: undefined }), undefined);
+  assert.equal(edit({ source_image: { media_type: 'image/jpeg', data_base64: source.data_base64 } }), undefined);
+  assert.equal(edit({ source_image: { media_type: 'image/png', data_base64: Buffer.from('not a png').toString('base64') } }), undefined);
+  assert.equal(edit({ source_image: { media_type: 'image/png', data_base64: source.data_base64.replace(/=+$/, '') + '\n' } }), undefined);
+  assert.equal(edit({ source_image: { ...source, url: 'https://example.com/a.png' } }), undefined);
+  assert.equal(edit({ source_image: pngSourceImage(Buffer.concat([pngFixture(), Buffer.alloc(maxImageBytes, 1)])) }), undefined);
+  assert.equal(edit({ assets: [{ kind: 'mask', media_type: 'image/png', data_base64: source.data_base64 }] }), undefined);
+  assert.equal(edit({ count: 2 }), undefined);
+  assert.equal(edit({ output: { format: 'jpeg', background: 'transparent' } }), undefined);
+  assert.ok(edit({}));
+  assert.equal(
+    provider.input({ model: 'seedream-5.5', input: { kind: 'image', prompt: 'a'.repeat(5_001), count: 1, aspect_ratio: '1:1' } }),
+    undefined,
+  );
+});
+
+async function editFixture(t, { ticketStatus = () => 200, putStatus = () => 200, ticketOverrides = {} } = {}) {
+  const state = await mkdtemp(join(tmpdir(), 'tokencraft-kinovi-edit-'));
+  const calls = { tickets: [], puts: [], tasks: [] };
+  let vendorOrigin;
+  const source = pngFixture(32, 48, 0x33);
+  const vendor = createServer(async (request, response) => {
+    if (request.method === 'POST' && request.url === '/api/v1/uploads') {
+      const body = await readJson(request);
+      calls.tickets.push({ authorization: request.headers.authorization, body });
+      const status = ticketStatus(calls.tickets.length);
+      if (status !== 200) return send(response, status, { message: 'fixture ticket failure' });
+      return send(response, 200, {
+        uploadUrl: `${vendorOrigin}/storage/put/${calls.tickets.length}?X-Amz-Signature=fixture`,
+        url: `${vendorOrigin}/temp-uploads/source-${calls.tickets.length}.png`,
+        path: `temp-uploads/source-${calls.tickets.length}.png`,
+        method: 'PUT',
+        contentType: 'image/png',
+        expiresIn: 900,
+        ...ticketOverrides,
+      });
+    }
+    if (request.method === 'PUT' && request.url.startsWith('/storage/put/')) {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      calls.puts.push({ authorization: request.headers.authorization, contentType: request.headers['content-type'], bytes: Buffer.concat(chunks) });
+      const status = putStatus(calls.puts.length);
+      response.writeHead(status);
+      return response.end();
+    }
+    if (request.method === 'POST' && request.url === submitPath) {
+      calls.tasks.push({ authorization: request.headers.authorization, body: await readJson(request) });
+      return send(response, 200, { taskId: 'edit-task' });
+    }
+    if (request.url === '/api/v1/jobs/recordInfo?taskId=edit-task') {
+      return send(response, 200, { taskId: 'edit-task', model: 'seedream-5.5-edit', status: 'success', output: [{ url: `${vendorOrigin}/result.png` }] });
+    }
+    if (request.url === '/result.png') {
+      response.writeHead(200, { 'content-type': 'image/png' });
+      return response.end(pngFixture(64, 64, 0x77));
+    }
+    return send(response, 404, { error: 'not found' });
+  });
+  vendorOrigin = await listen(vendor);
+  const plugin = await queueServer({
+    state,
+    token: 'test-gateway-key',
+    provider: kinovi({ origin: `${vendorOrigin}/`, key: 'test-vendor-key', artifactOrigins: [vendorOrigin] }),
+  });
+  const pluginOrigin = await listen(plugin);
+  t.after(async () => {
+    await Promise.all([close(plugin), close(vendor)]);
+    await rm(state, { recursive: true });
+  });
+  const headers = { authorization: 'Bearer test-gateway-key', 'content-type': 'application/json' };
+  const submit = (id, input) => fetch(`${pluginOrigin}/v1/jobs`, {
+    method: 'POST',
+    headers: { ...headers, 'idempotency-key': id },
+    body: JSON.stringify({ version: 1, request_id: id, model: 'seedream-5.5-edit', input }),
+  }).then(async (response) => ({ status: response.status, body: await response.json() }));
+  const get = (path) => fetch(`${pluginOrigin}${path}`, { headers });
+  return { state, calls, source, submit, get, vendorOrigin };
+}
+
+const editInput = (source, extra = {}) => ({
+  kind: 'image_edit', prompt: 'make it night', count: 1, aspect_ratio: '16:9',
+  source_image: pngSourceImage(source), output: { format: 'png' }, ...extra,
+});
+
+test('uploads a Seedream 5.5 edit source to Kinovi and runs the edit end to end', { timeout: 5000 }, async (t) => {
+  const f = await editFixture(t);
+  const accepted = await f.submit('edit-1', editInput(f.source));
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(accepted.body.outcome, { status: 'accepted', handle: 'edit-1' });
+
+  assert.equal(f.calls.tickets.length, 1);
+  assert.equal(f.calls.tickets[0].authorization, authorization);
+  assert.deepEqual(f.calls.tickets[0].body, { fileName: 'source.png', contentType: 'image/png' });
+  assert.equal(f.calls.puts.length, 1);
+  assert.equal(f.calls.puts[0].authorization, undefined);
+  assert.equal(f.calls.puts[0].contentType, 'image/png');
+  assert.ok(f.calls.puts[0].bytes.equals(f.source));
+  assert.equal(f.calls.tasks.length, 1);
+  assert.deepEqual(f.calls.tasks[0].body, {
+    model: 'seedream-5.5-edit',
+    inputs: {
+      prompt: 'make it night', aspectRatio: '16:9', outputFormat: 'png',
+      uploadedUrls: [`${f.vendorOrigin}/temp-uploads/source-1.png`],
+    },
+    autoFix: false,
+  });
+  assert.equal(f.calls.tasks[0].body.sourceImage, undefined);
+
+  // Durable receipts keep the fingerprint only, never the source bytes or the upload URL.
+  const receipts = await Promise.all((await readdir(f.state)).filter((name) => name.endsWith('.json'))
+    .map((name) => fs.readFile(join(f.state, name), 'utf8')));
+  assert.ok(receipts.length >= 1);
+  for (const receipt of receipts) {
+    assert.ok(!receipt.includes(f.source.toString('base64')));
+    assert.ok(!receipt.includes('temp-uploads'));
+  }
+
+  // Replaying the same request returns the saved outcome without uploading or creating again.
+  const replay = await f.submit('edit-1', editInput(f.source));
+  assert.deepEqual(replay.body.outcome, { status: 'accepted', handle: 'edit-1' });
+  // The same request ID with different source bytes is a different job and is not accepted.
+  const conflict = await f.submit('edit-1', editInput(pngFixture(32, 48, 0x44)));
+  assert.deepEqual(conflict.body.outcome, { status: 'uncertain' });
+  assert.equal(f.calls.tickets.length, 1);
+  assert.equal(f.calls.tasks.length, 1);
+
+  const status = await f.get('/v1/jobs/edit-1');
+  assert.equal((await status.json()).status, 'succeeded');
+  const artifact = await f.get('/v1/jobs/edit-1/artifacts/0');
+  assert.equal(artifact.status, 200);
+  assert.equal(artifact.headers.get('content-type'), 'image/png');
+  assert.ok(Buffer.from(await artifact.arrayBuffer()).equals(pngFixture(64, 64, 0x77)));
+});
+
+test('reports upload failures without creating a task and lets the same edit retry', { timeout: 5000 }, async (t) => {
+  let ticketCalls = 0;
+  const ticket = await editFixture(t, { ticketStatus: () => (++ticketCalls === 1 ? 503 : 200) });
+  const first = await ticket.submit('edit-ticket', editInput(ticket.source));
+  assert.equal(first.body.outcome?.status, 'unavailable');
+  assert.equal(ticket.calls.puts.length, 0);
+  assert.equal(ticket.calls.tasks.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 2100));
+  const retried = await ticket.submit('edit-ticket', editInput(ticket.source));
+  assert.deepEqual(retried.body.outcome, { status: 'accepted', handle: 'edit-ticket' });
+  assert.equal(ticket.calls.tasks.length, 1);
+
+  let putCalls = 0;
+  const put = await editFixture(t, { putStatus: () => (++putCalls === 1 ? 500 : 200) });
+  const failedPut = await put.submit('edit-put', editInput(put.source));
+  assert.equal(failedPut.body.outcome?.status, 'unavailable');
+  assert.equal(put.calls.tasks.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 2100));
+  const putRetry = await put.submit('edit-put', editInput(put.source));
+  assert.deepEqual(putRetry.body.outcome, { status: 'accepted', handle: 'edit-put' });
+  assert.equal(put.calls.tasks.length, 1);
+
+  const denied = await editFixture(t, { ticketStatus: () => 401 });
+  const rejected = await denied.submit('edit-denied', editInput(denied.source));
+  assert.deepEqual(rejected.body.outcome, { status: 'rejected' });
+  assert.equal(denied.calls.tasks.length, 0);
+
+  const insecure = await editFixture(t, { ticketOverrides: { uploadUrl: 'http://storage.example/put' } });
+  const badTicket = await insecure.submit('edit-insecure', editInput(insecure.source));
+  assert.equal(badTicket.body.outcome?.status, 'unavailable');
+  assert.equal(insecure.calls.puts.length, 0);
+  assert.equal(insecure.calls.tasks.length, 0);
+});
+
+test('rejects invalid or oversized edit sources before contacting Kinovi', { timeout: 5000 }, async (t) => {
+  const f = await editFixture(t);
+  const cases = [
+    ['missing-source', editInput(f.source, { source_image: undefined })],
+    ['jpeg-source', editInput(f.source, { source_image: { media_type: 'image/jpeg', data_base64: f.source.toString('base64') } })],
+    ['not-png', editInput(f.source, { source_image: pngSourceImage(Buffer.alloc(64, 7)) })],
+    ['oversized', editInput(Buffer.concat([pngFixture(), Buffer.alloc(maxImageBytes, 1)]))],
+    ['with-mask', editInput(f.source, { assets: [{ kind: 'mask', media_type: 'image/png', data_base64: f.source.toString('base64') }] })],
+  ];
+  for (const [id, input] of cases) {
+    const reply = await f.submit(id, input);
+    assert.equal(reply.status, 200, id);
+    assert.deepEqual(reply.body.outcome, { status: 'rejected' }, id);
+  }
+  assert.equal(f.calls.tickets.length, 0);
+  assert.equal(f.calls.puts.length, 0);
+  assert.equal(f.calls.tasks.length, 0);
+  assert.deepEqual((await readdir(f.state)).filter((name) => name.endsWith('.json')), []);
+});
+
+test('presigned upload enforces one shared deadline across ticket and PUT within the gateway budget', async () => {
+  assert.ok(uploadBudgetMs < 4_000);
+  let putTimer;
+  let ticketCalls = 0;
+  let putCalls = 0;
+  const upstream = createServer((request, response) => {
+    const address = upstream.address();
+    if (request.method === 'POST' && request.url === '/api/v1/uploads') {
+      ticketCalls += 1;
+      request.resume();
+      setTimeout(() => {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({
+          uploadUrl: `http://127.0.0.1:${address.port}/r2/slow.png`,
+          url: `http://127.0.0.1:${address.port}/cdn/slow.png`,
+          method: 'PUT',
+          contentType: 'image/png',
+        }));
+      }, 120);
+      return;
+    }
+    if (request.method === 'PUT' && request.url === '/r2/slow.png') {
+      putCalls += 1;
+      request.resume();
+      putTimer = setTimeout(() => {
+        if (!response.writableEnded) {
+          response.writeHead(503);
+          response.end();
+        }
+      }, 250);
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await listen(upstream);
+  try {
+    const origin = `http://127.0.0.1:${upstream.address().port}`;
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const started = Date.now();
+    const result = await uploadImage({
+      origin,
+      authorization: 'Bearer kinovi-test-key',
+      bytes: pngBytes,
+      timeoutMs: 220,
+    });
+    const elapsed = Date.now() - started;
+    assert.deepEqual(result, { outcome: { status: 'unavailable', retry_after_ms: 2_000 } });
+    assert.equal(ticketCalls, 1);
+    assert.equal(putCalls, 1);
+    assert.ok(elapsed >= 180 && elapsed < 340, `expected shared deadline abort near 220ms, took ${elapsed}ms`);
+  } finally {
+    clearTimeout(putTimer);
+    await close(upstream);
+  }
 });
