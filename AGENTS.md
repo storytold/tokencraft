@@ -30,10 +30,10 @@ These instructions apply across the repository. Read the closest `AGENTS.md` for
 
 ## Build the UI from the design system
 
-Follow the [design system](frontend/design-system.md) for any change under `frontend/`.
+Follow the [design system](frontend/design-system.md) for any change under `frontend/`. Files listed in `craft-ecosystem.lock.json` are generated. For a shared change, flag the affected files in the pull request so maintainers can update the source. The checked-in outputs work without private dependencies.
 
 - Build interactive controls from the Base UI kit in `frontend/src/components/ui.tsx`: `Button`, `ToggleChips`, `Input`, `Textarea`, `Checkbox`, `Select`, `Slider`, `Menu`, `Popover`, and `Modal`. A link that looks like a button takes its classes from `buttonClass`. If the kit lacks a control, add it to the kit.
-- Style with Tailwind classes that use the theme's tokens in `frontend/src/index.css`: colours (`bg-surface`, `text-muted`, `border-border`), the page rhythm (`pt-page`, `gap-list`, `p-card`), control sizes, `shadow-pop`, and `hud`. Combine classes with `cn()` from `frontend/src/lib/cn.ts`.
+- Style with Tailwind classes that use the theme's tokens from `frontend/src/index.css` and its generated `craft-ui.css` import. Use the standard colours (`bg-surface`, `text-muted`, `border-border`), the page rhythm (`pt-page`, `gap-list`, `p-card`), control sizes, `shadow-pop`, and `hud`. Combine classes with `cn()` from `frontend/src/lib/cn.ts`.
 - Keep corners square and motion quiet: `transition-colors` for hover and press, and `motion-safe:` for anything that loops or enters.
 - Give every control its hover, keyboard focus, pressed, disabled, and invalid states. Icon-only controls need an `aria-label`.
 - Make every view work by keyboard and touch, in light and dark themes, from 320px wide. Shape a loading placeholder like the content that replaces it.

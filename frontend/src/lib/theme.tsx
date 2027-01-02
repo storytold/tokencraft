@@ -1,6 +1,6 @@
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react";
 import { useAuth } from "./auth";
-import { paint, validMode, type Choice, type CraftAppearance } from "./craft-appearance.mjs";
+import { paint, preferredMode, readDeviceMode, resolveMode, saveDeviceMode, type Choice, type CraftAppearance } from "./craft-appearance.mjs";
 
 type Mode = "light" | "dark";
 type Artwork = CraftAppearance["artwork_style"];
@@ -9,9 +9,6 @@ type Theme = { mode: Mode; override: Choice | null; artwork?: Artwork; setArt?: 
 const ThemeCtx = createContext<Theme>({ mode: "light", override: null, toggle() {}, set() {} });
 const key = "tokencraft:device-mode";
 const media = window.matchMedia("(prefers-color-scheme: dark)");
-function read(name: string) {
-  try { return validMode(localStorage.getItem(name)); } catch { return null; }
-}
 
 export function ThemeProvider({ surface, defaultMode, children }: {
   surface: string; defaultMode?: Mode; children: ReactNode;
@@ -28,14 +25,14 @@ export function ThemeProvider({ surface, defaultMode, children }: {
     setGuestArt(value);
     try { localStorage.setItem("tokencraft:guest-artwork", value); } catch { /* Page only. */ }
   }
-  const [override, change] = useState(() => read(key));
+  const [override, change] = useState(() => readDeviceMode(key));
   const [dark, setDark] = useState(media.matches);
   // Older versions saved even implicit defaults, so only use these as a fallback.
-  const choice = override ?? validMode(appearance?.mode) ?? (user ? "dark" : read("theme:" + surface) ?? defaultMode ?? "system");
-  const mode = choice === "system" ? dark ? "dark" : "light" : choice;
+  const fallback = user ? "dark" : readDeviceMode("theme:" + surface) ?? defaultMode ?? "system";
+  const mode = resolveMode(preferredMode(override, appearance?.mode, fallback), !dark);
   useLayoutEffect(() => {
     const update = () => setDark(media.matches);
-    const sync = () => change(read(key));
+    const sync = () => change(readDeviceMode(key));
     media.addEventListener("change", update);
     window.addEventListener("storage", sync);
     return () => {
@@ -51,10 +48,7 @@ export function ThemeProvider({ surface, defaultMode, children }: {
   }, [appearance, workspace, mode]);
   function set(value: Choice | null) {
     change(value);
-    try {
-      if (value) localStorage.setItem(key, value);
-      else localStorage.removeItem(key);
-    } catch { /* Page only. */ }
+    saveDeviceMode(key, value);
   }
   const toggle = () => set(mode === "dark" ? "light" : "dark");
   return <ThemeCtx.Provider value={{ mode, override, account: appearance?.mode, set, toggle,

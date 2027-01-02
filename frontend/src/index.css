@@ -2,11 +2,10 @@
 @import "@fontsource-variable/figtree";
 @import "@fontsource-variable/jetbrains-mono";
 
+@import "./craft-ui.css";
+
 /* Each surface (marketing, console) picks light or dark on its own wrapper; html carries it too for popups in portals. */
 @custom-variant dark (&:is(.dark *, .dark));
-/* Touch screens: the pointer is a finger, so controls grow to 40px. */
-@custom-variant touch (@media (pointer: coarse));
-
 /*
  * Design tokens. Corners are square, type is Figtree with JetBrains Mono for labels and code, and every page uses
  * one spacing scale. Colours are HSL triples (see :root) so plain CSS can also write color-mix(in srgb, var(--interface-brand) 20%, transparent).
@@ -39,26 +38,12 @@
   --font-display: var(--body);
   --font-mono: var(--mono);
 
-  --spacing-gutter: var(--gutter);
-  --spacing-page: var(--space-page);
-  --spacing-title: var(--space-title);
-  --spacing-section: var(--space-section);
-  --spacing-heading: var(--space-heading);
-  --spacing-list: var(--space-grid);
-  --spacing-card: var(--space-card);
-  --spacing-panel: var(--space-panel);
-  --spacing-control: 2rem;
-  --spacing-control-sm: 1.75rem;
-  --spacing-control-lg: 2.75rem;
-  --spacing-control-touch: 2.5rem;
+  --spacing-control-lg: var(--craft-ui-control-lg);
 
   --shadow-glow: 0 0 0 1px color-mix(in srgb, var(--interface-brand) 25%, transparent), 0 12px 28px -16px rgb(0 0 0 / 0.35);
   --shadow-pop: var(--pop);
 
   --ease-standard: var(--ease);
-  --default-transition-duration: 120ms;
-  --default-transition-timing-function: var(--ease);
-
   --animate-fade-up: fade-up 0.5s var(--ease) both;
   --animate-shimmer: shimmer 1.6s linear infinite;
   --animate-spin: spin 0.8s linear infinite;
@@ -70,27 +55,6 @@
 @keyframes shimmer {
   50% { opacity: 0.55; }
 }
-
-/* The micro-label voice: mono, uppercase, letter-spaced. Buttons, badges, tabs and eyebrows. */
-@utility hud {
-  font: 500 0.6875rem/1rem var(--mono);
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-}
-/* A page's column: up to 1280px, inside the gutter. */
-@utility container-page {
-  width: min(100% - var(--gutter) * 2, 1280px);
-  margin-inline: auto;
-}
-/* A focused field: brand border and a soft ring instead of the outline. Use as focus-visible:field-focus. */
-@utility field-focus {
-  border-color: var(--craft-link, hsl(var(--brand)));
-  outline: 0;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--interface-brand) 18%, transparent);
-}
-@utility duration-fast { --tw-duration: 100ms; transition-duration: 100ms; }
-@utility duration-base { --tw-duration: 150ms; transition-duration: 150ms; }
-@utility duration-slow { --tw-duration: 180ms; transition-duration: 180ms; }
 
 /* Declared on both so each resolves against its own theme. */
 :root,
@@ -171,24 +135,6 @@
   --code-variable: 26 92% 70%;
 }
 
-:root {
-  --body: "Figtree Variable", "Segoe UI", system-ui, sans-serif;
-  --mono: "JetBrains Mono Variable", "Cascadia Mono", Consolas, monospace;
-  --ease: cubic-bezier(0.2, 0, 0, 1);
-  /* Page gutter: 16px on phones, 24px from 640px, 32px from 1024px. */
-  --gutter: 1rem;
-  /* One spacing scale for every page. */
-  --space-page: clamp(2rem, 4vw, 3.5rem); /* above a page's title */
-  --space-title: clamp(1.5rem, 3vw, 2.25rem); /* from a page's title block to its content */
-  --space-section: clamp(3rem, 5vw, 4.5rem); /* between sections */
-  --space-heading: 1.25rem; /* from a section heading to its content */
-  --space-grid: clamp(0.875rem, 1.2vw, 1.125rem); /* between cards, tiles and rows */
-  --space-card: clamp(1rem, 1.6vw, 1.25rem); /* inside a card */
-  --space-panel: clamp(1.25rem, 3.5vw, 2.75rem); /* inside a hero panel */
-}
-@media (min-width: 640px) { :root { --gutter: 1.5rem; } }
-@media (min-width: 1024px) { :root { --gutter: 2rem; } }
-
 @layer base {
   *, ::after, ::before, ::backdrop, ::file-selector-button { border-color: var(--craft-line, hsl(var(--border))); }
   html { background: var(--craft-canvas, hsl(var(--bg))); scroll-behavior: smooth; scrollbar-color: var(--craft-edge, hsl(var(--line-strong))) transparent; }
@@ -205,11 +151,6 @@
   h1, h2 { letter-spacing: -0.03em; }
   p { text-wrap: pretty; }
   ::selection { background: color-mix(in srgb, var(--interface-brand) 30%, transparent); }
-  :focus-visible { outline: 2px solid var(--craft-link, hsl(var(--brand))); outline-offset: 2px; }
-  /* iOS zooms the page when a focused field's text is under 16px. */
-  @media (pointer: coarse) {
-    input, select, textarea { font-size: 16px; }
-  }
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
     *, ::after, ::before { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }

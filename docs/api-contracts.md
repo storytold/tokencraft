@@ -18,7 +18,7 @@ Connector bindings, adapter names, upstream model paths, import provenance, assu
 
 ## Entity IDs
 
-TokenCraft issues [Craft IDs](https://github.com/storytold/craft-conventions/blob/main/craft_id.md) for entity keys and API resource IDs. New IDs such as `user_01jgfjjz3vfvjc7v0b9vhvkzbp` use the ULID binary layout with 48 bits of Unix milliseconds and 80 cryptographically random bits encoded in lowercase Crockford Base32.
+TokenCraft issues [Craft IDs](https://github.com/storytold/craft-contrib/blob/2f517150b1fac751163c0834873a75efd80e1b5d/conventions/craft_id.md) for entity keys and API resource IDs. New IDs such as `user_01jgfjjz3vfvjc7v0b9vhvkzbp` use the ULID binary layout with 48 bits of Unix milliseconds and 80 cryptographically random bits encoded in lowercase Crockford Base32.
 
 Store each ID as a variable-length, case-sensitive string and pass it back verbatim. Use documented timestamps for chronology and the supplied cursors for pagination. Previously issued IDs retain their original text and resolve through the same API routes. Shared identity provider subjects, storage object locators, and credential tokens have their own formats.
 
