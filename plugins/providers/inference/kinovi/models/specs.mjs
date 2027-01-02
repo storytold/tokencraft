@@ -18,6 +18,7 @@ const qualityToKinovi = new Map([
 ]);
 
 const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+const pngIhdr = Buffer.from('IHDR');
 
 // TokenCraft forwards an image edit source as { media_type: 'image/png', data_base64 }.
 // Mirror fal's pngInput checks: canonical base64, PNG signature, IHDR, and the 2 MiB source limit.
@@ -30,7 +31,7 @@ export function pngSource(value) {
   const bytes = Buffer.from(encoded, 'base64');
   if (bytes.length < 24 || bytes.length > maxImageBytes || bytes.toString('base64') !== encoded
       || !bytes.subarray(0, pngSignature.length).equals(pngSignature)
-      || bytes.toString('ascii', 12, 16) !== 'IHDR') return undefined;
+      || !bytes.subarray(12, 16).equals(pngIhdr)) return undefined;
   return encoded;
 }
 

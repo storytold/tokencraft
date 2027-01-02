@@ -13,8 +13,15 @@ class UploadFailure extends Error {
   }
 }
 
-function transient(retryAfterMs = 2_000) {
-  return new UploadFailure({ status: 'unavailable', retry_after_ms: retryAfterMs });
+function transient(delayMs = 2_000) {
+  return new UploadFailure({ status: 'unavailable', retry_after_ms: delayMs });
+}
+
+function throttled(response) {
+  const delay = retryAfterMs(response) || 2_000;
+  return new UploadFailure(delay <= maxBackoffMs
+    ? { status: 'unavailable', retry_after_ms: delay }
+    : { status: 'unavailable', cooldown_ms: maxBackoffMs });
 }
 
 // Kinovi hands out HTTPS storage URLs. Plain HTTP is accepted only for a loopback
@@ -43,12 +50,7 @@ async function requestTicket(origin, authorization, contentType, fileName, signa
   });
   if (!response.ok) {
     cancelUnusedBody(response);
-    if (response.status === 429) {
-      const delay = retryAfterMs(response) || 2_000;
-      throw new UploadFailure(delay <= maxBackoffMs
-        ? { status: 'unavailable', retry_after_ms: delay }
-        : { status: 'unavailable', cooldown_ms: maxBackoffMs });
-    }
+    if (response.status === 429) throw throttled(response);
     if ([400, 401, 402, 403, 413, 422].includes(response.status)) throw new UploadFailure({ status: 'rejected' });
     throw transient();
   }
@@ -71,7 +73,10 @@ async function putBytes(ticket, bytes, signal) {
     signal,
   });
   cancelUnusedBody(response);
-  if (!response.ok) throw transient();
+  if (!response.ok) {
+    if (response.status === 429) throw throttled(response);
+    throw transient();
+  }
 }
 
 // Uploads one validated image through Kinovi's presigned upload flow and returns

@@ -906,9 +906,12 @@ test('rejects invalid or oversized edit sources before contacting Kinovi', { tim
 test('presigned upload enforces one shared deadline across ticket and PUT within the gateway budget', async () => {
   assert.ok(uploadBudgetMs < 4_000);
   let putTimer;
+  let ticketCalls = 0;
+  let putCalls = 0;
   const upstream = createServer((request, response) => {
     const address = upstream.address();
     if (request.method === 'POST' && request.url === '/api/v1/uploads') {
+      ticketCalls += 1;
       request.resume();
       setTimeout(() => {
         response.writeHead(200, { 'content-type': 'application/json' });
@@ -922,6 +925,7 @@ test('presigned upload enforces one shared deadline across ticket and PUT within
       return;
     }
     if (request.method === 'PUT' && request.url === '/r2/slow.png') {
+      putCalls += 1;
       request.resume();
       putTimer = setTimeout(() => {
         if (!response.writableEnded) {
@@ -950,7 +954,9 @@ test('presigned upload enforces one shared deadline across ticket and PUT within
     });
     const elapsed = Date.now() - started;
     assert.deepEqual(result, { outcome: { status: 'unavailable', retry_after_ms: 2_000 } });
-    assert.ok(elapsed < 340, `expected shared deadline abort before 340ms, took ${elapsed}ms`);
+    assert.equal(ticketCalls, 1);
+    assert.equal(putCalls, 1);
+    assert.ok(elapsed >= 180 && elapsed < 340, `expected shared deadline abort near 220ms, took ${elapsed}ms`);
   } finally {
     clearTimeout(putTimer);
     await close(upstream);
