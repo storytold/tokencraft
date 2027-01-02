@@ -1,7 +1,8 @@
 import { cancelUnusedBody, maxBackoffMs, readJson, retryAfterMs } from './queue.mjs';
 
-const ticketTimeoutMs = 2_000;
-const putTimeoutMs = 3_000;
+// Keep the entire presign + PUT flow well inside the gateway's 4s submit deadline
+// so a late upload failure still returns a definite retryable outcome.
+export const uploadBudgetMs = 2_500;
 const maxUrlLength = 4_096;
 const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
@@ -32,13 +33,13 @@ function checkedUrl(value, origin) {
   return undefined;
 }
 
-async function requestTicket(origin, authorization, contentType, fileName) {
+async function requestTicket(origin, authorization, contentType, fileName, signal) {
   const response = await fetch(new URL('/api/v1/uploads', origin), {
     method: 'POST',
     headers: { authorization, 'content-type': 'application/json' },
     body: JSON.stringify({ fileName, contentType }),
     redirect: 'error',
-    signal: AbortSignal.timeout(ticketTimeoutMs),
+    signal,
   });
   if (!response.ok) {
     cancelUnusedBody(response);
@@ -61,13 +62,13 @@ async function requestTicket(origin, authorization, contentType, fileName) {
   return { uploadUrl, url, contentType: ticket.contentType };
 }
 
-async function putBytes(ticket, bytes) {
+async function putBytes(ticket, bytes, signal) {
   const response = await fetch(ticket.uploadUrl, {
     method: 'PUT',
     headers: { 'content-type': ticket.contentType },
     body: bytes,
     redirect: 'error',
-    signal: AbortSignal.timeout(putTimeoutMs),
+    signal,
   });
   cancelUnusedBody(response);
   if (!response.ok) throw transient();
@@ -76,11 +77,19 @@ async function putBytes(ticket, bytes) {
 // Uploads one validated image through Kinovi's presigned upload flow and returns
 // the public URL for inputs.uploadedUrls. Nothing is created at Kinovi's task API,
 // so every failure is reported as a definite rejection or a retryable outage.
-export async function uploadImage({ origin, authorization, bytes, contentType = 'image/png', fileName = 'source.png' }) {
+export async function uploadImage({
+  origin,
+  authorization,
+  bytes,
+  contentType = 'image/png',
+  fileName = 'source.png',
+  timeoutMs = uploadBudgetMs,
+}) {
   const base = new URL(origin);
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
-    const ticket = await requestTicket(base, authorization, contentType, fileName);
-    await putBytes(ticket, bytes);
+    const ticket = await requestTicket(base, authorization, contentType, fileName, signal);
+    await putBytes(ticket, bytes, signal);
     return { url: ticket.url };
   } catch (error) {
     return { outcome: error instanceof UploadFailure ? error.outcome : { status: 'unavailable', retry_after_ms: 2_000 } };

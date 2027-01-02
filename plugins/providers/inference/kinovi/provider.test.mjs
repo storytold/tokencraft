@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { queueServer, readJson, send } from './queue.mjs';
 import { maxImageBytes } from './models.mjs';
 import { kinovi } from './provider.mjs';
+import { uploadBudgetMs, uploadImage } from './upload.mjs';
 
 const model = 'seedance-20';
 const authorization = 'Bearer test-vendor-key';
@@ -900,4 +901,58 @@ test('rejects invalid or oversized edit sources before contacting Kinovi', { tim
   assert.equal(f.calls.puts.length, 0);
   assert.equal(f.calls.tasks.length, 0);
   assert.deepEqual((await readdir(f.state)).filter((name) => name.endsWith('.json')), []);
+});
+
+test('presigned upload enforces one shared deadline across ticket and PUT within the gateway budget', async () => {
+  assert.ok(uploadBudgetMs < 4_000);
+  let putTimer;
+  const upstream = createServer((request, response) => {
+    const address = upstream.address();
+    if (request.method === 'POST' && request.url === '/api/v1/uploads') {
+      request.resume();
+      setTimeout(() => {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({
+          uploadUrl: `http://127.0.0.1:${address.port}/r2/slow.png`,
+          url: `http://127.0.0.1:${address.port}/cdn/slow.png`,
+          method: 'PUT',
+          contentType: 'image/png',
+        }));
+      }, 120);
+      return;
+    }
+    if (request.method === 'PUT' && request.url === '/r2/slow.png') {
+      request.resume();
+      putTimer = setTimeout(() => {
+        if (!response.writableEnded) {
+          response.writeHead(503);
+          response.end();
+        }
+      }, 250);
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await listen(upstream);
+  try {
+    const origin = `http://127.0.0.1:${upstream.address().port}`;
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const started = Date.now();
+    const result = await uploadImage({
+      origin,
+      authorization: 'Bearer kinovi-test-key',
+      bytes: pngBytes,
+      timeoutMs: 220,
+    });
+    const elapsed = Date.now() - started;
+    assert.deepEqual(result, { outcome: { status: 'unavailable', retry_after_ms: 2_000 } });
+    assert.ok(elapsed < 340, `expected shared deadline abort before 340ms, took ${elapsed}ms`);
+  } finally {
+    clearTimeout(putTimer);
+    await close(upstream);
+  }
 });
