@@ -12,6 +12,7 @@ export interface VideoGenerationInput {
   resolution: string;
   operation?: "text_to_video" | "image_to_video";
   max_relative_error_bps?: number;
+  max_dimension_error_bps?: number;
   input_references?: (AssetReference & {
     kind: "first_frame" | "last_frame" | "reference_image" | "reference_audio" | "reference_video";
   })[];

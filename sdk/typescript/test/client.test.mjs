@@ -142,7 +142,7 @@ test("router activity carries the exact UTC range and scoped client selector", a
 
 test("dedicated video preview, receipt and download preserve project scope and verify the MP4", async () => {
   const input = { model: "studio-video", prompt: "Synthetic vase", duration_seconds: 5,
-    aspect_ratio: "16:9", resolution: "720p", client_ref: "studio", seed: 0 };
+    aspect_ratio: "16:9", resolution: "720p", client_ref: "studio", seed: 0, max_dimension_error_bps: 0 };
   const receipt = { ...admissionReceipt(), video_url: `/v1/videos/${requestId}?client_ref=studio` };
   const bytes = new TextEncoder().encode("synthetic");
   const checksum = createHash("sha256").update(bytes).digest("hex");

@@ -310,6 +310,7 @@ async fn observe_and_rank<'e>(
                 "upstream_model": offer.upstream_model,
                 "applied_aspect_ratio": candidate.applied_aspect_ratio,
                 "output_size": candidate.output_size,
+                "dimension_tolerance_bps": candidate.dimension_tolerance_bps,
                 "applied_output": (!candidate.applied_output.is_empty()).then_some(&candidate.applied_output),
                 "estimated_usd_nanos": candidate.estimated_usd_nanos,
             }))
@@ -572,6 +573,7 @@ fn ready_for_cost_ranking(candidates: &[Candidate]) -> bool {
     candidates.iter().all(|candidate| {
         candidate.applied_aspect_ratio == first.applied_aspect_ratio
             && candidate.output_size == first.output_size
+            && candidate.dimension_tolerance_bps == first.dimension_tolerance_bps
             && candidate.applied_output == first.applied_output
             && candidate
                 .performance

@@ -71,6 +71,9 @@ pub(crate) struct MediaRequest {
     aspect_ratio: Option<String>,
     /// Image or video routing tolerance in basis points. Omit to use project policy.
     max_relative_error_bps: Option<u16>,
+    /// Delivered video dimension tolerance in basis points. Zero requires exact pixels.
+    #[schema(maximum = 500)]
+    max_dimension_error_bps: Option<u16>,
     resolution: Option<String>,
     duration_seconds: Option<u16>,
     output_format: Option<String>,
@@ -89,6 +92,9 @@ impl MediaRequest {
         let missing = |field| ApiError::BadRequest(format!("{field} is required for this task"));
         let incompatible =
             || ApiError::BadRequest("unsupported settings for this media task".into());
+        if path != "/v1/video" && self.max_dimension_error_bps.is_some() {
+            return Err(incompatible());
+        }
         Ok(match (path, self.task) {
             ("/v1/image", Task::TextToImage | Task::ImageEdit) => {
                 if self.duration_seconds.is_some()
@@ -108,6 +114,7 @@ impl MediaRequest {
                     return Err(incompatible());
                 }
                 Workload::Video {
+                    max_dimension_error_bps: self.max_dimension_error_bps,
                     duration_seconds: self
                         .duration_seconds
                         .ok_or_else(|| missing("duration_seconds"))?,

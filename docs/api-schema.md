@@ -234,6 +234,14 @@ Send `POST /v1/videos` with a model, prompt up to 2,048 UTF-8 bytes, duration in
 
 Set `dry_run` to obtain a signed quote before admission. To apply that quote, remove `dry_run`, include its ID as `quote_id`, and send an `Idempotency-Key`. You can also quote and admit in one request by omitting `quote_id`. Admission returns `202`. Retrying the same request with the same key returns the original receipt with `200`.
 
+#### Video output tolerance
+
+For connector MP4s the quote candidate reports the expected `output_size` and effective `dimension_tolerance_bps`. Set `max_dimension_error_bps` on `POST /v1/videos`, `POST /v1/video` or a native video workload. The default is 350 basis points (3.5%). Values from 0 through 500 are valid. Zero requires exact pixels. An explicit or inherited output dimension also requires an exact match.
+
+Organization and project routing policies support `video_max_dimension_error_bps` under `defaults` and `limits`. A request overrides the project default, which overrides the organization default. Both limits can tighten the result. `max_relative_error_bps` independently controls which aspect ratios can be selected during routing.
+
+The gateway checks width, height and aspect ratio separately against the quoted pixels, using inclusive relative errors without rounding. Orientation including square must match. For example, 864×496 fits the default for 852×480. A 960×960 result for a square 720p tier requires a catalog target of that size. The returned video always reports the delivered dimensions.
+
 Poll the receipt's `video_url` using a credential with `requests:read`. Use `Retry-After` while queued or running and `If-None-Match` on subsequent polls. The read includes the estimated cost, any provider charge in its reported unit, and any supplier settlement. Once successful, `video` provides the verified MP4 dimensions, duration, artifact checksum, size, download URL, and an `expires_at` on the response. Its private `GET /v1/videos/{id}/content` download returns `video/mp4` and `X-TokenCraft-Content-Sha256`. A pending download returns `409`. After the warm output is removed or expires, the download returns `410` and the receipt keeps its terminal status with `content_status: "unavailable"`. Use the standard request archive flow for any separately retained copy.
 
 Project credentials use their bound scope. Session callers can send `account_id` and `project_id` in the query. Send the same `client_ref` where applicable for submit, status and content.

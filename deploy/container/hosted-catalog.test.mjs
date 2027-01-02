@@ -21,6 +21,15 @@ const byok = { version: 1, offers: [
   offer("a", "fal", "fal-artcraft"), offer("b", "kinovi", "kinovi-artcraft"),
 ] };
 
+test("native video dimensions survive packing and stay out of discovery", () => {
+  const video = { ...offer("video", "fal", "fal"),
+    pricing: { kind: "video", usd_nanos_per_second: 10, durations_seconds: [5], aspect_ratios: ["1:1"], resolution: "720p" } };
+  const native = { ...video, video_dimensions: { "1:1": { width: 960, height: 960 } } };
+  const pack = (entry) => catalogSecrets({ version: 1, offers: [entry] }).TOKENCRAFT_MANAGED_CATALOG;
+  assert.deepEqual(hostedOffers(pack(native)), [native]);
+  assert.equal(JSON.parse(pack(native)).publicSha256, JSON.parse(pack(video)).publicSha256);
+});
+
 test("the release CLI packs only the selected profiles from a private checkout", (t) => {
   const root = mkdtempSync(join(tmpdir(), "tokencraft-catalog-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -28,6 +28,8 @@ export interface ImageGenerationQuote {
     reason: Quote["candidates"][number]["reason"];
     estimated_usd_nanos: number | null;
     applied_aspect_ratio: string | null;
+    output_size?: { width: number; height: number };
+    dimension_tolerance_bps?: number;
     applied_output?: OutputOptions;
   }[];
 }

@@ -243,6 +243,7 @@ fn smallest_workload(dependency: &GenerationDependency, pricing: &Pricing) -> Op
             resolution,
             ..
         } => Some(Workload::Video {
+            max_dimension_error_bps: None,
             duration_seconds: match dependency.duration_seconds {
                 Some(value) => u16::try_from(value).ok()?,
                 None => *durations_seconds.iter().min()?,

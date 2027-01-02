@@ -1294,7 +1294,7 @@
           {
             "name": "view",
             "in": "query",
-            "description": "open, pending, or all",
+            "description": "open, pending, all, or output",
             "required": false,
             "schema": {
               "type": "string"
@@ -35642,6 +35642,14 @@
               }
             ]
           },
+          "dimension_tolerance_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
           "estimated_usd_nanos": {
             "type": [
               "integer",
@@ -37228,9 +37236,82 @@
           "high"
         ]
       },
+      "OutputVariance": {
+        "type": "object",
+        "required": [
+          "catalog_revision",
+          "provider",
+          "model",
+          "offer_id",
+          "resolution",
+          "aspect_ratio",
+          "expected_width",
+          "expected_height",
+          "actual_width",
+          "actual_height",
+          "tolerance_bps",
+          "occurrences",
+          "first_seen_at",
+          "last_seen_at"
+        ],
+        "properties": {
+          "actual_height": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "actual_width": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "aspect_ratio": {
+            "type": "string"
+          },
+          "catalog_revision": {
+            "type": "string"
+          },
+          "expected_height": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "expected_width": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "first_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "model": {
+            "type": "string"
+          },
+          "occurrences": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "offer_id": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "tolerance_bps": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "Page": {
         "type": "object",
         "required": [
+          "output_variances",
+          "has_output_variances",
           "cases",
           "worker",
           "as_of"
@@ -37246,11 +37327,20 @@
               "$ref": "#/components/schemas/Case"
             }
           },
+          "has_output_variances": {
+            "type": "boolean"
+          },
           "next_after": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "output_variances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutputVariance"
+            }
           },
           "worker": {
             "$ref": "#/components/schemas/WorkerHealth"
@@ -39555,6 +39645,14 @@
               }
             ]
           },
+          "dimension_tolerance_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
           "estimated_usd_nanos": {
             "type": [
               "integer",
@@ -39798,6 +39896,15 @@
                 "$ref": "#/components/schemas/DataHandling"
               }
             ]
+          },
+          "dimension_tolerance_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Inclusive deviation allowed on both video axes and their ratio. Zero pins exact pixels.",
+            "minimum": 0
           },
           "effective_cost": {
             "oneOf": [
@@ -40059,6 +40166,16 @@
                 "enum": [
                   "video"
                 ]
+              },
+              "max_dimension_error_bps": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "Maximum deviation from quoted video dimensions, in basis points (350 by default).",
+                "maximum": 500,
+                "minimum": 0
               },
               "max_relative_error_bps": {
                 "type": [
@@ -43088,6 +43205,16 @@
               "null"
             ],
             "format": "int32",
+            "minimum": 0
+          },
+          "max_dimension_error_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Delivered video dimension tolerance in basis points. Zero requires exact pixels.",
+            "maximum": 500,
             "minimum": 0
           },
           "max_estimated_cost_micros": {
@@ -46179,6 +46306,16 @@
             },
             "description": "Ordered private uploads or retained artifacts. Image-to-video requires a first frame.",
             "maxItems": 16
+          },
+          "max_dimension_error_bps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Delivered video dimension tolerance in basis points. Zero requires exact pixels.",
+            "maximum": 500,
+            "minimum": 0
           },
           "max_relative_error_bps": {
             "type": [

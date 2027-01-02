@@ -66,6 +66,8 @@ pub struct ImageQuoteCandidate {
     pub reason: CandidateReason,
     pub estimated_usd_nanos: Option<u64>,
     pub applied_aspect_ratio: Option<String>,
+    pub output_size: Option<crate::Dimensions>,
+    pub dimension_tolerance_bps: Option<u16>,
     pub applied_output: Option<OutputOptions>,
 }
 

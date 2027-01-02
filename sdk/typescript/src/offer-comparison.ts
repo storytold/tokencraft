@@ -215,7 +215,7 @@ function validateQuotes(plan: Omit<OfferComparisonOptions, "input">, quotes: rea
     const row = selected(quote);
     const key = JSON.stringify([
       quote.catalog_revision, quote.input, quote.routing?.organization_revision, quote.routing?.project_revision,
-      row.applied_aspect_ratio, row.output_size,
+      row.applied_aspect_ratio, row.output_size, row.dimension_tolerance_bps,
     ]);
     if (signature !== undefined && signature !== key) {
       throw new Error("Comparison quotes must share a catalog, policy revision, workload, and quoted output shape.");

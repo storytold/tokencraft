@@ -153,6 +153,7 @@ export type PolicyResolution = {
 export type Bounds = {
   max_relative_error_bps: number | null;
   video_max_relative_error_bps?: number | null;
+  video_max_dimension_error_bps?: number | null;
   max_total_usd_nanos: number | null;
 };
 

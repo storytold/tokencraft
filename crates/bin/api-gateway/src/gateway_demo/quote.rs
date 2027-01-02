@@ -153,6 +153,10 @@ pub enum Workload {
         #[schema(maximum = 5000)]
         #[serde(skip_serializing_if = "Option::is_none")]
         max_relative_error_bps: Option<u16>,
+        /// Maximum deviation from quoted video dimensions, in basis points (350 by default).
+        #[schema(maximum = 500)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_dimension_error_bps: Option<u16>,
     },
     Audio {
         duration_seconds: u16,
@@ -352,13 +356,15 @@ impl QuoteInput {
                 aspect_ratio,
                 resolution,
                 max_relative_error_bps,
+                max_dimension_error_bps,
             } => {
                 if !(1..=120).contains(duration_seconds)
+                    || max_dimension_error_bps.is_some_and(|limit| limit > super::providers::video::MAX_DIMENSION_BPS)
                     || !valid_identifier(resolution)
                     || max_relative_error_bps.is_some_and(|limit| limit > MAX_TOLERANCE_BPS)
                 {
                     return Err(ApiError::BadRequest(
-                        "invalid video duration, resolution, or ratio tolerance".into(),
+                        "invalid video duration, resolution, ratio or dimension tolerance".into(),
                     ));
                 }
                 *aspect_ratio = aspect_ratio
@@ -506,6 +512,9 @@ pub struct Candidate {
     pub self_hosted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_size: Option<ImageSize>,
+    /// Inclusive deviation allowed on both video axes and their ratio. Zero pins exact pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_tolerance_bps: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_handling: Option<DataHandling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,6 +558,7 @@ impl Candidate {
     pub(super) fn same_output_shape(&self, other: &Self) -> bool {
         self.applied_aspect_ratio == other.applied_aspect_ratio
             && self.output_size == other.output_size
+            && self.dimension_tolerance_bps == other.dimension_tolerance_bps
             && self.applied_output == other.applied_output
     }
 
@@ -1198,6 +1208,7 @@ fn compare(
         service_tier: offer.service_tier,
         live: false,
         output_size: None,
+        dimension_tolerance_bps: None,
         self_hosted: offer.provider.as_str() == "self_hosted",
         data_handling: DataHandling::projection(offer.data_handling.as_ref(), policies.is_some()),
         chat_limits: None,
@@ -1348,6 +1359,7 @@ fn compare(
                 aspect_ratio,
                 resolution,
                 max_relative_error_bps,
+                max_dimension_error_bps,
             },
             Pricing::Video {
                 usd_nanos_per_second,
@@ -1369,17 +1381,24 @@ fn compare(
             ) {
                 return result;
             }
-            if let Some(size) = result.applied_output.dimensions
-                .filter(|_| offer.adapter == Adapter::ConnectorQueue)
-            {
-                let actual = result.applied_aspect_ratio.as_deref().and_then(|ratio| {
-                    super::providers::connector::video_dimensions(ratio, resolution)
+            if offer.adapter == Adapter::ConnectorQueue {
+                let expected = result.applied_aspect_ratio.as_deref().and_then(|ratio| {
+                    super::providers::connector::video_dimensions(ratio, resolution, &offer.video_dimensions)
                 });
-                if actual != Some((size.width, size.height)) {
+                let exact = result.applied_output.dimensions;
+                if expected.is_none() || exact.is_some_and(|size| expected != Some((size.width, size.height))) {
                     result.reason = Reason::OperationUnsupported;
                     result.applied_output = OutputOptions::default();
                     return result;
                 }
+                result.output_size = expected.map(|(width, height)| ImageSize { width, height });
+                result.dimension_tolerance_bps = Some(if exact.is_some() {
+                    0
+                } else if let Some(policy) = policies {
+                    policy.video_dimension_tolerance(*max_dimension_error_bps)
+                } else {
+                    max_dimension_error_bps.unwrap_or(super::providers::video::DEFAULT_DIMENSION_BPS)
+                });
             }
             i64::from(*duration_seconds) * usd_nanos_per_second
         }

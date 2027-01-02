@@ -9,7 +9,8 @@ import {
 const views: { id: AdminCostView; label: string }[] = [
   { id: "open", label: "Open alerts" },
   { id: "pending", label: "Awaiting evidence" },
-  { id: "all", label: "All cases" },
+  { id: "all", label: "All cost cases" },
+  { id: "output", label: "Output variance" },
 ];
 const states: Record<string, string> = {
   pending: "Awaiting evidence",
@@ -104,7 +105,7 @@ export function CostReconciliation() {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 id="cost-reconciliation-title" className="font-display text-3xl font-bold tracking-tight">Cost reconciliation</h1>
-          <p className="mt-1 text-sm text-muted">Review supplier charges against the estimate saved at admission.</p>
+          <p className="mt-1 text-sm text-muted">Review supplier charges and video dimensions against the saved quote.</p>
         </div>
         <Button variant="outline" size="sm" onClick={reloadCases}>
           <RefreshCw aria-hidden="true" className="h-4 w-4" /> Refresh
@@ -125,14 +126,36 @@ export function CostReconciliation() {
           {views.map(({ id, label }) => (
             <Button key={id} size="sm" variant={view === id ? "primary" : "outline"} aria-pressed={view === id}
               onClick={() => { setView(id); setAfter(null); setPage(null); setSelected(null); }}>
-              {id === "open" && <Bell aria-hidden="true" className="h-4 w-4" />} {label}
+              {(id === "open" || (id === "output" && page?.has_output_variances)) && <Bell aria-hidden="true" className="h-4 w-4" />} {label}
             </Button>
           ))}
         </div>
         <div aria-live="polite">
-          {page?.cases.length === 0 && <p className="p-5 text-sm text-muted">No cases in this view.</p>}
+          {page && view === "output" && !page.output_variances?.length &&
+            <p className="p-5 text-sm text-muted">No video output variances recorded.</p>}
+          {view !== "output" && page?.cases.length === 0 && <p className="p-5 text-sm text-muted">No cases in this view.</p>}
           {!page && !failure && <p className="p-5 text-sm text-muted">Loading cases…</p>}
         </div>
+        {view === "output" && Boolean(page?.output_variances?.length) && <ul className="divide-y divide-border">
+          {page?.output_variances?.map((row) => (
+            <li key={[row.catalog_revision, row.offer_id, row.resolution, row.aspect_ratio, row.expected_width,
+              row.expected_height, row.actual_width, row.actual_height, row.tolerance_bps].join("/")}
+              className="flex flex-wrap items-center justify-between gap-list p-card text-sm">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone="amber">Output variance</Badge>
+                  <span className="break-all font-medium">{row.provider} · {row.model} · {row.offer_id}</span>
+                </div>
+                <p className="mt-1">{row.resolution} · {row.aspect_ratio} · {row.tolerance_bps / 100}% tolerance</p>
+                <p className="mt-1 break-all text-xs text-muted">Catalog {row.catalog_revision}</p>
+              </div>
+              <div>
+                <p>Expected {row.expected_width}×{row.expected_height} · Received {row.actual_width}×{row.actual_height}</p>
+                <p className="text-xs text-muted">{row.occurrences} accepted · Last seen {new Date(row.last_seen_at).toLocaleString()}</p>
+              </div>
+            </li>
+          ))}
+        </ul>}
         {Boolean(page?.cases.length) && <ul className="divide-y divide-border">
           {page?.cases.map((row) => (
             <li key={row.request_id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3">

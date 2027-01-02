@@ -23,6 +23,8 @@ pub struct VideoGenerationInput {
     pub operation: Option<VideoOperation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_relative_error_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_dimension_error_bps: Option<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub input_references: Vec<AssetReference>,
     #[serde(skip_serializing_if = "Option::is_none")]

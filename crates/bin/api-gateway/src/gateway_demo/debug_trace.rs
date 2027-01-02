@@ -602,12 +602,20 @@ fn route_step(quote: &Quote, at: DateTime<Utc>) -> Step {
             step.field("Image ratio tolerance source", setting.source.label());
         }
     }
-    if let Workload::Video { duration_seconds, aspect_ratio, resolution, max_relative_error_bps } =
+    if let Workload::Video { duration_seconds, aspect_ratio, resolution, max_relative_error_bps, .. } =
         &quote.input.workload
     {
         step.field("Requested duration (seconds)", duration_seconds);
         step.field("Requested aspect ratio", aspect_ratio);
         step.field("Requested resolution", resolution);
+        if let Some(candidate) = quote.selected_candidate() {
+            if let Some(size) = candidate.output_size {
+                step.field("Expected video size", format!("{}×{}", size.width, size.height));
+            }
+            if let Some(limit) = candidate.dimension_tolerance_bps {
+                step.field("Video size tolerance (bps)", limit);
+            }
+        }
         let tolerance = quote.routing.as_ref()
             .and_then(|routing| routing.aspect_ratio_tolerance)
             .or_else(|| max_relative_error_bps.map(|value| Setting { value, source: Source::Request }));

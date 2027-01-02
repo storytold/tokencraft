@@ -74,6 +74,7 @@ pub(super) struct FetchedImage {
 }
 
 pub(super) struct FetchedVideo {
+    pub expected_size: (u32, u32),
     pub width: u32,
     pub height: u32,
     pub duration_ms: u32,
@@ -215,7 +216,10 @@ pub(super) async fn prepare(
             Some((MediaResult::Images { images: outputs }, stored))
         }
         FetchedMedia::Video(video) => {
-            let (file, row) = store_file(pool, storage, cipher, request, 0, MP4, video.bytes).await?;
+            let (file, mut row) = store_file(pool, storage, cipher, request, 0, MP4, video.bytes).await?;
+            if (video.width, video.height) != video.expected_size {
+                row.video_variance = Some((video.width as i32, video.height as i32));
+            }
             let video = MediaOutput {
                 file,
                 width: video.width,
@@ -291,6 +295,7 @@ async fn store_file(
             byte_length,
             sha256,
             image_dimensions: None,
+            video_variance: None,
             data,
         },
     ))

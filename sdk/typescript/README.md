@@ -267,6 +267,8 @@ Use configured catalog model IDs and a key with `requests:submit` and `requests:
 
 Use `imageModels` and `imageEndpoints` to find your project’s image models, supported settings, and configured rates. Call `previewImage` for a signed estimate, then submit with `submitImage`, the quote ID, and an idempotency key. Read the receipt with `image` and use `downloadArtifact` to verify the returned image bytes. See the [Image API walkthrough](../../docs/api-schema.md#generate-and-edit-images).
 
+Video requests accept `max_dimension_error_bps` from 0 to 500. Omit it to inherit policy (350 basis points by default) or use 0 for exact pixels. Compare the selected preview candidate’s `output_size` and `dimension_tolerance_bps` with the delivered video dimensions.
+
 Use `videoModels` and `videoEndpoints` to discover project-scoped video settings. Call `previewVideo` for a signed estimate or submit directly with `submitVideo` and an idempotency key. Use `listVideos` for scoped history, poll a receipt with `video`, and use `downloadVideo` to verify the resulting MP4 bytes. See the [Video API walkthrough](../../docs/api-schema.md#generate-and-download-video).
 
 Use `submitBackgroundResponse(input, { idempotencyKey })` to queue Responses work. Poll by its `resp_` ID with `backgroundResponse` and read `result_status` to check output availability. Use `cancelBackgroundResponse` to cancel a job before paid submission. See the [Responses API walkthrough](../../docs/api-schema.md#run-responses-in-the-background).
