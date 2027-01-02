@@ -160,6 +160,9 @@ def configure(directory, settings, sites):
             **row, "model": "fixture_operation_workloads", "id": f"fixture_workload_{tag}",
             "pricing": {**row["pricing"], **pricing},
         })
+    # Both routes quote the same size. The synthetic MP4 is two pixels wider.
+    for route in (primary, fallback):
+        route["video_dimensions"] = {"16:9": {"width": 1278, "height": 720}}
     bindings = [{**binding, "origin": sites[name] + "/"} for name in ("fal", "kinovi")
                 for binding in plugin_config(name, "bindings.example.json")["bindings"]]
     frame_binding = next(binding for binding in bindings if binding["name"] == "fal_image_to_video")
@@ -1246,11 +1249,22 @@ def verify(gateway, directory, settings, session, account, project, *, asset_cha
         assert approved["fallback_max_estimated_usd_nanos"] == 100_000_000
         assert approved["selected_offer_id"] == approved["pinned_offer_id"] == "fixture_primary"
         assert approved["input"]["fallback_offer_ids"] == ["fixture_fallback"]
+        def variance_count(offer):
+            return int(fixture_sql(directory, settings, """
+                SELECT coalesce(sum(occurrences), 0) FROM gateway_video_output_variances
+                WHERE offer_id = :'offer' AND expected_width = 1278 AND actual_width = 1280
+            """, offer=offer))
+
+        primary_before = variance_count("fixture_primary")
+        fallback_before = variance_count("fixture_fallback")
+        assert primary_before and fallback_before
         rejected = submit(approved, "studio_b", "approved-fallback", prompt="Reject before acceptance")
         settled = wait_for_status(port, rejected, shared, "succeeded", 15)
         assert settled["provider"] == "fal" and settled["active_estimated_usd_nanos"] == 100_000_000
         replay = submit(approved, "studio_b", "approved-fallback", prompt="Reject before acceptance", expected=200)
         assert replay["id"] == rejected["id"]
+        assert variance_count("fixture_primary") == primary_before
+        assert variance_count("fixture_fallback") == fallback_before + 1
         routing = read_routing(rejected["status_url"])
         assert routing["admitted_offer_id"] == "fixture_primary"
         assert [(row["offer_id"], row["state"]) for row in routing["attempts"]] == [

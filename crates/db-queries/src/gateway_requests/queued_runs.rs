@@ -105,7 +105,8 @@ pub async fn claim_queue_poll(
                AND greatest(p.poll_after, p.poll_retry_after, p.lease_until) <= clock_timestamp()
                AND p.poll_deadline > (SELECT gateway_poll_clock(clock_timestamp()))
              RETURNING p.request_id, p.binding_digest, p.upstream_model, p.upstream_handle, p.lease_until,
-                       p.result_observed_at, ready.project_id
+                       p.result_observed_at, ready.project_id,
+                       p.route_retries->-1->'decision'->>'next_offer_id' AS active_offer_id
            ), served AS (
              INSERT INTO gateway_queue_turns (project_id, lane)
              SELECT project_id, $2 FROM leased
@@ -135,7 +136,7 @@ pub async fn claim_queue_poll(
            FROM leased p JOIN gateway_requests r ON r.id = p.request_id
            LEFT JOIN LATERAL (
                SELECT value FROM jsonb_array_elements(r.quote -> 'candidates')
-               WHERE value ->> 'offer_id' = r.offer_id LIMIT 1
+               WHERE value ->> 'offer_id' = coalesce(p.active_offer_id, r.offer_id) LIMIT 1
            ) chosen ON true"#,
         bindings.connectors,
         lane.key(),

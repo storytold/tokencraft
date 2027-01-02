@@ -72,12 +72,14 @@ pub(super) async fn insert(
                 "INSERT INTO gateway_video_output_variances AS v (
                     catalog_revision, provider, model, offer_id, resolution, aspect_ratio,
                     expected_width, expected_height, actual_width, actual_height, tolerance_bps)
-                 SELECT r.quote ->> 'catalog_revision', r.provider, r.model, r.offer_id,
+                 SELECT r.quote ->> 'catalog_revision', r.provider, r.model, c ->> 'offer_id',
                     r.quote #>> '{input,workload,resolution}', c ->> 'applied_aspect_ratio',
                     (c #>> '{output_size,width}')::int, (c #>> '{output_size,height}')::int,
                     $2, $3, (c ->> 'dimension_tolerance_bps')::int
-                 FROM gateway_requests r CROSS JOIN LATERAL jsonb_array_elements(r.quote -> 'candidates') AS selected(c)
-                 WHERE r.id = $1 AND c ->> 'offer_id' = r.offer_id
+                 FROM gateway_requests r JOIN gateway_provider_runs p ON p.request_id = r.id
+                 CROSS JOIN LATERAL jsonb_array_elements(r.quote -> 'candidates') AS selected(c)
+                 WHERE r.id = $1 AND c ->> 'offer_id' =
+                    coalesce(p.route_retries->-1->'decision'->>'next_offer_id', r.offer_id)
                  ON CONFLICT (catalog_revision, offer_id, resolution, aspect_ratio,
                     expected_width, expected_height, actual_width, actual_height, tolerance_bps)
                  DO UPDATE SET occurrences = v.occurrences + 1, last_seen_at = clock_timestamp(),

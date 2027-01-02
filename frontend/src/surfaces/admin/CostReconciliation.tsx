@@ -144,7 +144,7 @@ export function CostReconciliation() {
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone="amber">Output variance</Badge>
-                  <span className="break-all font-medium">{row.provider} · {row.model} · {row.offer_id}</span>
+                  <span className="break-all font-medium">{row.provider} · <span className="font-mono">{row.model}</span> · {row.offer_id}</span>
                 </div>
                 <p className="mt-1">{row.resolution} · {row.aspect_ratio} · {row.tolerance_bps / 100}% tolerance</p>
                 <p className="mt-1 break-all text-xs text-muted">Catalog {row.catalog_revision}</p>
