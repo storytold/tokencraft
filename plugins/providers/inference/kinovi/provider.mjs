@@ -1,4 +1,5 @@
 import { cancelUnusedBody, checkReadBackoff, readJson, submitUpstream, upstream } from './queue.mjs';
+import { uploadImage } from './upload.mjs';
 import { legacyModel, maxVideoBytes, models } from './models.mjs';
 
 export { models };
@@ -40,8 +41,17 @@ export function kinovi({ origin, key, artifactOrigins }) {
       if (!spec || input?.kind !== spec.kind) return undefined;
       return spec.build(name, input);
     },
-    submit(body, delegated) {
-      return submitUpstream(new URL('/api/v1/jobs/createTask', origin), `Bearer ${delegated ?? key}`, body, (result) => result.taskId);
+    async submit(body, delegated) {
+      const authorization = `Bearer ${delegated ?? key}`;
+      const { sourceImage, ...task } = body;
+      if (sourceImage !== undefined) {
+        // Stage the edit source before the paid call. A failed upload creates no task,
+        // so its definite outcome lets the gateway retry the same request later.
+        const uploaded = await uploadImage({ origin, authorization, bytes: Buffer.from(sourceImage, 'base64') });
+        if (uploaded.outcome) return uploaded.outcome;
+        task.inputs = { ...task.inputs, uploadedUrls: [uploaded.url] };
+      }
+      return submitUpstream(new URL('/api/v1/jobs/createTask', origin), authorization, task, (result) => result.taskId);
     },
     async poll(id, delegated, model = legacyModel) {
       const url = new URL('/api/v1/jobs/recordInfo', origin);

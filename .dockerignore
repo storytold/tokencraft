@@ -162,6 +162,7 @@
 !plugins/providers/inference/kinovi/service-auth.test.mjs
 !plugins/providers/inference/kinovi/tenant-keys.mjs
 !plugins/providers/inference/kinovi/tenant-keys.test.mjs
+!plugins/providers/inference/kinovi/upload.mjs
 !plugins/providers/inference/openai-batch/LICENSE
 !plugins/providers/inference/openai-batch/README.md
 !plugins/providers/inference/openai-batch/bindings.example.json

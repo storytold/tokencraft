@@ -46,7 +46,7 @@ PLUGIN_FILES = {
         "models/alibaba/happyhorse.mjs", "models/alibaba/wan.mjs",
         "models/byteplus/seedance.mjs", "models/byteplus/seedream.mjs",
         "models/minimax/minimax-h3.mjs", "models/openai/gpt-image.mjs",
-        "provider.mjs", "provider.test.mjs", "queue.mjs", "tenant-keys.mjs", "tenant-keys.test.mjs",
+        "provider.mjs", "provider.test.mjs", "queue.mjs", "tenant-keys.mjs", "tenant-keys.test.mjs", "upload.mjs",
     ),
     "openrouter": ("proxy.mjs", "proxy.test.mjs"),
 }
