@@ -462,6 +462,18 @@ test('enforces documented Kinovi video duration bounds through provider.input', 
     { model: 'wan3.0-prime-text-to-video', resolution: '1080p', min: 2, max: 30, duration: (value) => value },
     { model: 'happyhorse1.0', resolution: '720p', min: 3, max: 15, duration: (value) => value },
     { model: 'minimax-h3-text-to-video', resolution: '768p', min: 4, max: 15, duration: (value) => value },
+    { model: 'seedance2-5-flash', resolution: '720p', min: 4, max: 30, duration: (value) => value },
+    { model: 'seedance2-6-text-to-video', resolution: '1080p', min: 4, max: 30, duration: (value) => value },
+    { model: 'seedance2-6-flash-text-to-video', resolution: '720p', min: 4, max: 30, duration: (value) => value },
+    { model: 'happywan-text-to-video', resolution: '720p', min: 2, max: 45, duration: (value) => value },
+    { model: 'happywan-prime-text-to-video', resolution: '1080p', min: 2, max: 45, duration: (value) => value },
+    { model: 'kling-4.0/text-to-video', resolution: '1080p', min: 3, max: 30, duration: (value) => value },
+    { model: 'kling-4.5/text-to-video', resolution: '1080p', min: 3, max: 45, duration: (value) => value },
+    { model: 'minimax-h3-max-text-to-video', resolution: '768p', min: 5, max: 15, duration: (value) => value },
+    { model: 'minimax-h3-max-turbo-text-to-video', resolution: '480p', min: 5, max: 15, duration: (value) => value },
+    { model: 'minimax-h3-instant-text-to-video', resolution: '768p', min: 4, max: 15, duration: (value) => value },
+    { model: 'magi-2/text-to-video', resolution: '1080p', min: 4, max: 30, duration: (value) => value },
+    { model: 'muse-video-2', resolution: '720p', min: 4, max: 30, duration: (value) => value },
   ];
 
   for (const { model, resolution, min, max, duration } of cases) {
@@ -651,4 +663,177 @@ test('pins Seedream PNG to 1K and aborts chunked streams exceeding 2 MiB', { tim
   const response = await fetch(`${pluginOrigin}/v1/jobs/chunked-img-1/artifacts/0`, { headers: { authorization: 'Bearer test-gateway-key' } });
   assert.equal(response.status, 200);
   await assert.rejects(response.arrayBuffer());
+});
+
+test('validates batch-2 text-to-video model contracts, native resolutions, and constraints', () => {
+  const provider = kinovi({ origin: 'https://kinovi.ai/', key: 'test-key', artifactOrigins: ['https://cdn.example'] });
+
+  // Seedance 2.5 Flash & 2.6 locked T2V endpoints (4k excluded per gateway video_size)
+  assert.deepEqual(
+    provider.input({
+      model: 'seedance2-5-flash',
+      input: { kind: 'video', prompt: 'flash', duration_seconds: 8, aspect_ratio: '16:9', resolution: '720p', output: { format: 'mp4', seed: 12 } },
+    }),
+    { model: 'seedance2-5-flash', inputs: { prompt: 'flash', duration: 8, outputResolution: '720p', aspectRatio: '16:9', seed: 12 }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'seedance2-5-flash', input: { kind: 'video', prompt: 'flash', duration_seconds: 8, aspect_ratio: '16:9', resolution: '1080p' } }),
+    undefined,
+  );
+  assert.deepEqual(
+    provider.input({
+      model: 'seedance2-6-text-to-video',
+      input: { kind: 'video', prompt: 'v26', duration_seconds: 10, aspect_ratio: '21:9', resolution: '1080p', output: { seed: 4294967295 } },
+    }),
+    { model: 'seedance2-6-text-to-video', inputs: { prompt: 'v26', duration: 10, outputResolution: '1080p', aspectRatio: '21:9', seed: 4294967295 }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'seedance2-6-text-to-video', input: { kind: 'video', prompt: 'v26', duration_seconds: 10, aspect_ratio: '16:9', resolution: '480p' } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'seedance2-6-text-to-video', input: { kind: 'video', prompt: 'v26', duration_seconds: 10, aspect_ratio: '16:9', resolution: '4k' } }),
+    undefined,
+  );
+  assert.deepEqual(
+    provider.input({
+      model: 'seedance2-6-flash-text-to-video',
+      input: { kind: 'video', prompt: 'v26f', duration_seconds: 6, aspect_ratio: '9:16', resolution: '480p' },
+    }),
+    { model: 'seedance2-6-flash-text-to-video', inputs: { prompt: 'v26f', duration: 6, outputResolution: '480p', aspectRatio: '9:16' }, autoFix: false },
+  );
+
+  // Alibaba HappyWan & HappyWan Prime (outputResolution, 2..45s, no seed, 4k excluded)
+  assert.deepEqual(
+    provider.input({
+      model: 'happywan-text-to-video',
+      input: { kind: 'video', prompt: 'river', duration_seconds: 20, aspect_ratio: '21:9', resolution: '1080p', output: { format: 'mp4' } },
+    }),
+    { model: 'happywan-text-to-video', inputs: { prompt: 'river', duration: 20, outputResolution: '1080p', aspectRatio: '21:9' }, autoFix: false },
+  );
+  assert.deepEqual(
+    provider.input({
+      model: 'happywan-prime-text-to-video',
+      input: { kind: 'video', prompt: 'river', duration_seconds: 45, aspect_ratio: '16:9', resolution: '1080p' },
+    }),
+    { model: 'happywan-prime-text-to-video', inputs: { prompt: 'river', duration: 45, outputResolution: '1080p', aspectRatio: '16:9' }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'happywan-prime-text-to-video', input: { kind: 'video', prompt: 'river', duration_seconds: 10, aspect_ratio: '16:9', resolution: '4k' } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'happywan-text-to-video', input: { kind: 'video', prompt: 'river', duration_seconds: 10, aspect_ratio: '16:9', resolution: '720p', output: { seed: 1 } } }),
+    undefined,
+  );
+
+  // Kuaishou Kling 4.0 (720p/1080p, 3..30s) & 4.5 (480p/1080p only, 3..45s)
+  assert.deepEqual(
+    provider.input({
+      model: 'kling-4.0/text-to-video',
+      input: { kind: 'video', prompt: 'city', duration_seconds: 10, aspect_ratio: '16:9', resolution: '720p', output: { format: 'mp4' } },
+    }),
+    { model: 'kling-4.0/text-to-video', inputs: { prompt: 'city', duration: 10, resolution: '720p', aspectRatio: '16:9' }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'kling-4.0/text-to-video', input: { kind: 'video', prompt: 'city', duration_seconds: 10, aspect_ratio: '16:9', resolution: '480p' } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'kling-4.0/text-to-video', input: { kind: 'video', prompt: 'city', duration_seconds: 10, aspect_ratio: '16:9', resolution: '4k' } }),
+    undefined,
+  );
+  assert.deepEqual(
+    provider.input({
+      model: 'kling-4.5/text-to-video',
+      input: { kind: 'video', prompt: 'cinema', duration_seconds: 45, aspect_ratio: '21:9', resolution: '1080p' },
+    }),
+    { model: 'kling-4.5/text-to-video', inputs: { prompt: 'cinema', duration: 45, resolution: '1080p', aspectRatio: '21:9' }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'kling-4.5/text-to-video', input: { kind: 'video', prompt: 'cinema', duration_seconds: 10, aspect_ratio: '16:9', resolution: '720p' } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'kling-4.5/text-to-video', input: { kind: 'video', prompt: 'cinema', duration_seconds: 10, aspect_ratio: '16:9', resolution: '1080p', output: { seed: 3 } } }),
+    undefined,
+  );
+
+  // MiniMax H3 Max, Max Turbo (5..15s, no seed) and Instant (4..15s, signed 32-bit seed, 4000-byte prompt cap)
+  assert.deepEqual(
+    provider.input({
+      model: 'minimax-h3-max-text-to-video',
+      input: { kind: 'video', prompt: 'ocean', duration_seconds: 5, aspect_ratio: '16:9', resolution: '480p' },
+    }),
+    { model: 'minimax-h3-max-text-to-video', inputs: { prompt: 'ocean', duration: 5, resolution: '480p', aspectRatio: '16:9' }, autoFix: false },
+  );
+  assert.deepEqual(
+    provider.input({
+      model: 'minimax-h3-max-turbo-text-to-video',
+      input: { kind: 'video', prompt: 'ocean', duration_seconds: 10, aspect_ratio: '9:16', resolution: '768p' },
+    }),
+    { model: 'minimax-h3-max-turbo-text-to-video', inputs: { prompt: 'ocean', duration: 10, resolution: '768p', aspectRatio: '9:16' }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'minimax-h3-max-text-to-video', input: { kind: 'video', prompt: 'ocean', duration_seconds: 5, aspect_ratio: '16:9', resolution: '768p', output: { seed: 1 } } }),
+    undefined,
+  );
+  assert.deepEqual(
+    provider.input({
+      model: 'minimax-h3-instant-text-to-video',
+      input: { kind: 'video', prompt: 'instant', duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p', output: { seed: 2147483647 } },
+    }),
+    { model: 'minimax-h3-instant-text-to-video', inputs: { prompt: 'instant', duration: 6, resolution: '768p', aspectRatio: '16:9', seed: 2147483647 }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'minimax-h3-instant-text-to-video', input: { kind: 'video', prompt: 'instant', duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p', output: { seed: 2147483648 } } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'minimax-h3-instant-text-to-video', input: { kind: 'video', prompt: 'a'.repeat(4001), duration_seconds: 6, aspect_ratio: '16:9', resolution: '768p' } }),
+    undefined,
+  );
+
+  // Sand AI MAGI-2 (native 1080p, omits upstream resolution key) & Meta Muse Video 2 (native 720p, omits upstream resolution key)
+  assert.deepEqual(
+    provider.input({
+      model: 'magi-2/text-to-video',
+      input: { kind: 'video', prompt: 'magi', duration_seconds: 5, aspect_ratio: '16:9', resolution: '1080p', output: { format: 'mp4' } },
+    }),
+    { model: 'magi-2/text-to-video', inputs: { prompt: 'magi', duration: 5, aspectRatio: '16:9' }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'magi-2/text-to-video', input: { kind: 'video', prompt: 'magi', duration_seconds: 5, aspect_ratio: '16:9', resolution: '720p' } }),
+    undefined,
+  );
+  assert.deepEqual(
+    provider.input({
+      model: 'muse-video-2',
+      input: { kind: 'video', prompt: 'muse', duration_seconds: 10, aspect_ratio: '4:5', resolution: '720p' },
+    }),
+    { model: 'muse-video-2', inputs: { prompt: 'muse', duration: 10, aspectRatio: '4:5' }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({ model: 'muse-video-2', input: { kind: 'video', prompt: 'muse', duration_seconds: 10, aspect_ratio: '16:9', resolution: '1080p' } }),
+    undefined,
+  );
+  assert.equal(
+    provider.input({ model: 'muse-video-2', input: { kind: 'video', prompt: 'muse', duration_seconds: 10, aspect_ratio: '5:2', resolution: '720p' } }),
+    undefined,
+  );
+  // TokenCraft's gateway reduces 21:9 to 7:3; map 7:3 -> 21:9 when 21:9 is supported, reject otherwise
+  assert.deepEqual(
+    provider.input({
+      model: 'seedance2-6-text-to-video',
+      input: { kind: 'video', prompt: 'ultra-wide', duration_seconds: 10, aspect_ratio: '7:3', resolution: '1080p' },
+    }),
+    { model: 'seedance2-6-text-to-video', inputs: { prompt: 'ultra-wide', duration: 10, outputResolution: '1080p', aspectRatio: '21:9' }, autoFix: false },
+  );
+  assert.equal(
+    provider.input({
+      model: 'wan3.0-text-to-video',
+      input: { kind: 'video', prompt: 'wan', duration_seconds: 5, aspect_ratio: '7:3', resolution: '720p' },
+    }),
+    undefined,
+  );
 });

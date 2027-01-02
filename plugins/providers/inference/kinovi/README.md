@@ -4,11 +4,25 @@ This service connects TokenCraft to Kinovi's task API for text-to-video and text
 
 ## Supported models
 
-| Output | Models | Constraints |
+### Text-to-video (MP4 up to 8 MiB)
+
+| Family | Models | Constraints |
 | --- | --- | --- |
-| MP4 video up to 8 MiB | `seedance-20`, `seedance2-fast`, `seedance2.0-mini`, `seedance2-5` | The fast and mini variants support 480p and 720p. |
-| MP4 video up to 8 MiB | `wan3.0-text-to-video`, `wan3.0-prime-text-to-video`, `happyhorse1.0`, `minimax-h3-text-to-video` | HappyHorse supports 720p and 1080p. MiniMax H3 accepts 4–15 seconds at 768p. |
-| Images up to 2 MiB | `seedream-5.0-pro`, `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst` | PNG is the default. Seedream also supports JPEG. Check each [GPT Image model](models/openai/gpt-image.mjs) for JPEG and WebP support. |
+| [BytePlus Seedance](models/byteplus/seedance.mjs) | `seedance-20`, `seedance2-fast`, `seedance2.0-mini`, `seedance2-5`, `seedance2-5-flash`, `seedance2-6-text-to-video`, `seedance2-6-flash-text-to-video` | 2.0/Fast/Mini: 4–15 s (`fast`/`mini` 480p–720p). 2.5/2.6: 4–30 s (`2-5-flash` 480p–720p; `2-6` 720p–1080p). |
+| [Alibaba Wan](models/alibaba/wan.mjs) | `wan3.0-text-to-video`, `wan3.0-prime-text-to-video` | 2–30 s, 480p–1080p, 5 ratios (no `21:9`), signed 32-bit seed. |
+| [Alibaba HappyWan](models/alibaba/happywan.mjs) | `happywan-text-to-video`, `happywan-prime-text-to-video` | 2–45 s, 480p–1080p, no seed. |
+| [Alibaba HappyHorse](models/alibaba/happyhorse.mjs) | `happyhorse1.0` | 3–15 s, 720p–1080p, signed 32-bit seed. |
+| [Kuaishou Kling](models/kuaishou/kling.mjs) | `kling-4.0/text-to-video`, `kling-4.5/text-to-video` | 4.0: 3–30 s at 720p–1080p. 4.5: 3–45 s at 480p or 1080p. No seed. |
+| [MiniMax H3](models/minimax/minimax-h3.mjs) | `minimax-h3-text-to-video`, `minimax-h3-max-text-to-video`, `minimax-h3-max-turbo-text-to-video`, `minimax-h3-instant-text-to-video` | Base: 4–15 s at 768p. Max/Max Turbo: 5–15 s at 480p/768p. Instant: 4–15 s at 480p/768p with signed 32-bit seed. |
+| [Sand AI MAGI-2](models/sand-ai/magi.mjs) | `magi-2/text-to-video` | 4–30 s, native 1080p, no seed. |
+| [Meta Muse Video 2](models/meta/muse-video.mjs) | `muse-video-2` | 4–30 s, native 720p, standard ratios plus `3:2`, `2:3`, `5:4`, `4:5`, no seed. |
+
+### Text-to-image (images up to 2 MiB)
+
+| Family | Models | Constraints |
+| --- | --- | --- |
+| [BytePlus Seedream](models/byteplus/seedream.mjs) | `seedream-5.0-pro` | PNG (default) and JPEG. |
+| [OpenAI GPT Image](models/openai/gpt-image.mjs) | `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst` | PNG (default); check file for JPEG, WebP, quality, background, and seed support. |
 
 The connector rejects `first_frame`, `source_image` and base64 `assets`. Use a text prompt without input media.
 

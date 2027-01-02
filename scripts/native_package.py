@@ -43,9 +43,11 @@ PLUGIN_FILES = {
             "tenant-keys.mjs", "tenant-keys.test.mjs"),
     "kinovi": (
         "models.mjs", "models/specs.mjs",
-        "models/alibaba/happyhorse.mjs", "models/alibaba/wan.mjs",
+        "models/alibaba/happyhorse.mjs", "models/alibaba/happywan.mjs", "models/alibaba/wan.mjs",
         "models/byteplus/seedance.mjs", "models/byteplus/seedream.mjs",
+        "models/kuaishou/kling.mjs", "models/meta/muse-video.mjs",
         "models/minimax/minimax-h3.mjs", "models/openai/gpt-image.mjs",
+        "models/sand-ai/magi.mjs",
         "provider.mjs", "provider.test.mjs", "queue.mjs", "tenant-keys.mjs", "tenant-keys.test.mjs",
     ),
     "openrouter": ("proxy.mjs", "proxy.test.mjs"),
