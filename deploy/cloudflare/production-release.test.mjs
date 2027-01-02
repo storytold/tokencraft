@@ -15,6 +15,18 @@ test("reuses the active gateway for console, documentation, and release tooling"
   ]), "reuse");
 });
 
+test("shared browser updates reuse only a compatible gateway", () => {
+  const ui = [
+    "frontend/src/craft-ui.css", "frontend/src/lib/craft-account.ts",
+    "craft-ecosystem.lock.json", ".github/workflows/craft-ecosystem.yml", "AGENTS.md",
+  ];
+  assert.equal(releasePlan(ui), "reuse");
+  assert.equal(releasePlan([...ui, "Cargo.lock"]), "gateway");
+  assert.equal(releasePlan([...ui, "contracts/openapi.json"]), "gateway");
+  assert.equal(releasePlan([...ui, "crates/db/migrations/add.sql"]), "database");
+  assert.equal(releasePlan([...ui, "unrecognized.json"]), "gateway");
+});
+
 test("uses the tested gateway when its code or API contract changes", () => {
   assert.equal(releasePlan(["frontend/src/App.tsx", "crates/bin/api-gateway/src/auth/mod.rs"]), "gateway");
   assert.equal(releasePlan(["contracts/openapi.json"]), "gateway");

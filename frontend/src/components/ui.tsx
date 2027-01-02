@@ -1,3 +1,4 @@
+import { appearanceEditor } from "@/lib/craft-links";
 import { Children, isValidElement, useId, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Button as BButton } from "@base-ui/react/button";
@@ -95,7 +96,7 @@ export function ThemeToggle({ className }: { className?: string }) {
     </BButton>
   }>
     {!setArt && <>
-      <BMenu.LinkItem className={listItem} href="https://craft.ing/me#personalization" target="_blank" rel="noopener noreferrer">
+      <BMenu.LinkItem className={listItem} href={appearanceEditor} target="_blank" rel="noopener noreferrer">
         Edit account appearance ↗
       </BMenu.LinkItem>
       <MenuSeparator />

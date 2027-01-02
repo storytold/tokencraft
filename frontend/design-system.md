@@ -3,7 +3,7 @@
 These are the rules the public site and the console follow, so every page looks and behaves the same.
 
 - **Styling:** [Tailwind CSS](https://tailwindcss.com) classes on the elements.
-- **Theme:** the tokens in [`src/index.css`](src/index.css).
+- **Theme** — [`src/index.css`](src/index.css) imports [shared typography, control sizes and focus rules](src/craft-ui.css) from [craft-ecosystem](https://github.com/storytold/craft-ecosystem/tree/main/src/styles). Change the shared source there. Keep the TokenCraft palette and button variants here.
 - **Interactive controls:** the component kit in [`src/components/ui.tsx`](src/components/ui.tsx), built on [Base UI](https://base-ui.com).
 
 ## How styling works
@@ -21,7 +21,7 @@ These are the rules the public site and the console follow, so every page looks 
 
 Each surface uses [`ThemeProvider`](src/lib/theme.tsx). A device override takes precedence over the Craft ID mode. Without either, the provider falls back to the earlier per-surface choice, then the surface default or system setting. Both themes define the same names and the `dark` class activates dark mode.
 
-The landing page keeps the blue prism and uses the selected artwork family for the surrounding guides. Blue Fold is the initial appearance. Guests can preview Blueprint on this device. A signed-in member’s artwork takes priority, and their custom palette applies in the workspace. The shared illustration generator in `crafting-hub/scripts/appearance/hero.mjs` produces `PrismField.tsx`.
+The landing page keeps the blue prism and uses the selected artwork family for the surrounding guides. Blue Fold is the initial appearance. Guests can preview Blueprint on this device. A signed-in member’s artwork takes priority, and their custom palette applies in the workspace. The shared illustration generator in `craft-ecosystem/src/assets/hero.mjs` produces `PrismField.tsx`.
 
 | Class suffix | Use |
 | --- | --- |
