@@ -17,6 +17,14 @@ const qualityToKinovi = new Map([
   ['high', 'high'],
 ]);
 
+// TokenCraft's gateway reduces aspect ratios to lowest terms (e.g. 21:9 -> 7:3),
+// while Kinovi's API expects the unreduced 21:9 enum value.
+function resolveAspectRatio(ratio, aspects) {
+  if (typeof ratio !== 'string') return undefined;
+  const mapped = ratio === '7:3' ? '21:9' : ratio;
+  return aspects.has(mapped) ? mapped : undefined;
+}
+
 function validPrompt(prompt, maxBytes) {
   return typeof prompt === 'string' && prompt.trim().length > 0 && Buffer.byteLength(prompt) <= maxBytes;
 }
@@ -50,7 +58,8 @@ export function videoSpec({
       if (input.first_frame || input.assets?.length) return undefined;
       const duration = input.duration_seconds;
       if (!Number.isInteger(duration) || duration < minDuration || duration > maxDuration) return undefined;
-      if (typeof input.aspect_ratio !== 'string' || !aspects.has(input.aspect_ratio)) return undefined;
+      const aspectRatio = resolveAspectRatio(input.aspect_ratio, aspects);
+      if (!aspectRatio) return undefined;
       if (typeof input.resolution !== 'string' || !resolutions.has(input.resolution)) return undefined;
       const output = validOutputObject(input.output, allowedOutputKeys);
       if (!output) return undefined;
@@ -58,8 +67,8 @@ export function videoSpec({
       const inputs = {
         prompt: input.prompt,
         duration: durationAsString ? String(duration) : duration,
-        [resolutionField]: input.resolution,
-        aspectRatio: input.aspect_ratio,
+        ...(resolutionField ? { [resolutionField]: input.resolution } : {}),
+        aspectRatio,
         ...(happyhorseMode && { happyhorseMode: 't2v' }),
       };
       if (output.seed !== undefined) {
@@ -109,14 +118,15 @@ export function imageSpec({
     build(model, input) {
       if (!validPrompt(input.prompt, maxPromptBytes)) return undefined;
       if (input.count !== 1 || input.preview || input.first_frame || input.source_image !== undefined || input.assets?.length) return undefined;
-      if (typeof input.aspect_ratio !== 'string' || !aspects.has(input.aspect_ratio)) return undefined;
+      const aspectRatio = resolveAspectRatio(input.aspect_ratio, aspects);
+      if (!aspectRatio) return undefined;
       const output = validOutputObject(input.output, allowedOutputKeys);
       if (!output) return undefined;
       const format = output.format ?? 'png';
       if (typeof format !== 'string' || !formats.has(format)) return undefined;
       const inputs = {
         prompt: input.prompt,
-        aspectRatio: input.aspect_ratio,
+        aspectRatio,
         outputFormat: format,
         ...(format === 'png' && pngResolution && { resolution: pngResolution }),
       };
