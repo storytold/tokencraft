@@ -27,12 +27,21 @@ pub struct CreateApiKeyBody {
   pub description: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct CreateApiKeyResponse {
   pub api_key: ApiKeyItem,
   /// The full secret (`tokencraft_api_…`) is shown only at creation.
   #[schema(example = "tokencraft_api_a1b2c3…")]
   pub secret: String,
+}
+
+impl std::fmt::Debug for CreateApiKeyResponse {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("CreateApiKeyResponse")
+      .field("api_key", &self.api_key)
+      .field("secret", &"<redacted>")
+      .finish()
+  }
 }
 
 /// Any member may create keys (auth.md §4, revised 2026-07-21).
