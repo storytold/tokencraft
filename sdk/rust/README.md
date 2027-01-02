@@ -385,6 +385,8 @@ Use configured catalog model IDs and a key that can submit and read requests. On
 
 Use `image_models` and `image_endpoints` to find the project's image models, supported settings, and configured rates. Call `preview_image` with an `ImageGenerationInput` for a signed quote, then pass its ID and an idempotency key to `submit_image`. Read the receipt with `image` and use `download_artifact` with the output’s artifact reference to verify its bytes. See the [Image API walkthrough](../../docs/api-schema.md#generate-and-edit-images).
 
+For `Workload::Video` literals, add `max_dimension_error_bps: None` to inherit video output tolerance. `VideoGenerationInput` accepts the same setting. The default is 350 basis points (3.5%), the maximum is 500 and `Some(0)` requests exact dimensions. A connector preview reports `output_size` and `dimension_tolerance_bps` for each eligible candidate.
+
 Use `video_models` and `video_endpoints` to discover project-scoped video settings. Call `preview_video` with a `VideoGenerationInput` for a signed estimate or queue the request directly with `submit_video_generation` and an idempotency key. Use `list_videos` for scoped history, poll a receipt with `video`, and use `download_video` to verify the resulting MP4 bytes. See the [Video API walkthrough](../../docs/api-schema.md#generate-and-download-video).
 
 Pass a Responses JSON object and `BackgroundResponseOptions::new(idempotency_key)` to `submit_background_response`. Poll with `background_response` for typed status and retained output, or call `cancel_background_response` before paid submission. See the [Responses API walkthrough](../../docs/api-schema.md#run-responses-in-the-background).

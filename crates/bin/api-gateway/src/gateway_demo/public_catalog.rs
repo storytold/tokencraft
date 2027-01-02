@@ -141,6 +141,8 @@ struct PublicQuoteCandidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     output_size: Option<ImageSize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    dimension_tolerance_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     data_handling: Option<DataHandling>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_limits: Option<ChatLimits>,
@@ -175,6 +177,7 @@ impl From<Candidate> for PublicQuoteCandidate {
             estimated_usd_nanos: candidate.estimated_usd_nanos,
             applied_aspect_ratio: candidate.applied_aspect_ratio,
             output_size: candidate.output_size,
+            dimension_tolerance_bps: candidate.dimension_tolerance_bps,
             data_handling: DataHandling::projection(candidate.data_handling.as_ref(), false),
             chat_limits: candidate.chat_limits,
             quantization: candidate.quantization,

@@ -8,7 +8,7 @@ import { canonicalOffers } from "./catalog-view.mjs";
 const maxCatalogBytes = 64 * 1024;
 const maxBindingBytes = 5000;
 const offerFields = new Set([
-  "id", "model", "provider", "pricing", "capabilities", "adapter", "upstream_model", "local_binding",
+  "id", "model", "provider", "pricing", "capabilities", "adapter", "upstream_model", "local_binding", "video_dimensions",
 ]);
 
 function checkedOffers(catalog, managed) {

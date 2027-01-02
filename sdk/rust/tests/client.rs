@@ -160,19 +160,25 @@ async fn video_uses_signed_preview_and_verifies_the_scoped_download() {
     let input = VideoGenerationInput {
         model: "studio-video".into(), prompt: "Synthetic blue vase".into(),
         duration_seconds: 5, aspect_ratio: "16:9".into(), resolution: "720p".into(),
-        client_ref: Some("studio".into()), seed: Some(0),
+        client_ref: Some("studio".into()), seed: Some(0), max_dimension_error_bps: Some(0),
         ..Default::default()
     };
-    let (origin, captured) = reply("200 OK", "", r#"{"id":"quote1","catalog_revision":"v1","candidates":[]}"#).await;
+    let preview = json!({"id":"quote1","catalog_revision":"v1","candidates":[{
+        "selected":true,"reason":"eligible","dimension_tolerance_bps":0,"output_size":{"width":1280,"height":720}
+    }]});
+    let (origin, captured) = reply("200 OK", "", &preview.to_string()).await;
     let client = TokenCraftClient::new(&format!("{origin}/edge"), Some("fixture")).unwrap();
     let quote = client.preview_video(&input).await.unwrap();
+    assert_eq!(quote.candidates[0].dimension_tolerance_bps, Some(0));
+    assert_eq!(quote.candidates[0].output_size.unwrap().width, 1280);
     assert_eq!(quote.id, "quote1");
     let (head, body) = captured.await.unwrap();
     assert!(head.starts_with("post /edge/v1/videos http/"));
     assert!(!head.contains("idempotency-key:"));
     assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), json!({
         "model":"studio-video", "prompt":"Synthetic blue vase", "duration_seconds":5,
-        "aspect_ratio":"16:9", "resolution":"720p", "client_ref":"studio", "seed":0, "dry_run":true
+        "aspect_ratio":"16:9", "resolution":"720p", "client_ref":"studio", "seed":0, "dry_run":true,
+        "max_dimension_error_bps":0
     }));
 
     let video_url = format!("/v1/videos/{REQUEST}?client_ref=studio");

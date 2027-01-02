@@ -19,7 +19,7 @@ use super::super::{
     capabilities::{Dimensions, ImageBackground, InputKind, InputMetadata, OperationKind, OutputFormat, OutputOptions},
     catalog::{digest, valid_identifier, Adapter, Catalog, Offer, Pricing},
     cost_reconciliation::adapter as billing,
-    quote::Workload,
+    quote::{ImageSize, Workload},
     retry_after,
 };
 use super::{
@@ -1085,13 +1085,20 @@ impl Connector {
                 resolution,
                 ..
             } => {
-                let expected_size = task
-                    .applied_aspect_ratio
-                    .as_deref()
-                    .and_then(|ratio| video_dimensions(ratio, &resolution))
-                    .ok_or(Unavailable)?;
+                let (expected_size, tolerance) = match (task.image_width, task.image_height, task.dimension_tolerance_bps) {
+                    (Some(w), Some(h), Some(bps)) => (
+                        (u32::try_from(w).map_err(|_| Unavailable)?, u32::try_from(h).map_err(|_| Unavailable)?),
+                        u16::try_from(bps).map_err(|_| Unavailable)?,
+                    ),
+                    // Pre-upgrade quotes used short-edge sizing with exact validation.
+                    (None, None, None) => {
+                        let ratio = task.applied_aspect_ratio.as_deref().and_then(parse_ratio).ok_or(Unavailable)?;
+                        (video_size(ratio, &resolution).ok_or(Unavailable)?, 0)
+                    }
+                    _ => return Err(Unavailable),
+                };
                 let (bytes, reported) = self.artifact(task, 0, ArtifactSpec::Mp4, fresh_key).await?;
-                video::parse(bytes, duration_seconds, expected_size)
+                video::parse(bytes, duration_seconds, expected_size, tolerance)
                     .map(|mut video| {
                         video.provider_reported_seed = reported.video_seed;
                         FetchedMedia::Video(video)
@@ -1275,19 +1282,30 @@ async fn decode_json<T: serde::de::DeserializeOwned>(response: reqwest::Response
     serde_json::from_slice(&bytes).map_err(|_| ReadError::Unavailable)
 }
 
-fn parse_ratio(ratio: &str) -> Option<(u32, u32)> {
+pub(super) fn parse_ratio(ratio: &str) -> Option<(u32, u32)> {
     let (width, height) = ratio.split_once(':')?;
     let (width, height): (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
     ((1..=100).contains(&width) && (1..=100).contains(&height)).then_some((width, height))
 }
 
-pub(in crate::gateway_demo) fn video_dimensions(ratio: &str, resolution: &str) -> Option<(u32, u32)> {
-    video_size(parse_ratio(ratio)?, resolution)
+pub(in crate::gateway_demo) fn video_dimensions(
+    ratio: &str, resolution: &str, native: &BTreeMap<String, ImageSize>,
+) -> Option<(u32, u32)> {
+    if native.is_empty() {
+        return video_size(parse_ratio(ratio)?, resolution);
+    }
+    short_edge(resolution)?;
+    native.get(ratio).map(|size| (size.width, size.height))
+}
+
+fn short_edge(label: &str) -> Option<u32> {
+    let short = label.strip_suffix('p')?.parse().ok()?;
+    (240..=2160).contains(&short).then_some(short)
 }
 
 fn video_size((width, height): (u32, u32), label: &str) -> Option<(u32, u32)> {
-    let short: u32 = label.strip_suffix('p')?.parse().ok()?;
-    if !(240..=2160).contains(&short) || width == 0 || height == 0 {
+    let short = short_edge(label)?;
+    if width == 0 || height == 0 {
         return None;
     }
     let long = short * width.max(height) / width.min(height);

@@ -44,7 +44,7 @@ pub async fn recent_outcomes<'e>(
                   NULL::double precision AS throughput_p50
            FROM jsonb_to_recordset($5::jsonb) AS offer (
                id text, binding_digest text, upstream_model text,
-               applied_aspect_ratio text, output_size jsonb, applied_output jsonb, estimated_usd_nanos bigint
+               applied_aspect_ratio text, output_size jsonb, dimension_tolerance_bps integer, applied_output jsonb, estimated_usd_nanos bigint
            ) CROSS JOIN bounds w
            CROSS JOIN LATERAL (
              SELECT count(*) AS samples, count(sample.succeeded_at) AS succeeded,
@@ -90,6 +90,8 @@ pub async fn recent_outcomes<'e>(
                  AND saved.candidate->>'applied_aspect_ratio' IS NOT DISTINCT FROM offer.applied_aspect_ratio
                  AND nullif(saved.candidate->'output_size', 'null'::jsonb)
                      IS NOT DISTINCT FROM offer.output_size
+                 AND (saved.candidate->>'dimension_tolerance_bps')::int
+                     IS NOT DISTINCT FROM offer.dimension_tolerance_bps
                  AND nullif(saved.candidate->'applied_output', 'null'::jsonb)
                      IS NOT DISTINCT FROM offer.applied_output
                ORDER BY r.created_at DESC, r.sid DESC LIMIT $7

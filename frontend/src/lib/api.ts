@@ -114,7 +114,7 @@ export type VerifyCatalogRateInput = {
   valid_days: number;
 };
 
-export type AdminCostView = "open" | "pending" | "all";
+export type AdminCostView = "open" | "pending" | "all" | "output";
 export type AdminCostDecision = "open" | "acknowledged" | "price_review" | "closed";
 export type AdminCostReviewInput = {
   evidence_revision: number;
@@ -147,6 +147,13 @@ export type AdminCostCase = Omit<AdminCostEvidence, "recorded_at"> & {
   applied_aspect_ratio: string | null;
 };
 export type AdminCostPage = {
+  has_output_variances: boolean;
+  output_variances: {
+    catalog_revision: string; provider: string; model: string; offer_id: string;
+    resolution: string; aspect_ratio: string; tolerance_bps: number;
+    expected_width: number; expected_height: number; actual_width: number; actual_height: number;
+    occurrences: number; first_seen_at: string; last_seen_at: string;
+  }[];
   cases: AdminCostCase[];
   next_after: string | null;
   worker: {

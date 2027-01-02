@@ -714,6 +714,61 @@ mod tests {
     }
 
     #[test]
+    fn video_quotes_pin_native_geometry_and_effective_tolerance() {
+        use crate::gateway_demo::{quote::ImageSize, routing_policy::Policies};
+        let mut definition = json!({"version": 1, "offers": [{
+            "id": "fixture_video", "provider": "generic_connector", "model": "video",
+            "adapter": "connector_queue", "local_binding": "fixture", "upstream_model": "video",
+            "pricing": {"kind": "video", "usd_nanos_per_second": 1, "durations_seconds": [5],
+                "aspect_ratios": ["1:1", "21:9"], "resolution": "720p"},
+            "video_dimensions": {"1:1": {"width": 960, "height": 960}, "21:9": {"width": 1470, "height": 630}},
+            "capabilities": [{"kind": "text_to_video", "output": {"formats": ["mp4"]}}]
+        }]});
+        let parse = |doc: &serde_json::Value| Catalog::parse(&serde_json::to_vec(doc).unwrap());
+        let catalog = parse(&definition).unwrap();
+        let input = |ratio: &str, limit: Option<u16>| serde_json::from_value::<QuoteInput>(json!({
+            "model": "video", "operation": {"kind": "text_to_video"},
+            "workload": {"kind": "video", "duration_seconds": 5, "aspect_ratio": ratio,
+                "resolution": "720p", "max_dimension_error_bps": limit}
+        })).unwrap();
+        let quote = catalog.quote(input("1:1", None)).unwrap();
+        let selected = quote.selected_candidate().unwrap();
+        assert_eq!(selected.output_size, Some(ImageSize { width: 960, height: 960 }));
+        assert_eq!(selected.dimension_tolerance_bps, Some(350));
+        for limit in [0, 500] {
+            let quote = catalog.quote(input("7:3", Some(limit))).unwrap();
+            let selected = quote.selected_candidate().unwrap();
+            assert_eq!(selected.output_size, Some(ImageSize { width: 1470, height: 630 }));
+            assert_eq!(selected.dimension_tolerance_bps, Some(limit));
+        }
+        assert!(input("1:1", Some(501)).normalize().is_err());
+        let mut policies = Policies::default();
+        policies.organization.policy = serde_json::from_value(json!({
+            "defaults": {"video_max_dimension_error_bps": 300},
+            "limits": {"video_max_dimension_error_bps": 400}
+        })).unwrap();
+        assert_eq!(policies.video_dimension_tolerance(None), 300);
+        policies.project.policy = serde_json::from_value(json!({
+            "defaults": {"video_max_dimension_error_bps": 100}
+        })).unwrap();
+        assert_eq!(policies.video_dimension_tolerance(None), 100);
+        assert_eq!(policies.video_dimension_tolerance(Some(500)), 400);
+        assert_eq!(policies.video_dimension_tolerance(Some(0)), 0);
+        policies.project.policy = serde_json::from_value(json!({
+            "limits": {"video_max_dimension_error_bps": 501}
+        })).unwrap();
+        assert!(policies.project.policy.validate(&catalog).is_err());
+        for invalid in [
+            json!({"1:1": {"width": 960, "height": 960}}),
+            json!({"1:1": {"width": 960, "height": 720}, "7:3": {"width": 1470, "height": 630}}),
+            json!({"7:3": {"width": 1470, "height": 630}, "21:9": {"width": 1470, "height": 630}}),
+        ] {
+            definition["offers"][0]["video_dimensions"] = invalid;
+            assert!(parse(&definition).is_err());
+        }
+    }
+
+    #[test]
     fn video_quote_matches_requested_or_inherited_dimensions_to_its_applied_geometry() {
         use crate::gateway_demo::{
             availability::RouteAvailability, quote::{QuoteTarget, Workload}, routing_policy::Policies,
@@ -745,6 +800,7 @@ mod tests {
         let selected = quote.selected_candidate().unwrap();
         assert_eq!(selected.applied_aspect_ratio.as_deref(), Some("16:9"));
         assert_eq!(selected.applied_output.dimensions, Some(correct));
+        assert_eq!(selected.dimension_tolerance_bps, Some(0));
 
         for dimensions in [Dimensions { width: 640, height: 360 }, Dimensions { width: 720, height: 1280 }] {
             input.operation.as_mut().unwrap().output.dimensions = Some(dimensions);

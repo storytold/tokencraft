@@ -66,7 +66,9 @@ def fixture_config(directory, settings, connector):
         ("studio-video", "text_to_video", {}),
         ("studio-frame", "image_to_video", {"first_frame": frame, "last_frame": dict(frame, min_count=0)}),
     ]:
-        document["offers"].append(dict(common, id=model, model=model, capabilities=[{
+        # The two text jobs share a small accepted deviation. The frame job is exact.
+        native = {"video_dimensions": {"16:9": {"width": 958, "height": 540}}} if model == "studio-video" else {}
+        document["offers"].append(dict(common, **native, id=model, model=model, capabilities=[{
             "kind": operation, "inputs": inputs, "output": {"formats": ["mp4"]},
         }]))
     catalog = directory / "video-catalog.json"
@@ -150,6 +152,9 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             quote, _ = call(port, root, 200, method="POST", headers=auth, body=dict(body, dry_run=True))
             chosen, = [row for row in quote["candidates"] if row["selected"]]
             assert chosen["estimated_usd_nanos"] == 500 and quote["expires_at"] and not connector.jobs
+            assert chosen["output_size"] == {"width": 958, "height": 540}
+            assert chosen["dimension_tolerance_bps"] == 350
+            submit(dict(body, max_dimension_error_bps=501), "over-dimension-limit", 400)
             submit(dict(body, duration_seconds=8), "duration-limit", 400)
             submit(dict(body, max_total_usd_nanos=499), "video-cap", 400)
             submit(dict(body, input_references=["https://example.com/first.png"]), "reject-url", 422)
@@ -203,11 +208,11 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             assert output(dict(legacy_receipt, video_url=f"{root}/{legacy_receipt['id']}"))["operation"] == "text_to_video"
             failed, _ = submit(dict(body, prompt="Synthetic invalid artifact"), "video-invalid-artifact")
 
-            def failed_job():
-                value, _ = call(port, failed["video_url"], 200, headers=auth)
+            def failed_job(job):
+                value, _ = call(port, job["video_url"], 200, headers=auth)
                 return value if value["status"] == "failed" else None
 
-            eventually(failed_job, "invalid video failure")
+            eventually(lambda: failed_job(failed), "invalid video failure")
             invalid, retry = call(port, f"{root}/{failed['id']}/content", 409, headers=auth)
             assert invalid["error"]["code"] == "video_result_unavailable" and retry["Retry-After"] is None
             chat, _ = call(port, "/v1/chat/completions", 200, method="POST", headers={
@@ -272,6 +277,22 @@ def verify(gateway, directory, settings, session, account, project, *, owner):
             page2, _ = call(port, root + "?status=canceled&after=" + page1["next_after"], 200, headers=auth)
             assert len(page2["videos"]) == 1 and page2["next_after"] is None
             assert page2["videos"][0]["id"] not in {item["id"] for item in page1["videos"]}
+            strict, _ = submit(dict(body, max_dimension_error_bps=0), "exact-video")
+            eventually(lambda: failed_job(strict), "out-of-tolerance video")
+            alerts = "/v1/admin/cost-reconciliation?view=output"
+            call(port, alerts, 403, headers=session)
+            actor = call(port, "/v1/auth/me", 200, headers=session)[0]["user"]["id"]
+            command(postgres_bin() / "psql", "-Xw", owner["DATABASE_URL"], "-v", "ON_ERROR_STOP=1",
+                    "-v", f"actor={actor}", cwd=directory, env=owner,
+                    stdin="UPDATE users SET is_staff = true WHERE id = :'actor';")
+            page, _ = call(port, alerts, 200, headers=session)
+            assert page["has_output_variances"] and not page["cases"] and not page["next_after"]
+            alert, = page["output_variances"]
+            assert alert["offer_id"] == "studio-video" and alert["occurrences"] == 2
+            assert (alert["expected_width"], alert["expected_height"]) == (958, 540)
+            assert (alert["actual_width"], alert["actual_height"]) == (960, 540)
+            assert alert["tolerance_bps"] == 350 and "request_id" not in alert
+            print("PASS exact video rejection, staff-only variance aggregation and replay isolation")
             print("PASS scoped video discovery, signed quotes, async replay, frame isolation, verified MP4 and expiry")
             print("PASS mixed-source video history, model/status/UTC filters, client/project isolation and native cursor pagination")
 

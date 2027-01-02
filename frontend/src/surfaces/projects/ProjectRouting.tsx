@@ -237,7 +237,7 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
     const draft = readPolicy(values, offerLabels.keys(), providers,
       editedScopeBudgets.current || policy?.periodic_estimated_budgets_usd_nanos !== undefined);
     if (!draft || element.querySelector(":invalid")) {
-      return "Check the policy values before saving. Ratio tolerances must be 0–50%, request cost caps $0–$1,000, and budgets $0–$1,000,000.";
+      return "Check the policy values before saving. Ratio tolerances must be 0–50%, video output tolerance 0–5%, request cost caps $0–$1,000, and budgets $0–$1,000,000.";
     }
     const training = values.get("require-no-training");
     const noTraining = training === "true" ? true : training === "false" ? false : undefined;
@@ -336,7 +336,7 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
             <ChatContentRules scope={{ accountId, projectId: layer === "project" ? projectId : undefined }}
               initial={policy.chat_content_rules} sensitive={policy.chat_sensitive_info} onEdit={onEdit} />
           </ProjectDisclosure>
-          <ProjectDisclosure title="Request defaults" description="Starting ratio tolerance and estimated cost cap"
+          <ProjectDisclosure title="Request defaults" description="Ratio and video output tolerances, plus the estimated cost cap"
             help={<PolicyInfo title="request defaults" topic="policy-precedence">
               A value supplied by a request takes precedence. Blank project defaults inherit from the organization.
             </PolicyInfo>}>
@@ -345,7 +345,7 @@ function PolicyEditor({ accountId, projectId, layer, offers = [] }: { accountId:
           <ProjectDisclosure title="Output defaults" description="Formats, quality, dimensions, and style by operation">
             <OutputDefaults defaults={policy.output_defaults} layer={layer} accountId={accountId} projectId={projectId} />
           </ProjectDisclosure>
-          <ProjectDisclosure title="Hard limits" description="Maximum ratio tolerance and estimated cost per request"
+          <ProjectDisclosure title="Hard limits" description="Maximum tolerances and estimated cost per request"
             help={<PolicyInfo title="hard limits" topic="policy-precedence">
               The lower configured ceiling applies across the organization and project, even when a request supplies its own value.
             </PolicyInfo>}>
@@ -638,6 +638,12 @@ function BoundFields({ group, bounds }: { group: "defaults" | "limits"; bounds: 
         {(id) => <Input id={id} name={`${group}:video-ratio`} inputMode="decimal" maxLength={5} placeholder={placeholder}
           defaultValue={percentText(bounds.video_max_relative_error_bps ?? null)} />}
       </PolicyField>
+      <PolicyField title="Video output tolerance (%)" topic="policy-precedence"
+        help="Allowed variation in delivered width, height and aspect ratio. The default is 3.5% and the maximum is 5%. Set zero for an exact match. Explicit pixel sizes always require an exact match.">
+        {(id) => <Input id={id} name={`${group}:video-size`} inputMode="decimal" maxLength={4}
+          placeholder={group === "defaults" ? "Inherit" : "5"}
+          defaultValue={percentText(bounds.video_max_dimension_error_bps ?? null)} />}
+      </PolicyField>
       <PolicyField title="Cost cap (USD)" topic="policy-precedence"
         help="Maximum estimated total for one request after the gateway applies any configured hard ceilings.">
         {(id) => <Input id={id} name={`${group}:cost`} inputMode="decimal" maxLength={14} placeholder={placeholder}
@@ -655,10 +661,13 @@ function readPolicy(form: FormData, offers: Iterable<string>, providers: Provide
   function readBounds(group: string): Bounds | null {
     const ratio = parseToleratedPercent(String(form.get(`${group}:ratio`) ?? ""));
     const videoRatio = parseToleratedPercent(String(form.get(`${group}:video-ratio`) ?? ""));
+    const videoSize = parseToleratedPercent(String(form.get(`${group}:video-size`) ?? ""));
+    if (videoSize === undefined || (videoSize !== null && videoSize > 500)) return null;
     const cost = parseDollarCap(String(form.get(`${group}:cost`) ?? ""));
     if (ratio === undefined || videoRatio === undefined || cost === undefined) return null;
     return {
       max_relative_error_bps: ratio, max_total_usd_nanos: cost,
+      ...(videoSize === null ? {} : { video_max_dimension_error_bps: videoSize }),
       ...(videoRatio === null ? {} : { video_max_relative_error_bps: videoRatio }),
     };
   }

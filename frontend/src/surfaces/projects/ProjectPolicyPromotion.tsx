@@ -27,6 +27,7 @@ function displaySetting(field: PolicyChange["field"], value: unknown) {
   if (field === "defaults" && settings) {
     const defaults = [
       typeof settings.max_relative_error_bps === "number" && `Image aspect ratio tolerance ${settings.max_relative_error_bps / 100}%`,
+      typeof settings.video_max_dimension_error_bps === "number" && `Video output tolerance ${settings.video_max_dimension_error_bps / 100}%`,
       typeof settings.video_max_relative_error_bps === "number" && `Video aspect ratio tolerance ${settings.video_max_relative_error_bps / 100}%`,
     ].filter(Boolean);
     return defaults.length ? defaults.join(" · ") : "Inherit";

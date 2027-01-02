@@ -32,6 +32,7 @@ impl Policy {
         let mut proposed = self.clone();
         proposed.defaults.max_relative_error_bps = source.defaults.max_relative_error_bps;
         proposed.defaults.video_max_relative_error_bps = source.defaults.video_max_relative_error_bps;
+        proposed.defaults.video_max_dimension_error_bps = source.defaults.video_max_dimension_error_bps;
         proposed.output_defaults.clone_from(&source.output_defaults);
         proposed.route_ranking = source.route_ranking;
         proposed.chat_provider_routing = source.chat_provider_routing;
@@ -49,6 +50,7 @@ impl Policy {
         let aspect_ratios = |policy: &Self| json!({
             "max_relative_error_bps": policy.defaults.max_relative_error_bps,
             "video_max_relative_error_bps": policy.defaults.video_max_relative_error_bps,
+            "video_max_dimension_error_bps": policy.defaults.video_max_dimension_error_bps,
         });
         change(&mut changes, Defaults, &aspect_ratios(self), &aspect_ratios(&proposed))?;
         change(&mut changes, OutputDefaults, &self.output_defaults, &proposed.output_defaults)?;

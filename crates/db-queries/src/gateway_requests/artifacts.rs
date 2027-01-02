@@ -10,6 +10,7 @@ pub struct NewArtifact {
     pub byte_length: i32,
     pub sha256: String,
     pub image_dimensions: Option<(i32, i32)>,
+    pub video_variance: Option<(i32, i32)>,
     pub data: ArtifactData,
 }
 
@@ -64,6 +65,28 @@ pub(super) async fn insert(
         )
         .execute(&mut *conn)
         .await?;
+        // This runs once inside the guarded completion transaction. Replayed receipts
+        // and losing pollers cannot double-count a delivery.
+        if let Some((width, height)) = artifact.video_variance {
+            sqlx::query!(
+                "INSERT INTO gateway_video_output_variances AS v (
+                    catalog_revision, provider, model, offer_id, resolution, aspect_ratio,
+                    expected_width, expected_height, actual_width, actual_height, tolerance_bps)
+                 SELECT r.quote ->> 'catalog_revision', r.provider, r.model, r.offer_id,
+                    r.quote #>> '{input,workload,resolution}', c ->> 'applied_aspect_ratio',
+                    (c #>> '{output_size,width}')::int, (c #>> '{output_size,height}')::int,
+                    $2, $3, (c ->> 'dimension_tolerance_bps')::int
+                 FROM gateway_requests r CROSS JOIN LATERAL jsonb_array_elements(r.quote -> 'candidates') AS selected(c)
+                 WHERE r.id = $1 AND c ->> 'offer_id' = r.offer_id
+                 ON CONFLICT (catalog_revision, offer_id, resolution, aspect_ratio,
+                    expected_width, expected_height, actual_width, actual_height, tolerance_bps)
+                 DO UPDATE SET occurrences = v.occurrences + 1, last_seen_at = clock_timestamp(),
+                    sid = greatest(v.sid, excluded.sid)",
+                request, width, height,
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
     }
     Ok(())
 }
