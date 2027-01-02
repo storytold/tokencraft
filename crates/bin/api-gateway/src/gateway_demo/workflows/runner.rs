@@ -528,6 +528,7 @@ async fn submit(
             max_relative_error_bps: None,
         },
         Kind::Video => Workload::Video {
+            max_dimension_error_bps: None,
             duration_seconds: u16::try_from(number(node, progress, "duration_seconds")?)
                 .map_err(|_| invalid())?,
             aspect_ratio: text(node, progress, "aspect_ratio")?,

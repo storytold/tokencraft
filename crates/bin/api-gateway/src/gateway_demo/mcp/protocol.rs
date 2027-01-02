@@ -393,7 +393,8 @@ fn generation_schema() -> Value {
     }), &["kind", "count", "aspect_ratio"]);
     let video = object(json!({
         "kind": {"const":"video"}, "duration_seconds":{"type":"integer","minimum":1,"maximum":120},
-        "aspect_ratio":ratio, "resolution":{"type":"string"}, "max_relative_error_bps":tolerance
+        "aspect_ratio":ratio, "resolution":{"type":"string"}, "max_relative_error_bps":tolerance,
+        "max_dimension_error_bps":{"type":"integer","minimum":0,"maximum":super::super::providers::video::MAX_DIMENSION_BPS}
     }), &["kind", "duration_seconds", "aspect_ratio", "resolution"]);
     let audio = object(json!({
         "kind": {"const":"audio"}, "duration_seconds":{"type":"integer","minimum":1,"maximum":120},

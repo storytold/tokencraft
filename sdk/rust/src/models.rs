@@ -674,6 +674,8 @@ pub enum Workload {
         resolution: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         max_relative_error_bps: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_dimension_error_bps: Option<u16>,
     },
     Audio {
         duration_seconds: u16,
@@ -1094,6 +1096,10 @@ pub struct Candidate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_rate_status: Option<CatalogRateStatus>,
     pub applied_aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_size: Option<crate::Dimensions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dimension_tolerance_bps: Option<u16>,
     pub offer_tolerance: Option<PolicySetting<u16>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_evidence: Option<RateEvidence>,

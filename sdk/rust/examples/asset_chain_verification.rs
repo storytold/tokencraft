@@ -107,6 +107,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     aspect_ratio: "16:9".into(),
                     resolution: "720p".into(),
                     max_relative_error_bps: None,
+                    max_dimension_error_bps: None,
                 },
                 provider: None,
                 max_total_usd_nanos: None,

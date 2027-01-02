@@ -296,6 +296,7 @@ class VideoWorkload(TypedDict):
     aspect_ratio: str
     resolution: str
     max_relative_error_bps: NotRequired[int | None]
+    max_dimension_error_bps: NotRequired[int | None]
 
 
 class MeshWorkload(TypedDict):

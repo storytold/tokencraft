@@ -265,8 +265,9 @@ const routingScope = [account, project];
 const requiredProject = { ...project, required: true };
 const revision = { ...integer, minimum: 0 };
 const bounds = object({
-  max_relative_error_bps: nullable(integer), video_max_relative_error_bps: nullable(integer), max_total_usd_nanos: nullable(int64),
-}, ["max_relative_error_bps", "video_max_relative_error_bps", "max_total_usd_nanos"]);
+  max_relative_error_bps: nullable(integer), video_max_relative_error_bps: nullable(integer),
+  video_max_dimension_error_bps: nullable(integer), max_total_usd_nanos: nullable(int64),
+}, ["max_relative_error_bps", "video_max_relative_error_bps", "video_max_dimension_error_bps", "max_total_usd_nanos"]);
 const policy = object({
   defaults: bounds, limits: bounds, offer_overrides: map(object({ max_relative_error_bps: integer })),
   allowed_providers: nullable(array(string)), preferred_providers: nullable(array(string)),

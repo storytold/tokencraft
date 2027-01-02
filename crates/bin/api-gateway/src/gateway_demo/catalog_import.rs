@@ -451,6 +451,7 @@ fn prepare_offer(entry: &ReferenceOffer, choice: Selection, preset: ArtCraftRefe
         artcraft_reference: Some(preset),
         image_edit: false,
         pricing,
+        video_dimensions: Default::default(),
         prompt_cache_rates: None,
         capabilities: Vec::new(),
     })

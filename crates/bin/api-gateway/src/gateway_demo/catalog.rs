@@ -155,6 +155,10 @@ pub struct Offer {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_edit: bool,
     pub pricing: Pricing,
+    /// Operator-only native MP4 sizes for this offer's video tier, keyed by reduced aspect ratio.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schema(required = false)]
+    pub video_dimensions: BTreeMap<String, super::quote::ImageSize>,
     /// Reviewed cache tariffs measured against this offer's uncached input rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_rates: Option<super::prompt_cache_cost::Rates>,
@@ -445,6 +449,8 @@ struct ModelCandidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     output_size: Option<super::quote::ImageSize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    dimension_tolerance_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     data_handling: Option<DataHandling>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_limits: Option<super::chat_limits::ChatLimits>,
@@ -483,6 +489,7 @@ impl ModelCandidate {
             live: candidate.live,
             self_hosted: candidate.self_hosted,
             output_size: candidate.output_size,
+            dimension_tolerance_bps: candidate.dimension_tolerance_bps,
             data_handling: candidate.data_handling,
             chat_limits: candidate.chat_limits,
             reason: candidate.reason,
@@ -853,6 +860,9 @@ impl Catalog {
             {
                 bail!("invalid or repeated offer ID or model in demo catalog");
             }
+            ensure!(offer.video_dimensions.is_empty() || (offer.adapter == Adapter::ConnectorQueue
+                && matches!(offer.pricing, Pricing::Video { .. })),
+                "native video dimensions require a connector video offer");
             let mut operations = BTreeSet::new();
             if !offer.capabilities.iter().all(|capability| {
                 operations.insert(capability.kind) && capability.validate(&offer.pricing)
@@ -987,8 +997,20 @@ impl Catalog {
                     durations_seconds.sort();
                     durations_seconds.dedup();
                     if offer.adapter == Adapter::ConnectorQueue {
+                        let native = &mut offer.video_dimensions;
+                        if !native.is_empty() {
+                            ensure!(native.len() == aspect_ratios.len(),
+                                "native dimensions must cover every offered video ratio");
+                            for (label, size) in std::mem::take(native) {
+                                let ratio = label.parse::<AspectRatio>().map_err(anyhow::Error::msg)?.to_string();
+                                ensure!(aspect_ratios.contains(&ratio)
+                                    && super::providers::video::valid_native_size(&ratio, size)
+                                    && native.insert(ratio, size).is_none(),
+                                    "invalid or repeated native video ratio");
+                            }
+                        }
                         let output_sizes = aspect_ratios.iter()
-                            .map(|ratio| super::providers::connector::video_dimensions(ratio, resolution))
+                            .map(|ratio| super::providers::connector::video_dimensions(ratio, resolution, native))
                             .collect::<Option<BTreeSet<_>>>()
                             .context("connector video requires bounded dimensions and a supported resolution")?;
                         if offer.capabilities.iter().any(|capability| {

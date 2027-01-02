@@ -57,6 +57,9 @@ pub(super) struct VideoRequest {
     resolution: String,
     #[schema(maximum = 5000)]
     max_relative_error_bps: Option<u16>,
+    /// Delivered video dimension tolerance in basis points. Zero requires exact pixels.
+    #[schema(maximum = 500)]
+    max_dimension_error_bps: Option<u16>,
     /// Ordered private uploads or retained artifacts. Image-to-video requires a first frame.
     #[serde(default)]
     #[schema(max_items = 16)]
@@ -136,7 +139,8 @@ impl VideoRequest {
             input: QuoteInput {
                 model: public_model_id(&self.model).to_owned(),
                 workload: Workload::Video { duration_seconds: self.duration_seconds, aspect_ratio: self.aspect_ratio,
-                    resolution: self.resolution, max_relative_error_bps: self.max_relative_error_bps },
+                    resolution: self.resolution, max_relative_error_bps: self.max_relative_error_bps,
+                    max_dimension_error_bps: self.max_dimension_error_bps },
                 provider: self.provider, preferred_providers: self.preferred_providers,
                 max_total_usd_nanos: self.max_total_usd_nanos.or(header_cost),
                 offer_thresholds: None, fallback_offer_ids: Vec::new(), min_quality: None, min_usage_accounts: None,

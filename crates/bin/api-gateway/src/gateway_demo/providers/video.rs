@@ -53,10 +53,41 @@ pub(super) fn reported_seed(headers: &HeaderMap) -> Option<u32> {
     raw.parse().ok()
 }
 
+pub(in crate::gateway_demo) const DEFAULT_DIMENSION_BPS: u16 = 350;
+pub(in crate::gateway_demo) const MAX_DIMENSION_BPS: u16 = 500;
+
+fn bounded((width, height): (u32, u32)) -> bool {
+    (240..=2160).contains(&width.min(height)) && width.max(height) <= 4096
+}
+
+fn within(actual: u64, expected: u64, bps: u16) -> bool {
+    actual.abs_diff(expected) * 10_000 <= expected * u64::from(bps)
+}
+
+// Bound shape independently so opposite errors on each axis cannot double the distortion.
+fn same_shape((w, h): (u32, u32), (ew, eh): (u32, u32), bps: u16) -> bool {
+    w.cmp(&h) == ew.cmp(&eh)
+        && within(u64::from(w) * u64::from(eh), u64::from(h) * u64::from(ew), bps)
+}
+
+pub(in crate::gateway_demo) fn valid_native_size(ratio: &str, size: super::super::quote::ImageSize) -> bool {
+    let pixels = (size.width, size.height);
+    bounded(pixels) && super::connector::parse_ratio(ratio)
+        .is_some_and(|nominal| same_shape(pixels, nominal, MAX_DIMENSION_BPS))
+}
+
+fn accepts_size(actual: (u32, u32), expected: (u32, u32), bps: u16) -> bool {
+    bps <= MAX_DIMENSION_BPS && bounded(actual) && bounded(expected)
+        && within(actual.0.into(), expected.0.into(), bps)
+        && within(actual.1.into(), expected.1.into(), bps)
+        && same_shape(actual, expected, bps)
+}
+
 pub(super) fn parse(
     bytes: Vec<u8>,
     expected_seconds: u16,
     expected_size: (u32, u32),
+    tolerance_bps: u16,
 ) -> Option<FetchedVideo> {
     let mut data = bytes.as_slice();
     let (kind, brands) = next_box(&mut data)?;
@@ -98,10 +129,11 @@ pub(super) fn parse(
     }
     let width = word(dimensions, dimensions.len() - 8)? >> 16;
     let height = word(dimensions, dimensions.len() - 4)? >> 16;
-    if (width, height) != expected_size {
+    if !accepts_size((width, height), expected_size, tolerance_bps) {
         return None;
     }
     Some(FetchedVideo {
+        expected_size,
         width,
         height,
         duration_ms,
@@ -154,4 +186,39 @@ fn word(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(
         bytes.get(offset..offset + 4)?.try_into().ok()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_tolerance_includes_the_boundary_without_rounding() {
+        for (actual, expected) in [
+            ((854, 480), (852, 480)), ((864, 496), (852, 480)), ((1344, 768), (1364, 768)),
+            ((496, 864), (480, 852)), ((2070, 1000), (2000, 1000)),
+        ] {
+            assert!(accepts_size(actual, expected, DEFAULT_DIMENSION_BPS));
+            assert!(!accepts_size(actual, expected, 0));
+        }
+        assert!(accepts_size((864, 496), (852, 480), 334));
+        assert!(!accepts_size((864, 496), (852, 480), 333));
+        assert!(!accepts_size((2071, 1000), (2000, 1000), 350));
+        assert!(accepts_size((1900, 1000), (2000, 1000), 500));
+        assert!(!accepts_size((1899, 1000), (2000, 1000), 500));
+        assert!(!accepts_size((2000, 1000), (2000, 1000), 501));
+    }
+
+    #[test]
+    fn tolerance_does_not_substitute_for_a_native_size_or_allow_distortion() {
+        assert!(accepts_size((960, 960), (960, 960), 0));
+        for (actual, expected) in [
+            ((960, 960), (720, 720)), ((1470, 630), (1680, 720)),
+            ((2090, 960), (2000, 1000)), ((960, 962), (960, 960)),
+            ((999, 1001), (1001, 999)), ((4100, 2050), (4000, 2000)),
+            ((400, 238), (400, 240)), ((0, 0), (0, 0)),
+        ] {
+            assert!(!accepts_size(actual, expected, MAX_DIMENSION_BPS));
+        }
+    }
 }

@@ -342,6 +342,7 @@ pub(super) fn preview_workloads(
                 return Vec::new();
             };
             ratios(aspect_ratios).into_iter().map(|aspect_ratio| Workload::Video {
+                max_dimension_error_bps: None,
                 duration_seconds,
                 aspect_ratio,
                 resolution: resolution.unwrap_or(offered_resolution).to_owned(),

@@ -94,6 +94,8 @@ struct Bounds {
     max_relative_error_bps: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     video_max_relative_error_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video_max_dimension_error_bps: Option<u16>,
     max_total_usd_nanos: Option<i64>,
 }
 
@@ -197,6 +199,8 @@ impl Policy {
                 .max_relative_error_bps
                 .is_some_and(|value| value > MAX_TOLERANCE_BPS)
                 || bound.video_max_relative_error_bps.is_some_and(|value| value > MAX_TOLERANCE_BPS)
+                || bound.video_max_dimension_error_bps
+                    .is_some_and(|value| value > super::providers::video::MAX_DIMENSION_BPS)
                 || bound
                     .max_total_usd_nanos
                     .is_some_and(|value| !(0..=MAX_COST_NANOS).contains(&value))
@@ -551,6 +555,12 @@ impl Policies {
         let project = self.project.policy.allowed_providers.is_some()
             || !self.project.policy.excluded_connections.is_empty();
         (organization || project).then_some(ProviderLimits { organization, project })
+    }
+
+    pub(super) fn video_dimension_tolerance(&self, requested: Option<u16>) -> u16 {
+        let default = super::providers::video::DEFAULT_DIMENSION_BPS;
+        self.resolve_field(requested, Some(default), |bounds| bounds.video_max_dimension_error_bps)
+            .map_or(default, |setting| setting.value)
     }
 
     fn resolve_field<T: Copy + Ord>(

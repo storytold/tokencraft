@@ -20,6 +20,7 @@ enum View {
     Open,
     Pending,
     All,
+    Output,
 }
 
 #[derive(Deserialize)]
@@ -62,8 +63,30 @@ struct WorkerHealth {
     backfill_complete: bool,
 }
 
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
+struct OutputVariance {
+    #[serde(skip_serializing)]
+    sid: i64,
+    catalog_revision: String,
+    provider: String,
+    model: String,
+    offer_id: String,
+    resolution: String,
+    aspect_ratio: String,
+    expected_width: i32,
+    expected_height: i32,
+    actual_width: i32,
+    actual_height: i32,
+    tolerance_bps: i32,
+    occurrences: i64,
+    first_seen_at: DateTime<Utc>,
+    last_seen_at: DateTime<Utc>,
+}
+
 #[derive(Serialize, utoipa::ToSchema)]
 pub(in super::super) struct Page {
+    output_variances: Vec<OutputVariance>,
+    has_output_variances: bool,
     cases: Vec<Case>,
     next_after: Option<String>,
     worker: WorkerHealth,
@@ -72,7 +95,7 @@ pub(in super::super) struct Page {
 
 #[utoipa::path(get, path = "/v1/admin/cost-reconciliation",
     params(("after" = Option<String>, Query, description = "Cursor from the prior page"),
-           ("view" = Option<String>, Query, description = "open, pending, or all")),
+           ("view" = Option<String>, Query, description = "open, pending, all, or output")),
     responses((status = 200, body = Page), (status = 403, description = "Staff session required")))]
 pub(in super::super) async fn list(
     State(state): State<AppState>,
@@ -98,6 +121,7 @@ pub(in super::super) async fn list(
         ),
         View::Pending => ("c.state = 'pending'", "c.request_sid"),
         View::All => ("true", "c.request_sid"),
+        View::Output => ("false", "c.request_sid"),
     };
     // The filter is chosen from static expressions. The cursor is always a bound parameter.
     let sql = format!(
@@ -126,7 +150,23 @@ pub(in super::super) async fn list(
         .bind(LIMIT + 1)
         .fetch_all(&state.pool)
         .await?;
-    let next_after = if cases.len() > LIMIT as usize {
+    let has_output_variances = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM gateway_video_output_variances)",
+    ).fetch_one(&state.pool).await?;
+    let mut output_variances: Vec<OutputVariance> = if matches!(query.view, View::Output) {
+        sqlx::query_as(
+            "SELECT sid, catalog_revision, provider, model, offer_id, resolution, aspect_ratio,
+                expected_width, expected_height, actual_width, actual_height, tolerance_bps,
+                occurrences, first_seen_at, last_seen_at
+             FROM gateway_video_output_variances WHERE sid < $1 ORDER BY sid DESC LIMIT $2",
+        ).bind(after.unwrap_or(i64::MAX)).bind(LIMIT + 1).fetch_all(&state.pool).await?
+    } else {
+        Vec::new()
+    };
+    let next_after = if output_variances.len() > LIMIT as usize {
+        output_variances.pop();
+        output_variances.last().map(|row| row.sid.to_string())
+    } else if cases.len() > LIMIT as usize {
         cases.pop();
         cases.last().map(|case| case.cursor_key.to_string())
     } else {
@@ -138,6 +178,8 @@ pub(in super::super) async fn list(
     ).fetch_one(&state.pool).await?;
     recheck_staff(&state.pool, &auth).await?;
     Ok(Json(Page {
+        output_variances,
+        has_output_variances,
         cases,
         next_after,
         worker,

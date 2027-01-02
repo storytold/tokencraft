@@ -44,6 +44,10 @@ A single deployment can use direct ingress and omit the cell ID. Chat compute po
 
 Read `/release.json` with its response headers. The JSON `source_revision` identifies the console. The Worker sets `TokenCraft-Gateway-Revision` to the configured gateway commit. Require it to match `TokenCraft-Source-Revision` from a ready `/ready` response and the image selected by the workflow. A console-only rollout can retain the existing gateway. Verify both full revisions before clearing a rollout.
 
+## Roll out video output tolerance
+
+Apply migration `0217` and refresh runtime grants before deploying the new gateway. The migration creates an empty aggregate table and its indexes without rewriting requests. Schema 216 can still use the database. Drain old pollers and upgrade workers before admitting new quotes with dimension tolerances. Pre-upgrade quotes retain exact checks. Wait until all readers, workers and the catalog packer understand `video_dimensions` before releasing offers with that field or saving new routing settings. A catalog update changes its revision. Run the [binding preflight](provider-connectors.md#check-catalog-bindings) for each funding profile.
+
 ## Roll out compatible database changes
 
 Use the target build's migration CLI. Apply additive migrations during a rolling deployment only if every pending migration declares support for the deployed API and worker schema in `public.gateway_schema_compatibility`. Record `migration_version` and `oldest_gateway_schema` in the same transaction as the migration, after testing the oldest supported binaries against the changed schema. Review index builds and backfills for table locks and schedule a maintenance window when writes could be blocked. Use a coordinated cutover for incompatible changes.

@@ -14,6 +14,7 @@ pub struct ClaimedQueuePoll {
     pub expected_outputs: i16,
     pub duration_seconds: Option<i16>,
     pub image_width: Option<i32>,
+    pub dimension_tolerance_bps: Option<i32>,
     pub image_height: Option<i32>,
     pub image_background: Option<String>,
     pub image_format: Option<String>,
@@ -104,7 +105,8 @@ pub async fn claim_queue_poll(
                AND greatest(p.poll_after, p.poll_retry_after, p.lease_until) <= clock_timestamp()
                AND p.poll_deadline > (SELECT gateway_poll_clock(clock_timestamp()))
              RETURNING p.request_id, p.binding_digest, p.upstream_model, p.upstream_handle, p.lease_until,
-                       p.result_observed_at, ready.project_id
+                       p.result_observed_at, ready.project_id,
+                       p.route_retries->-1->'decision'->>'next_offer_id' AS active_offer_id
            ), served AS (
              INSERT INTO gateway_queue_turns (project_id, lane)
              SELECT project_id, $2 FROM leased
@@ -114,14 +116,15 @@ pub async fn claim_queue_poll(
                      p.upstream_model AS "upstream_model!", p.upstream_handle AS "handle!",
                      coalesce((r.quote #>> '{input,workload,count}')::smallint, 1::smallint) AS "expected_outputs!",
                      (r.quote #>> '{input,workload,duration_seconds}')::smallint AS duration_seconds,
-                     (r.quote #>> '{candidates,0,output_size,width}')::integer AS image_width,
-                     (r.quote #>> '{candidates,0,output_size,height}')::integer AS image_height,
-                     r.quote #>> '{candidates,0,applied_output,background}' AS "image_background?",
-                     r.quote #>> '{candidates,0,applied_output,format}' AS "image_format?",
-                     r.quote #> '{candidates,0,applied_output,animation}' AS "image_animation?",
+                     (chosen.value ->> 'dimension_tolerance_bps')::integer AS "dimension_tolerance_bps?",
+                     (chosen.value #>> '{output_size,width}')::integer AS "image_width?",
+                     (chosen.value #>> '{output_size,height}')::integer AS "image_height?",
+                     chosen.value #>> '{applied_output,background}' AS "image_background?",
+                     chosen.value #>> '{applied_output,format}' AS "image_format?",
+                     chosen.value #> '{applied_output,animation}' AS "image_animation?",
                      p.lease_until AS "lease!",
                      r.quote #> '{input,workload}' AS "workload?",
-                     r.quote #>> '{candidates,0,applied_aspect_ratio}' AS "applied_aspect_ratio?",
+                     chosen.value ->> 'applied_aspect_ratio' AS "applied_aspect_ratio?",
                      r.trace_id AS "trace_id?", r.admission_span_id AS "admission_span_id?",
                      r.provider_credential_version AS "credential_version?",
                      (p.result_observed_at IS NOT NULL) AS "result_observed!",
@@ -130,7 +133,11 @@ pub async fn claim_queue_poll(
                          WHERE u.account_id = r.account_id AND u.request_id = p.request_id
                            AND u.attempt_number = 1 AND u.source = 'connector_charge'
                      )) AS "charge_recorded!"
-           FROM leased p JOIN gateway_requests r ON r.id = p.request_id"#,
+           FROM leased p JOIN gateway_requests r ON r.id = p.request_id
+           LEFT JOIN LATERAL (
+               SELECT value FROM jsonb_array_elements(r.quote -> 'candidates')
+               WHERE value ->> 'offer_id' = coalesce(p.active_offer_id, r.offer_id) LIMIT 1
+           ) chosen ON true"#,
         bindings.connectors,
         lane.key(),
     )

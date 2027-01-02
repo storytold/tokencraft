@@ -472,7 +472,7 @@ export interface EndpointPerformanceOptions extends PerformanceScopeOptions {
 
 export type Workload =
   | { kind: "image"; count: number; aspect_ratio: string; max_relative_error_bps?: number | null }
-  | { kind: "video"; duration_seconds: number; aspect_ratio: string; resolution: string; max_relative_error_bps?: number | null }
+  | { kind: "video"; duration_seconds: number; aspect_ratio: string; resolution: string; max_relative_error_bps?: number | null; max_dimension_error_bps?: number | null }
   | { kind: "audio"; duration_seconds: number; format: string }
   | { kind: "mesh"; format: string }
   | { kind: "text"; max_input_tokens: number; max_output_tokens: number }
@@ -579,6 +579,7 @@ export interface Candidate {
   service_tier?: ServiceTier;
   self_hosted?: boolean;
   output_size?: { width: number; height: number };
+  dimension_tolerance_bps?: number;
   data_handling?: DataHandling;
   chat_limits?: ChatLimits;
   quantization?: ChatQuantization;

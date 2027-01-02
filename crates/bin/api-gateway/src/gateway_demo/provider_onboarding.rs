@@ -482,6 +482,7 @@ fn add_models(
         artcraft_reference: None,
         image_edit: false,
         pricing: model.pricing,
+        video_dimensions: Default::default(),
         prompt_cache_rates: None,
         capabilities: Vec::new(),
     }));

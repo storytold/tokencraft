@@ -2,6 +2,12 @@
 
 The staff dashboard at `/admin` shows paid-provider outcomes and their billing evidence. The worker records potential supplier spend even when a request fails, is canceled after dispatch, or has an uncertain outcome. A worker claim alone does not create a case. The historical scan covers the existing gateway request table in indexed batches.
 
+## Video output variance
+
+Open **Output variance** on the staff dashboard or request `GET /v1/admin/cost-reconciliation?view=output`. The bell marks recorded deviations. Each row shows the quoted and delivered video size, resolution, applied aspect ratio, effective tolerance, occurrence count, and observation times. Page through recent observations with `next_after`. A repeated observation moves its group to the front.
+
+Only successful MP4 deliveries that differ from the quote within tolerance count. Exact, rejected and replayed results add no observations. The gateway records these groups in the completion transaction even when billing lookups are disabled. The read-only groups contain no request IDs or media and do not change cost cases, settlement, prices or catalog settings. Review recurring differences against the provider’s specifications before editing the catalog.
+
 ## Enable fal billing
 
 1. Apply the current migrations and [runtime grants](deployment.md#separate-migration-and-runtime-roles). The reconciliation trigger uses the restricted runtime role on normal request writes.
