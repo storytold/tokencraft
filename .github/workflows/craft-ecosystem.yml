@@ -1,0 +1,30 @@
+name: Check shared browser files
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify-generated-files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check generated files against the source lock
+        shell: python
+        run: |
+          import hashlib, json, re, sys
+          from pathlib import Path
+          manifest = json.loads(Path("craft-ecosystem.lock.json").read_bytes())
+          if (manifest.get("schema") != 1 or not manifest.get("files") or
+              not re.fullmatch("[0-9a-f]{40}", manifest.get("source", ""))):
+              sys.exit("Invalid Craft ecosystem source lock")
+          for name, details in manifest["files"].items():
+              path = Path(name)
+              if (not path.resolve().is_relative_to(Path.cwd()) or not path.is_file()
+                  or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != details["sha256"]):
+                  sys.exit(f"{name} differs from the shared source. Update it through craft-ecosystem.")
+          print(f"Checked {len(manifest['files'])} shared files at {manifest['source']}")

@@ -1,3 +1,4 @@
+import { accountCopy, sessionsUrl } from "@/lib/craft-account";
 import { useLayoutEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigationType } from "react-router-dom";
 import { Github, LayoutDashboard, LogOut, Menu as MenuIcon, Settings, X } from "lucide-react";
@@ -90,8 +91,8 @@ export default function MarketingLayout() {
         {!user && signedOutManager && <div role="status" className="mx-auto flex max-w-xl items-start gap-3 border border-border bg-raised p-4 text-sm">
           <div className="flex flex-col gap-1">
             <strong>{t("Signed out of TokenCraft.")}</strong>
-            {t("You may still be signed in to other Craft apps.")}
-            <a className="text-brand underline" href={signedOutManager + "#sessions"} referrerPolicy="no-referrer">{t("Manage Craft ID sessions")}</a>
+            {t(accountCopy.otherApps)}
+            <a className="text-brand underline" href={sessionsUrl(signedOutManager)} referrerPolicy="no-referrer">{t(accountCopy.sessions)}</a>
           </div>
           <Button variant="ghost" aria-label={t("Dismiss")} onClick={dismissSignOut}><X aria-hidden /></Button>
         </div>}
